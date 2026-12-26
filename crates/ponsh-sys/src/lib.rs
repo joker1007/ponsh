@@ -1,0 +1,797 @@
+//! The system calls ponsh needs, as safe functions.
+//!
+//! This is the only crate of the shell that contains `unsafe` code. Each function is a thin
+//! wrapper: it checks what the call needs to be sound and turns the C error convention into
+//! [`io::Result`].
+//!
+//! File descriptors are plain integers here, not owned handles. A shell moves descriptors
+//! between numbers the user chose (`3>&1`, `exec 5<file`), which an owning type cannot express.
+
+#![allow(
+    unsafe_code,
+    reason = "this crate is where the shell's system calls live"
+)]
+
+use std::ffi::{CStr, c_int};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// A file descriptor number.
+pub type Fd = c_int;
+
+/// A process ID.
+pub type Pid = libc::pid_t;
+
+/// The descriptors every process starts with.
+pub const STDIN: Fd = 0;
+/// Standard output.
+pub const STDOUT: Fd = 1;
+/// Standard error.
+pub const STDERR: Fd = 2;
+
+/// Which side of a [`fork`] the caller is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fork {
+    /// The original process, with the ID of the new one.
+    Parent(Pid),
+    /// The new process.
+    Child,
+}
+
+/// How a child process changed state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitStatus {
+    /// The process exited with this status.
+    Exited(i32),
+    /// The process was killed by this signal.
+    Signaled(i32),
+    /// The process was stopped by this signal.
+    Stopped(i32),
+}
+
+impl WaitStatus {
+    /// The exit status a shell reports for this change: `128 + signal` for a signal.
+    #[must_use]
+    pub fn code(self) -> i32 {
+        match self {
+            WaitStatus::Exited(status) => status,
+            WaitStatus::Signaled(signal) | WaitStatus::Stopped(signal) => 128 + signal,
+        }
+    }
+}
+
+/// How to open a file for a redirection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode {
+    /// For reading.
+    Read,
+    /// For writing, created if missing and emptied if not.
+    Truncate,
+    /// For writing, created if missing; fails if it exists.
+    CreateNew,
+    /// For writing at the end, created if missing.
+    Append,
+    /// For reading and writing, created if missing.
+    ReadWrite,
+}
+
+fn check(result: c_int) -> io::Result<c_int> {
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
+
+/// Calls `call` again for as long as a signal interrupts it.
+fn retry(mut call: impl FnMut() -> io::Result<c_int>) -> io::Result<c_int> {
+    loop {
+        match call() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+/// Creates a copy of the calling process.
+///
+/// The shell does all its work on one thread, so the child can go on running any code.
+///
+/// # Errors
+///
+/// Returns the system's error when no process can be created.
+pub fn fork() -> io::Result<Fork> {
+    // SAFETY: fork has no preconditions. The child of a multi-threaded process may only call
+    // async-signal-safe functions. The shell has one thread that does all its work; the only
+    // other one, the main thread, waits for it and holds no lock that the child could need.
+    let pid = unsafe { libc::fork() };
+    match check(pid)? {
+        0 => Ok(Fork::Child),
+        pid => Ok(Fork::Parent(pid)),
+    }
+}
+
+/// Replaces the process with the program at `path`. Returns only on failure.
+///
+/// `args` and `env` are the argument and environment strings.
+#[must_use]
+pub fn exec(path: &CStr, args: &[&CStr], env: &[&CStr]) -> io::Error {
+    let null_terminated = |strings: &[&CStr]| -> Vec<*const libc::c_char> {
+        let pointers = strings.iter().map(|string| string.as_ptr());
+        pointers.chain([std::ptr::null()]).collect()
+    };
+    let (arguments, environment) = (null_terminated(args), null_terminated(env));
+    // SAFETY: `path` and every element of both arrays are NUL-terminated strings that
+    // outlive the call, and both arrays end in a null pointer.
+    unsafe { libc::execve(path.as_ptr(), arguments.as_ptr(), environment.as_ptr()) };
+    io::Error::last_os_error()
+}
+
+/// Ends the process at once, without running destructors or flushing Rust's buffers.
+///
+/// A forked child must leave this way, so that it does not flush what the parent buffered.
+pub fn exit(status: i32) -> ! {
+    // SAFETY: _exit has no preconditions.
+    unsafe { libc::_exit(status) }
+}
+
+/// Waits for the child `pid` to exit or be killed.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ECHILD` when `pid` is not a child of this process.
+pub fn wait(pid: Pid) -> io::Result<WaitStatus> {
+    wait_with(pid, 0).map(|change| change.map_or(WaitStatus::Exited(0), |(_, status)| status))
+}
+
+/// Waits for any child to exit or be killed, and returns its ID and status.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ECHILD` when there is no child.
+pub fn wait_any() -> io::Result<(Pid, WaitStatus)> {
+    match wait_with(-1, 0)? {
+        Some(change) => Ok(change),
+        None => Err(io::Error::from_raw_os_error(libc::ECHILD)),
+    }
+}
+
+/// Collects a child that has already exited or been killed, without waiting for one.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ECHILD` when there is no child.
+pub fn poll_any() -> io::Result<Option<(Pid, WaitStatus)>> {
+    wait_with(-1, libc::WNOHANG)
+}
+
+fn wait_with(pid: Pid, options: c_int) -> io::Result<Option<(Pid, WaitStatus)>> {
+    let mut status: c_int = 0;
+    // SAFETY: `status` is a valid place for waitpid to write to.
+    let found = retry(|| check(unsafe { libc::waitpid(pid, &raw mut status, options) }))?;
+    if found == 0 {
+        return Ok(None);
+    }
+    let change = if libc::WIFEXITED(status) {
+        WaitStatus::Exited(libc::WEXITSTATUS(status))
+    } else if libc::WIFSIGNALED(status) {
+        WaitStatus::Signaled(libc::WTERMSIG(status))
+    } else {
+        WaitStatus::Stopped(libc::WSTOPSIG(status))
+    };
+    Ok(Some((found, change)))
+}
+
+/// Creates a pipe and returns its read end and its write end.
+///
+/// Both ends are closed when the process executes another program; [`dup2`] onto the
+/// descriptor a child should inherit clears that.
+///
+/// # Errors
+///
+/// Returns the system's error when no descriptors are left.
+pub fn pipe() -> io::Result<(Fd, Fd)> {
+    let mut ends: [c_int; 2] = [0; 2];
+    // SAFETY: `ends` is a valid array of two integers for pipe2 to fill.
+    check(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) })?;
+    Ok((ends[0], ends[1]))
+}
+
+/// Makes `to` refer to what `from` refers to, closing what `to` referred to before.
+///
+/// The new descriptor stays open across the execution of another program.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `EBADF` when `from` is not open.
+pub fn dup2(from: Fd, to: Fd) -> io::Result<()> {
+    if from == to {
+        // dup2 leaves the close-on-exec flag alone in this case; clear it by hand.
+        // SAFETY: fcntl with F_SETFD takes an integer argument and no pointers.
+        check(unsafe { libc::fcntl(from, libc::F_SETFD, 0) })?;
+        return Ok(());
+    }
+    // SAFETY: dup2 takes two integers and no pointers.
+    retry(|| check(unsafe { libc::dup2(from, to) })).map(drop)
+}
+
+/// Copies `fd` to the lowest free descriptor that is at least `min`.
+///
+/// The copy is closed when the process executes another program. The shell keeps the
+/// descriptors it saves around a redirection this way, out of the range scripts use.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `EBADF` when `fd` is not open.
+pub fn dup_above(fd: Fd, min: Fd) -> io::Result<Fd> {
+    // SAFETY: fcntl with F_DUPFD_CLOEXEC takes an integer argument and no pointers.
+    check(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) })
+}
+
+/// Closes `fd`. An error is ignored: the descriptor is gone either way.
+pub fn close(fd: Fd) {
+    // SAFETY: close takes an integer. Closing a descriptor that is not open is an error the
+    // call reports, not undefined behavior.
+    unsafe { libc::close(fd) };
+}
+
+/// Returns whether `fd` is open.
+#[must_use]
+pub fn is_open(fd: Fd) -> bool {
+    // SAFETY: fcntl with F_GETFD takes no further argument.
+    unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
+}
+
+/// Opens the file at `path`.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ENOENT`.
+pub fn open(path: &CStr, mode: OpenMode) -> io::Result<Fd> {
+    let flags = match mode {
+        OpenMode::Read => libc::O_RDONLY,
+        OpenMode::Truncate => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+        OpenMode::CreateNew => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        OpenMode::Append => libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+        OpenMode::ReadWrite => libc::O_RDWR | libc::O_CREAT,
+    };
+    let permissions: libc::c_uint = 0o666;
+    // SAFETY: `path` is a NUL-terminated string that outlives the call, and the mode is
+    // passed as the unsigned int the variadic call expects.
+    retry(|| check(unsafe { libc::open(path.as_ptr(), flags, permissions) }))
+}
+
+/// Reads from `fd` into `buffer` and returns how many bytes arrived; zero at the end.
+///
+/// # Errors
+///
+/// Returns the system's error.
+pub fn read(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
+        // SAFETY: `buffer` is valid for writes of its whole length.
+        let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if let Ok(count) = usize::try_from(count) {
+            return Ok(count);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Writes all of `bytes` to `fd`.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `EPIPE`.
+pub fn write_all(fd: Fd, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        // SAFETY: `bytes` is valid for reads of its whole length.
+        let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        if let Ok(count) = usize::try_from(count) {
+            bytes = &bytes[count..];
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// The ID of this process.
+#[must_use]
+pub fn pid() -> Pid {
+    // SAFETY: getpid has no preconditions and cannot fail.
+    unsafe { libc::getpid() }
+}
+
+/// The ID of the process that started this one.
+#[must_use]
+pub fn parent_pid() -> Pid {
+    // SAFETY: getppid has no preconditions and cannot fail.
+    unsafe { libc::getppid() }
+}
+
+/// Returns whether `fd` is a terminal.
+#[must_use]
+pub fn is_terminal(fd: Fd) -> bool {
+    // SAFETY: isatty takes an integer and reports a bad descriptor as "not a terminal".
+    unsafe { libc::isatty(fd) == 1 }
+}
+
+/// Sets the file mode creation mask and returns the previous one.
+#[expect(
+    clippy::must_use_candidate,
+    reason = "the call is made for its effect; the previous mask is often not needed"
+)]
+pub fn set_umask(mask: u32) -> u32 {
+    // SAFETY: umask has no preconditions and cannot fail.
+    unsafe { libc::umask(mask) }
+}
+
+/// Sends `signal` to the process `pid`.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ESRCH` when there is no such process.
+pub fn kill(pid: Pid, signal: i32) -> io::Result<()> {
+    // SAFETY: kill takes two integers and no pointers.
+    check(unsafe { libc::kill(pid, signal) }).map(drop)
+}
+
+/// What a process does when a signal arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disposition {
+    /// What the system does by default.
+    Default,
+    /// Nothing.
+    Ignore,
+}
+
+/// Sets what happens when `signal` arrives.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `EINVAL` for a signal that cannot be changed.
+pub fn set_disposition(signal: i32, disposition: Disposition) -> io::Result<()> {
+    let handler = match disposition {
+        Disposition::Default => libc::SIG_DFL,
+        Disposition::Ignore => libc::SIG_IGN,
+    };
+    // SAFETY: SIG_DFL and SIG_IGN are valid handlers for any signal; no Rust code runs in
+    // signal context.
+    if unsafe { libc::signal(signal, handler) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Returns whether the C library's `fnmatch` matches `text` against `pattern`, with the
+/// extended pattern groups of ksh and bash when `extended`.
+///
+/// The shell has its own matcher; this one is the reference its tests compare against.
+#[must_use]
+pub fn fnmatch(pattern: &CStr, text: &CStr, extended: bool) -> bool {
+    /// `FNM_EXTMATCH`, a GNU extension the `libc` crate does not name.
+    const EXTENDED: c_int = 1 << 5;
+    let flags = if extended { EXTENDED } else { 0 };
+    // SAFETY: both arguments are NUL-terminated strings that outlive the call.
+    unsafe { libc::fnmatch(pattern.as_ptr(), text.as_ptr(), flags) == 0 }
+}
+
+/// The real and effective user IDs of this process.
+#[must_use]
+pub fn user_ids() -> (u32, u32) {
+    // SAFETY: getuid and geteuid have no preconditions and cannot fail.
+    unsafe { (libc::getuid(), libc::geteuid()) }
+}
+
+/// The real and effective group IDs of this process.
+#[must_use]
+pub fn group_ids() -> (u32, u32) {
+    // SAFETY: getgid and getegid have no preconditions and cannot fail.
+    unsafe { (libc::getgid(), libc::getegid()) }
+}
+
+/// Returns whether this process may access `path` in the given way.
+#[must_use]
+pub fn can_access(path: &CStr, access: Access) -> bool {
+    let mode = match access {
+        Access::Read => libc::R_OK,
+        Access::Write => libc::W_OK,
+        Access::Execute => libc::X_OK,
+    };
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) == 0 }
+}
+
+/// A way of accessing a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Reading it.
+    Read,
+    /// Writing to it.
+    Write,
+    /// Executing it, or searching it if it is a directory.
+    Execute,
+}
+
+/// The home directory of the user named `user`, from the user database.
+#[must_use]
+pub fn home_dir(user: &CStr) -> Option<Vec<u8>> {
+    let mut buffer = vec![0 as libc::c_char; 4096];
+    loop {
+        // SAFETY: an all-zero passwd is a valid value: its fields are integers and pointers.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `user` is NUL-terminated, `entry` and `found` are valid places to write
+        // to, and the buffer is valid for writes of the length given.
+        let result = unsafe {
+            libc::getpwnam_r(
+                user.as_ptr(),
+                &raw mut entry,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &raw mut found,
+            )
+        };
+        if result == libc::ERANGE && buffer.len() < (1 << 20) {
+            buffer.resize(buffer.len() * 4, 0);
+            continue;
+        }
+        if result != 0 || found.is_null() || entry.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: on success pw_dir points to a NUL-terminated string inside `buffer`,
+        // which is alive and unchanged until the end of this block.
+        let home = unsafe { CStr::from_ptr(entry.pw_dir) };
+        return Some(home.to_bytes().to_vec());
+    }
+}
+
+/// The signals a shell knows by name, without the `SIG` prefix.
+const SIGNALS: &[(&str, c_int)] = &[
+    ("HUP", libc::SIGHUP),
+    ("INT", libc::SIGINT),
+    ("QUIT", libc::SIGQUIT),
+    ("ILL", libc::SIGILL),
+    ("TRAP", libc::SIGTRAP),
+    ("ABRT", libc::SIGABRT),
+    ("BUS", libc::SIGBUS),
+    ("FPE", libc::SIGFPE),
+    ("KILL", libc::SIGKILL),
+    ("USR1", libc::SIGUSR1),
+    ("SEGV", libc::SIGSEGV),
+    ("USR2", libc::SIGUSR2),
+    ("PIPE", libc::SIGPIPE),
+    ("ALRM", libc::SIGALRM),
+    ("TERM", libc::SIGTERM),
+    ("CHLD", libc::SIGCHLD),
+    ("CONT", libc::SIGCONT),
+    ("STOP", libc::SIGSTOP),
+    ("TSTP", libc::SIGTSTP),
+    ("TTIN", libc::SIGTTIN),
+    ("TTOU", libc::SIGTTOU),
+    ("URG", libc::SIGURG),
+    ("XCPU", libc::SIGXCPU),
+    ("XFSZ", libc::SIGXFSZ),
+    ("VTALRM", libc::SIGVTALRM),
+    ("PROF", libc::SIGPROF),
+    ("WINCH", libc::SIGWINCH),
+    ("IO", libc::SIGIO),
+    ("PWR", libc::SIGPWR),
+    ("SYS", libc::SIGSYS),
+];
+
+/// The number of the signal named `name`, with or without the `SIG` prefix, in any case.
+#[must_use]
+pub fn signal_number(name: &str) -> Option<i32> {
+    let name = name.to_ascii_uppercase();
+    let name = name.strip_prefix("SIG").unwrap_or(&name);
+    let found = SIGNALS.iter().find(|(known, _)| *known == name);
+    found.map(|&(_, number)| number)
+}
+
+/// The name of the signal `number`, without the `SIG` prefix.
+#[must_use]
+pub fn signal_name(number: i32) -> Option<&'static str> {
+    let found = SIGNALS.iter().find(|&&(_, known)| known == number);
+    found.map(|&(name, _)| name)
+}
+
+/// The names and numbers of the signals a shell knows, in numeric order.
+pub fn signals() -> impl Iterator<Item = (&'static str, i32)> {
+    SIGNALS.iter().copied()
+}
+
+/// Processor time used, in user mode and in the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CpuTime {
+    /// Time spent running the program's own code.
+    pub user: Duration,
+    /// Time the kernel spent working for the program.
+    pub system: Duration,
+}
+
+/// Whose processor time to report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Who {
+    /// This process.
+    Own,
+    /// The children of this process that have been waited for.
+    Children,
+}
+
+/// The processor time used so far.
+#[must_use]
+pub fn cpu_time(who: Who) -> CpuTime {
+    let who = match who {
+        Who::Own => libc::RUSAGE_SELF,
+        Who::Children => libc::RUSAGE_CHILDREN,
+    };
+    // SAFETY: an all-zero rusage is a valid value: every field is an integer.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is a valid place for getrusage to write to.
+    if unsafe { libc::getrusage(who, &raw mut usage) } != 0 {
+        return CpuTime::default();
+    }
+    let duration = |time: libc::timeval| {
+        let seconds = u64::try_from(time.tv_sec).unwrap_or(0);
+        let micros = u64::try_from(time.tv_usec).unwrap_or(0);
+        Duration::from_secs(seconds) + Duration::from_micros(micros)
+    };
+    CpuTime {
+        user: duration(usage.ru_utime),
+        system: duration(usage.ru_stime),
+    }
+}
+
+/// A compiled POSIX extended regular expression, as `[[ text =~ regex ]]` uses.
+pub struct Regex {
+    compiled: libc::regex_t,
+    /// How many parenthesized groups the expression has.
+    groups: usize,
+}
+
+/// Counts the parenthesized groups of an extended regular expression: the parentheses that
+/// are not escaped and not inside a bracket expression.
+fn count_groups(pattern: &[u8]) -> usize {
+    let mut groups = 0;
+    let mut index = 0;
+    while index < pattern.len() {
+        match pattern[index] {
+            b'\\' => index += 1,
+            b'(' => groups += 1,
+            b'[' => {
+                // A closing bracket right after the opening one, or after a caret, is literal.
+                index += 1;
+                if pattern.get(index) == Some(&b'^') {
+                    index += 1;
+                }
+                if pattern.get(index) == Some(&b']') {
+                    index += 1;
+                }
+                while index < pattern.len() && pattern[index] != b']' {
+                    let class = pattern[index] == b'['
+                        && matches!(pattern.get(index + 1), Some(b':' | b'.' | b'='));
+                    if class {
+                        let kind = pattern[index + 1];
+                        index += 2;
+                        while index < pattern.len()
+                            && !(pattern[index] == kind && pattern.get(index + 1) == Some(&b']'))
+                        {
+                            index += 1;
+                        }
+                        index += 1;
+                    }
+                    index += 1;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    groups
+}
+
+impl std::fmt::Debug for Regex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Regex").finish_non_exhaustive()
+    }
+}
+
+/// How letters compare in a [`Regex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Case {
+    /// Upper and lower case differ.
+    Sensitive,
+    /// Upper and lower case are the same.
+    Insensitive,
+}
+
+impl Regex {
+    /// Compiles `pattern`, or returns `None` if it is not a valid expression.
+    #[must_use]
+    pub fn new(pattern: &CStr, case: Case) -> Option<Self> {
+        let mut flags = libc::REG_EXTENDED;
+        if case == Case::Insensitive {
+            flags |= libc::REG_ICASE;
+        }
+        // SAFETY: an all-zero regex_t is a valid value for regcomp to overwrite.
+        let mut compiled: libc::regex_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `compiled` is a valid place to write to and `pattern` is NUL-terminated.
+        let result = unsafe { libc::regcomp(&raw mut compiled, pattern.as_ptr(), flags) };
+        (result == 0).then(|| Regex {
+            compiled,
+            groups: count_groups(pattern.to_bytes()),
+        })
+    }
+
+    /// Matches `text` and returns the byte range of the whole match followed by those of
+    /// the parenthesized groups; `None` for a group that took no part, or when nothing
+    /// matches.
+    #[must_use]
+    pub fn captures(&self, text: &CStr) -> Option<Vec<Option<(usize, usize)>>> {
+        let unset = libc::regmatch_t {
+            rm_so: -1,
+            rm_eo: -1,
+        };
+        let mut groups = vec![unset; self.groups + 1];
+        // SAFETY: `compiled` came from a successful regcomp, `text` is NUL-terminated and
+        // `groups` is valid for writes of the count given.
+        let result = unsafe {
+            libc::regexec(
+                &raw const self.compiled,
+                text.as_ptr(),
+                groups.len(),
+                groups.as_mut_ptr(),
+                0,
+            )
+        };
+        if result != 0 {
+            return None;
+        }
+        let range = |group: &libc::regmatch_t| {
+            let start = usize::try_from(group.rm_so).ok()?;
+            let end = usize::try_from(group.rm_eo).ok()?;
+            Some((start, end))
+        };
+        Some(groups.iter().map(range).collect())
+    }
+}
+
+impl Drop for Regex {
+    fn drop(&mut self) {
+        // SAFETY: `compiled` came from a successful regcomp and is freed exactly once.
+        unsafe { libc::regfree(&raw mut self.compiled) };
+    }
+}
+
+/// Catches `signal` by recording that it arrived; [`take_pending_signals`] reports it.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `EINVAL` for a signal that cannot be caught.
+pub fn catch_signal(signal: i32) -> io::Result<()> {
+    extern "C" fn record(signal: c_int) {
+        if let Some(flag) = usize::try_from(signal)
+            .ok()
+            .and_then(|index| PENDING.get(index))
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    let handler: extern "C" fn(c_int) = record;
+    // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+    if unsafe { libc::signal(signal, handler as libc::sighandler_t) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Blocks every signal in the calling thread, so that the process's other threads get them.
+pub fn block_signals() {
+    set_signal_mask(libc::SIG_BLOCK);
+}
+
+/// Lets every signal reach the calling thread again.
+pub fn unblock_signals() {
+    set_signal_mask(libc::SIG_UNBLOCK);
+}
+
+fn set_signal_mask(how: c_int) {
+    // SAFETY: an all-zero sigset_t is a valid value for sigfillset to overwrite, the set is
+    // valid for both calls, and a null pointer for the old mask is allowed.
+    unsafe {
+        let mut all: libc::sigset_t = std::mem::zeroed();
+        libc::sigfillset(&raw mut all);
+        libc::pthread_sigmask(how, &raw const all, std::ptr::null_mut());
+    }
+}
+
+/// One flag for each signal number that [`catch_signal`] can record.
+static PENDING: [AtomicBool; 65] = [const { AtomicBool::new(false) }; 65];
+
+/// The caught signals that arrived since the last call, in numeric order.
+pub fn take_pending_signals() -> impl Iterator<Item = i32> {
+    let taken = PENDING.iter().enumerate();
+    taken.filter_map(|(signal, flag)| {
+        let signal = i32::try_from(signal).ok()?;
+        flag.swap(false, Ordering::Relaxed).then_some(signal)
+    })
+}
+
+/// Moves the read position of `fd` back by `count` bytes, to return input that was read
+/// ahead. Fails on a pipe or a terminal.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ESPIPE`.
+pub fn unread(fd: Fd, count: usize) -> io::Result<()> {
+    let back = libc::off_t::try_from(count).map_err(|_| io::ErrorKind::InvalidInput)?;
+    // SAFETY: lseek takes integers and no pointers.
+    if unsafe { libc::lseek(fd, -back, libc::SEEK_CUR) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pipe_carries_bytes_from_its_write_end_to_its_read_end() {
+        let (reader, writer) = pipe().expect("a pipe");
+        write_all(writer, b"hello").expect("writing to the pipe");
+        close(writer);
+        let mut buffer = [0; 16];
+        let count = read(reader, &mut buffer).expect("reading from the pipe");
+        assert_eq!(&buffer[..count], b"hello");
+        assert_eq!(read(reader, &mut buffer).expect("reading at the end"), 0);
+        close(reader);
+    }
+
+    #[test]
+    fn a_child_reports_its_exit_status() {
+        match fork().expect("a child process") {
+            Fork::Child => exit(7),
+            Fork::Parent(child) => {
+                assert_eq!(
+                    wait(child).expect("the child's status"),
+                    WaitStatus::Exited(7)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_regex_reports_its_groups() {
+        let regex = Regex::new(c"^([a-z]+)-([0-9]+)?[()]$", Case::Sensitive).expect("valid");
+        let groups = regex.captures(c"abc-(").expect("matches");
+        assert_eq!(groups, [Some((0, 5)), Some((0, 3)), None]);
+        assert!(regex.captures(c"abc").is_none());
+        assert!(Regex::new(c"(", Case::Sensitive).is_none());
+    }
+
+    #[test]
+    fn signals_have_names_and_numbers() {
+        assert_eq!(signal_number("sigterm"), Some(15));
+        assert_eq!(signal_name(2), Some("INT"));
+    }
+
+    #[test]
+    fn a_saved_descriptor_is_out_of_the_way_and_closes() {
+        let (reader, writer) = pipe().expect("a pipe");
+        let saved = dup_above(reader, 10).expect("a copy of the read end");
+        assert!(saved >= 10, "copy {saved} is in the range scripts use");
+        close(saved);
+        assert!(!is_open(saved));
+        close(reader);
+        close(writer);
+    }
+}

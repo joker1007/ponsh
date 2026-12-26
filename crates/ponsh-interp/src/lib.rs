@@ -1,0 +1,17 @@
+//! The interpreter of the ponsh shell.
+//!
+//! A [`Shell`] holds the state of one shell and runs source text: it expands words, runs
+//! commands and builtins, and applies redirections.
+
+mod builtins;
+mod escape;
+mod exec;
+mod expand;
+mod fields;
+mod redirect;
+mod shell;
+mod test;
+mod util;
+mod vars;
+
+pub use shell::Shell;

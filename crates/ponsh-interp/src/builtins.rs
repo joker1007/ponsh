@@ -1,0 +1,1587 @@
+//! The builtin commands.
+
+#![expect(
+    clippy::unnecessary_wraps,
+    reason = "every builtin has the one signature, whether or not it can stop the shell"
+)]
+
+use crate::escape::{self, Dialect};
+use crate::exec::{Assign, Rhs};
+use crate::shell::{Exec, Flow, Shell};
+use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int};
+use crate::vars::{Value, Var};
+use std::fmt::Write as _;
+
+mod dirs;
+mod printf;
+mod read;
+
+/// A builtin command. The first argument is the name it was called by. The result is the
+/// exit status.
+pub(crate) type Builtin = fn(&mut Shell, &[Bytes]) -> Exec<i32>;
+
+/// The builtin spelled `name`.
+pub(crate) fn find(name: &[u8]) -> Option<Builtin> {
+    Some(match name {
+        b":" | b"true" => |_, _| Ok(0),
+        b"false" => |_, _| Ok(1),
+        b"echo" => echo,
+        b"printf" => printf::printf,
+        b"test" | b"[" => crate::test::test,
+        b"cd" => dirs::cd,
+        b"pwd" => dirs::pwd,
+        b"pushd" => dirs::pushd,
+        b"popd" => dirs::popd,
+        b"dirs" => dirs::dirs,
+        b"exit" => exit,
+        b"return" => return_,
+        b"break" | b"continue" => break_,
+        b"shift" => shift,
+        b"set" => set,
+        b"unset" => unset,
+        b"read" => read::read,
+        b"mapfile" | b"readarray" => read::mapfile,
+        b"eval" => eval,
+        b"." | b"source" => source,
+        b"trap" => trap,
+        b"getopts" => getopts,
+        b"wait" => wait,
+        b"command" => command,
+        b"builtin" => builtin,
+        b"type" => type_,
+        b"let" => let_,
+        b"shopt" => shopt,
+        b"exec" => exec,
+        b"umask" => umask,
+        b"alias" => alias,
+        b"unalias" => unalias,
+        b"hash" => hash,
+        b"kill" => kill,
+        b"times" => times,
+        _ => return None,
+    })
+}
+
+/// Returns whether `name` is a builtin whose arguments may be assignments.
+pub(crate) fn is_declaration(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"declare" | b"typeset" | b"local" | b"export" | b"readonly"
+    )
+}
+
+/// Returns whether `name` is a reserved word.
+fn is_keyword(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"if"
+            | b"then"
+            | b"else"
+            | b"elif"
+            | b"fi"
+            | b"case"
+            | b"esac"
+            | b"for"
+            | b"select"
+            | b"while"
+            | b"until"
+            | b"do"
+            | b"done"
+            | b"in"
+            | b"function"
+            | b"time"
+            | b"{"
+            | b"}"
+            | b"!"
+            | b"[["
+            | b"]]"
+            | b"coproc"
+    )
+}
+
+/// Writes `text` to standard output and returns the exit status of the builtin.
+pub(crate) fn print(shell: &Shell, text: &[u8]) -> i32 {
+    match ponsh_sys::write_all(ponsh_sys::STDOUT, text) {
+        Ok(()) => 0,
+        Err(error) => {
+            shell.report(format_args!("write error: {}", describe(&error)));
+            1
+        }
+    }
+}
+
+/// Reports a usage error of the builtin `args[0]` and returns the status for it.
+fn usage(shell: &Shell, args: &[Bytes], message: &str) -> Exec<i32> {
+    shell.report(format_args!("{}: {message}", lossy(&args[0])));
+    Ok(2)
+}
+
+/// The operands of `args`: what follows the name, without a leading `--`.
+fn operands(args: &[Bytes]) -> &[Bytes] {
+    match args.get(1) {
+        Some(first) if first == b"--" => &args[2..],
+        _ => &args[1..],
+    }
+}
+
+fn echo(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let mut newline = true;
+    let mut escapes = false;
+    let mut words = &args[1..];
+    while let Some((first, rest)) = words.split_first() {
+        let flags = match first.strip_prefix(b"-") {
+            Some(flags) if !flags.is_empty() && flags.iter().all(|flag| b"neE".contains(flag)) => {
+                flags
+            }
+            _ => break,
+        };
+        for flag in flags {
+            match flag {
+                b'n' => newline = false,
+                b'e' => escapes = true,
+                _ => escapes = false,
+            }
+        }
+        words = rest;
+    }
+    let mut line = Bytes::new();
+    for (index, word) in words.iter().enumerate() {
+        if index > 0 {
+            line.push(b' ');
+        }
+        if escapes {
+            let (text, stopped) = escape::unescape(word, Dialect::Echo);
+            line.extend_from_slice(&text);
+            if stopped {
+                return Ok(print(shell, &line));
+            }
+        } else {
+            line.extend_from_slice(word);
+        }
+    }
+    if newline {
+        line.push(b'\n');
+    }
+    Ok(print(shell, &line))
+}
+
+/// The number a builtin was given as its optional argument.
+fn count_operand(shell: &Shell, args: &[Bytes], default: i64) -> Result<i64, i32> {
+    match operands(args).first() {
+        None => Ok(default),
+        Some(text) => parse_int(text).ok_or_else(|| {
+            shell.report(format_args!(
+                "{}: {}: numeric argument required",
+                lossy(&args[0]),
+                lossy(text)
+            ));
+            2
+        }),
+    }
+}
+
+fn exit(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let status = match count_operand(shell, args, i64::from(shell.status)) {
+        Ok(status) => (status & 0xff) as i32,
+        Err(status) => status,
+    };
+    shell.status = status;
+    Err(Flow::Exit)
+}
+
+fn return_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    if shell.call_stack.is_empty() && shell.source_depth == 0 {
+        shell.report(format_args!(
+            "return: can only return from a function or sourced script"
+        ));
+        return Ok(2);
+    }
+    let status = match count_operand(shell, args, i64::from(shell.status)) {
+        Ok(status) => (status & 0xff) as i32,
+        Err(status) => status,
+    };
+    shell.status = status;
+    Err(Flow::Return)
+}
+
+fn break_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let levels = match count_operand(shell, args, 1) {
+        Ok(levels) if levels >= 1 => u32::try_from(levels).unwrap_or(u32::MAX),
+        Ok(_) => {
+            shell.report(format_args!("{}: loop count out of range", lossy(&args[0])));
+            return Ok(1);
+        }
+        Err(status) => return Ok(status),
+    };
+    if shell.loop_depth == 0 {
+        shell.report(format_args!(
+            "{}: only meaningful in a loop",
+            lossy(&args[0])
+        ));
+        return Ok(0);
+    }
+    let levels = levels.min(shell.loop_depth);
+    shell.status = 0;
+    Err(if args[0] == b"break" {
+        Flow::Break(levels)
+    } else {
+        Flow::Continue(levels)
+    })
+}
+
+fn shift(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let count = match count_operand(shell, args, 1) {
+        Ok(count) => count,
+        Err(status) => return Ok(status),
+    };
+    match usize::try_from(count) {
+        Ok(count) if count <= shell.positional.len() => {
+            shell.positional.drain(..count);
+            Ok(0)
+        }
+        _ => Ok(1),
+    }
+}
+
+impl Shell {
+    /// The option of `set -o` spelled `name`.
+    pub(crate) fn option_by_name(&mut self, name: &str) -> Option<&mut bool> {
+        let options = &mut self.options;
+        Some(match name {
+            "allexport" => &mut options.allexport,
+            "errexit" => &mut options.errexit,
+            "noclobber" => &mut options.noclobber,
+            "noglob" => &mut options.noglob,
+            "nounset" => &mut options.nounset,
+            "pipefail" => &mut options.pipefail,
+            "verbose" => &mut options.verbose,
+            "xtrace" => &mut options.xtrace,
+            _ => return None,
+        })
+    }
+
+    /// The option of `shopt` spelled `name`.
+    fn shopt_by_name(&mut self, name: &str) -> Option<&mut bool> {
+        let options = &mut self.shopts;
+        Some(match name {
+            "dotglob" => &mut options.dotglob,
+            "extglob" => &mut options.extglob,
+            "failglob" => &mut options.failglob,
+            "globstar" => &mut options.globstar,
+            "nocaseglob" => &mut options.nocaseglob,
+            "nocasematch" => &mut options.nocasematch,
+            "nullglob" => &mut options.nullglob,
+            "expand_aliases" => &mut options.expand_aliases,
+            "lastpipe" => &mut options.lastpipe,
+            "inherit_errexit" => &mut options.inherit_errexit,
+            _ => return None,
+        })
+    }
+}
+
+/// The names of the options of `set -o`, with the letter of each that has one.
+const SET_OPTIONS: &[(&str, Option<u8>)] = &[
+    ("allexport", Some(b'a')),
+    ("errexit", Some(b'e')),
+    ("noclobber", Some(b'C')),
+    ("noglob", Some(b'f')),
+    ("nounset", Some(b'u')),
+    ("pipefail", None),
+    ("verbose", Some(b'v')),
+    ("xtrace", Some(b'x')),
+];
+
+/// Options of `set` that bash has and that are accepted without effect.
+const IGNORED_SET_OPTIONS: &[&str] = &[
+    "braceexpand",
+    "emacs",
+    "vi",
+    "hashall",
+    "histexpand",
+    "history",
+    "ignoreeof",
+    "interactive-comments",
+    "monitor",
+    "notify",
+    "posix",
+    "physical",
+    "privileged",
+    "keyword",
+    "onecmd",
+    "noexec",
+    "errtrace",
+    "functrace",
+];
+
+const SHOPT_OPTIONS: &[&str] = &[
+    "dotglob",
+    "expand_aliases",
+    "extglob",
+    "failglob",
+    "globstar",
+    "inherit_errexit",
+    "lastpipe",
+    "nocaseglob",
+    "nocasematch",
+    "nullglob",
+];
+
+/// A value as `set` and `declare -p` print it inside double quotes.
+fn double_quoted(text: &[u8]) -> Bytes {
+    let mut out = Bytes::with_capacity(text.len() + 2);
+    out.push(b'"');
+    for &byte in text {
+        if matches!(byte, b'"' | b'\\' | b'$' | b'`') {
+            out.push(b'\\');
+        }
+        out.push(byte);
+    }
+    out.push(b'"');
+    out
+}
+
+/// A value as it can be read back, quoted only if it has to be.
+fn shell_quoted(text: &[u8]) -> Bytes {
+    let plain = !text.is_empty()
+        && text
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-./=:,+@%".contains(byte));
+    if plain {
+        text.to_vec()
+    } else {
+        escape::quote_single(text)
+    }
+}
+
+fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    if args.len() == 1 {
+        let mut lines: Vec<Bytes> = Vec::new();
+        for (name, var) in shell.vars.iter() {
+            if let Some(Value::Scalar(text)) = &var.value {
+                let mut line = name.as_bytes().to_vec();
+                line.push(b'=');
+                line.extend_from_slice(&shell_quoted(text));
+                line.push(b'\n');
+                lines.push(line);
+            }
+        }
+        lines.sort_unstable();
+        return Ok(print(shell, &lines.concat()));
+    }
+    let mut index = 1;
+    while let Some(arg) = args.get(index) {
+        let (enable, flags) = match arg.split_first() {
+            Some((b'-', flags)) => (true, flags),
+            Some((b'+', flags)) => (false, flags),
+            _ => break,
+        };
+        index += 1;
+        if arg == b"--" {
+            shell.positional = args[index..].to_vec();
+            return Ok(0);
+        }
+        if arg == b"-" {
+            break;
+        }
+        for &flag in flags {
+            if flag == b'o' {
+                let Some(name) = args.get(index) else {
+                    let mut listing = String::new();
+                    for (name, _) in SET_OPTIONS {
+                        let on = shell.option_by_name(name).is_some_and(|option| *option);
+                        if enable {
+                            let _ =
+                                writeln!(listing, "{name:<15}\t{}", if on { "on" } else { "off" });
+                        } else {
+                            let _ = writeln!(listing, "set {}o {name}", if on { '-' } else { '+' });
+                        }
+                    }
+                    return Ok(print(shell, listing.as_bytes()));
+                };
+                index += 1;
+                let name = lossy(name).into_owned();
+                match shell.option_by_name(&name) {
+                    Some(option) => *option = enable,
+                    None if IGNORED_SET_OPTIONS.contains(&name.as_str()) => {}
+                    None => return usage(shell, args, &format!("{name}: invalid option name")),
+                }
+                continue;
+            }
+            let name = SET_OPTIONS.iter().find(|(_, letter)| *letter == Some(flag));
+            match name.and_then(|(name, _)| shell.option_by_name(name)) {
+                Some(option) => *option = enable,
+                None if b"hBHmbEPTknpt".contains(&flag) => {}
+                None => {
+                    return usage(
+                        shell,
+                        args,
+                        &format!("-{}: invalid option", char::from(flag)),
+                    );
+                }
+            }
+        }
+    }
+    if index < args.len() {
+        shell.positional = args[index..].to_vec();
+    }
+    Ok(0)
+}
+
+fn shopt(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let mut change = None;
+    let mut quiet = false;
+    let mut reusable = false;
+    let mut set_options = false;
+    let mut index = 1;
+    while let Some(flags) = args.get(index).and_then(|arg| arg.strip_prefix(b"-")) {
+        for flag in flags {
+            match flag {
+                b's' => change = Some(true),
+                b'u' => change = Some(false),
+                b'q' => quiet = true,
+                b'o' => set_options = true,
+                b'p' => reusable = true,
+                _ => return usage(shell, args, "invalid option"),
+            }
+        }
+        index += 1;
+    }
+    let names: Vec<String> = args[index..]
+        .iter()
+        .map(|name| lossy(name).into_owned())
+        .collect();
+    let all: Vec<String> = if set_options {
+        SET_OPTIONS
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect()
+    } else {
+        SHOPT_OPTIONS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect()
+    };
+    let listed = names.is_empty();
+    let mut status = 0;
+    let mut listing = String::new();
+    for name in if listed { &all } else { &names } {
+        let option = if set_options {
+            shell.option_by_name(name)
+        } else {
+            shell.shopt_by_name(name)
+        };
+        let Some(option) = option else {
+            if change.is_none() || !listed {
+                shell.report(format_args!("shopt: {name}: invalid shell option name"));
+                status = 1;
+            }
+            continue;
+        };
+        match change {
+            Some(value) if !listed => *option = value,
+            Some(value) if *option != value => {}
+            _ => {
+                if !*option && !listed {
+                    status = 1;
+                }
+                let _ = match (reusable, set_options, *option) {
+                    (false, _, on) => {
+                        writeln!(listing, "{name:<20}\t{}", if on { "on" } else { "off" })
+                    }
+                    (true, false, on) => {
+                        writeln!(listing, "shopt -{} {name}", if on { 's' } else { 'u' })
+                    }
+                    (true, true, on) => {
+                        writeln!(listing, "set {}o {name}", if on { '-' } else { '+' })
+                    }
+                };
+            }
+        }
+    }
+    if !quiet && !listing.is_empty() {
+        return Ok(print(shell, listing.as_bytes()).max(status));
+    }
+    Ok(status)
+}
+
+fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let mut names = &args[1..];
+    let mut functions = false;
+    let mut variables = false;
+    while let Some((first, rest)) = names.split_first() {
+        match first.as_slice() {
+            b"-f" => functions = true,
+            b"-v" => variables = true,
+            b"-n" => {}
+            b"--" => {
+                names = rest;
+                break;
+            }
+            _ => break,
+        }
+        names = rest;
+    }
+    let mut status = 0;
+    for name in names {
+        if functions {
+            shell.functions.remove(name);
+            continue;
+        }
+        let text = lossy(name).into_owned();
+        let (variable, subscript) = match text.split_once('[') {
+            Some((variable, rest)) if rest.ends_with(']') => {
+                (variable, Some(&rest[..rest.len() - 1]))
+            }
+            _ => (text.as_str(), None),
+        };
+        if !is_name(variable.as_bytes()) {
+            shell.report(format_args!("unset: {text}: not a valid identifier"));
+            status = 1;
+            continue;
+        }
+        let existed = shell.vars.get(variable).is_some();
+        if let Err(message) = shell.unset(variable, subscript.map(str::as_bytes)) {
+            shell.report(format_args!("unset: {message}"));
+            status = 1;
+        }
+        if !existed && !variables {
+            shell.functions.remove(name);
+        }
+    }
+    Ok(status)
+}
+
+fn eval(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let source = operands(args).join(&b' ');
+    shell.status = 0;
+    shell.run_text(&lossy(&source))?;
+    Ok(shell.status)
+}
+
+fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let operands = operands(args);
+    let Some(name) = operands.first() else {
+        return usage(shell, args, "filename argument required");
+    };
+    let path = if name.contains(&b'/') {
+        Some(name.clone())
+    } else {
+        let search = shell
+            .lookup("PATH")
+            .map_or_default(std::borrow::Cow::into_owned);
+        let candidates = search.split(|&byte| byte == b':').map(|directory| {
+            let mut path = if directory.is_empty() {
+                b".".to_vec()
+            } else {
+                directory.to_vec()
+            };
+            path.push(b'/');
+            path.extend_from_slice(name);
+            path
+        });
+        let is_file =
+            |path: &Bytes| std::fs::metadata(os_str(path)).is_ok_and(|file| file.is_file());
+        candidates.chain([name.clone()]).find(is_file)
+    };
+    let text = path.as_ref().map(|path| std::fs::read(os_str(path)));
+    let text = match text {
+        Some(Ok(text)) => text,
+        Some(Err(error)) => {
+            shell.report(format_args!("{}: {}", lossy(name), describe(&error)));
+            return Ok(1);
+        }
+        None => {
+            shell.report(format_args!("{}: file not found", lossy(name)));
+            return Ok(1);
+        }
+    };
+    let saved = (operands.len() > 1)
+        .then(|| std::mem::replace(&mut shell.positional, operands[1..].to_vec()));
+    shell.source_depth += 1;
+    shell.status = 0;
+    let result = shell.run_text(&lossy(&text));
+    shell.source_depth -= 1;
+    if let Some(saved) = saved {
+        shell.positional = saved;
+    }
+    match result {
+        Ok(()) | Err(Flow::Return) => Ok(shell.status),
+        Err(flow) => Err(flow),
+    }
+}
+
+/// The name a trap condition is stored under: `EXIT`, `ERR`, `DEBUG`, `RETURN` or a signal
+/// name without `SIG`.
+fn condition_name(text: &[u8]) -> Option<String> {
+    let text = lossy(text).to_ascii_uppercase();
+    let name = text.strip_prefix("SIG").unwrap_or(&text);
+    if matches!(name, "EXIT" | "ERR" | "DEBUG" | "RETURN") {
+        return Some(name.to_owned());
+    }
+    if name == "0" {
+        return Some("EXIT".to_owned());
+    }
+    let number = match name.parse::<i32>() {
+        Ok(number) => Some(number),
+        Err(_) => ponsh_sys::signal_number(name),
+    };
+    number.and_then(ponsh_sys::signal_name).map(str::to_owned)
+}
+
+fn trap(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let mut operands = operands(args);
+    if operands.first().is_some_and(|first| first == b"-l") {
+        let names: Vec<String> = ponsh_sys::signals()
+            .map(|(name, number)| format!("{number}) SIG{name}\n"))
+            .collect();
+        return Ok(print(shell, names.concat().as_bytes()));
+    }
+    let listing = operands.is_empty() || operands[0] == b"-p";
+    if listing {
+        let mut text = Bytes::new();
+        for (name, command) in &shell.traps {
+            text.extend_from_slice(b"trap -- ");
+            text.extend_from_slice(&escape::quote_single(command));
+            let prefix = if ponsh_sys::signal_number(name).is_some() {
+                " SIG"
+            } else {
+                " "
+            };
+            text.extend_from_slice(format!("{prefix}{name}\n").as_bytes());
+        }
+        return Ok(print(shell, &text));
+    }
+    // A first operand that is a number means every operand is a condition to reset.
+    let reset_all = operands[0].iter().all(u8::is_ascii_digit) && !operands[0].is_empty();
+    let action = if reset_all || operands.len() == 1 {
+        None
+    } else {
+        let action = &operands[0];
+        operands = &operands[1..];
+        (action != b"-").then(|| action.clone())
+    };
+    let mut status = 0;
+    for condition in operands {
+        let Some(name) = condition_name(condition) else {
+            shell.report(format_args!(
+                "trap: {}: invalid signal specification",
+                lossy(condition)
+            ));
+            status = 1;
+            continue;
+        };
+        let signal = ponsh_sys::signal_number(&name);
+        match &action {
+            None => {
+                shell.traps.remove(&name);
+                if let Some(signal) = signal {
+                    let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Default);
+                }
+            }
+            Some(command) => {
+                if let Some(signal) = signal {
+                    let _ = if command.is_empty() {
+                        ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Ignore)
+                    } else {
+                        shell.traps_armed = true;
+                        ponsh_sys::catch_signal(signal)
+                    };
+                }
+                shell.traps.insert(name, command.clone());
+            }
+        }
+    }
+    Ok(status)
+}
+
+fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let [_, spec, name, rest @ ..] = args else {
+        return usage(shell, args, "usage: getopts optstring name [arg ...]");
+    };
+    let name = lossy(name).into_owned();
+    let words: Vec<Bytes> = if rest.is_empty() {
+        shell.positional.clone()
+    } else {
+        rest.to_vec()
+    };
+    let (silent, spec) = match spec.split_first() {
+        Some((b':', spec)) => (true, spec),
+        _ => (false, spec.as_slice()),
+    };
+    let mut index = shell
+        .lookup("OPTIND")
+        .and_then(|value| parse_int(&value))
+        .and_then(|index| usize::try_from(index).ok())
+        .unwrap_or(1)
+        .max(1);
+    // The position inside a word of several options is only valid for the word it was
+    // left in.
+    let mut offset = match shell.getopts_state {
+        (word, offset) if word == index => offset,
+        _ => 0,
+    };
+    let finish = |shell: &mut Shell, index: usize| {
+        shell.set(
+            "OPTIND",
+            int_bytes(i64::try_from(index).unwrap_or(i64::MAX)),
+        );
+        shell.getopts_state = (index, 0);
+        shell.set(&name, b"?".to_vec());
+        Ok(1)
+    };
+    let Some(word) = words.get(index - 1) else {
+        return finish(shell, index);
+    };
+    if offset >= word.len() {
+        // The arguments changed since the last call: start this one afresh.
+        offset = 0;
+    }
+    if offset == 0 {
+        if word.len() < 2 || word[0] != b'-' {
+            return finish(shell, index);
+        }
+        if word == b"--" {
+            return finish(shell, index + 1);
+        }
+        offset = 1;
+    }
+    let option = word[offset];
+    offset += 1;
+    let known = spec
+        .iter()
+        .position(|&letter| letter == option && letter != b':');
+    let takes_argument = known.is_some_and(|position| spec.get(position + 1) == Some(&b':'));
+    let mut result = vec![option];
+    let _ = shell.unset("OPTARG", None);
+    if known.is_none() {
+        result = b"?".to_vec();
+        if silent {
+            shell.set("OPTARG", vec![option]);
+        } else {
+            shell.report(format_args!("illegal option -- {}", char::from(option)));
+        }
+    } else if takes_argument {
+        if offset < word.len() {
+            shell.set("OPTARG", word[offset..].to_vec());
+        } else if let Some(argument) = words.get(index) {
+            shell.set("OPTARG", argument.clone());
+            index += 1;
+        } else if silent {
+            result = b":".to_vec();
+            shell.set("OPTARG", vec![option]);
+        } else {
+            result = b"?".to_vec();
+            shell.report(format_args!(
+                "option requires an argument -- {}",
+                char::from(option)
+            ));
+        }
+        offset = word.len();
+    }
+    if offset >= word.len() {
+        index += 1;
+        offset = 0;
+    }
+    shell.set(
+        "OPTIND",
+        int_bytes(i64::try_from(index).unwrap_or(i64::MAX)),
+    );
+    shell.getopts_state = (index, offset);
+    shell.set(&name, result);
+    Ok(0)
+}
+
+fn wait(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let operands = operands(args);
+    if operands.is_empty() {
+        for pid in shell.background.clone() {
+            shell.wait_for(pid);
+        }
+        shell.finished.clear();
+        return Ok(0);
+    }
+    let mut status = 0;
+    for operand in operands {
+        let pid = parse_int(operand).and_then(|pid| ponsh_sys::Pid::try_from(pid).ok());
+        status = match pid {
+            Some(pid)
+                if shell.background.contains(&pid)
+                    || shell.finished.iter().any(|&(ended, _)| ended == pid) =>
+            {
+                shell.wait_for(pid)
+            }
+            _ => 127,
+        };
+    }
+    Ok(status)
+}
+
+/// What a command name stands for.
+enum Kind {
+    Alias(Bytes),
+    Keyword,
+    Function,
+    Builtin,
+    File(Bytes),
+}
+
+fn classify(shell: &mut Shell, name: &[u8]) -> Option<Kind> {
+    if let Some(value) = shell.aliases.get(&*lossy(name)) {
+        return Some(Kind::Alias(value.clone()));
+    }
+    if is_keyword(name) {
+        return Some(Kind::Keyword);
+    }
+    if shell.functions.contains_key(name) {
+        return Some(Kind::Function);
+    }
+    if find(name).is_some() || is_declaration(name) {
+        return Some(Kind::Builtin);
+    }
+    let path = shell.find_command(name)?;
+    crate::test::is_executable_file(&path).then_some(Kind::File(path))
+}
+
+/// The line `type` or `command -V` prints for `name`.
+fn describe_command(name: &[u8], kind: &Kind) -> Bytes {
+    let mut line = name.to_vec();
+    match kind {
+        Kind::Alias(value) => {
+            line.extend_from_slice(b" is aliased to `");
+            line.extend_from_slice(value);
+            line.push(b'\'');
+        }
+        Kind::Keyword => line.extend_from_slice(b" is a shell keyword"),
+        Kind::Function => line.extend_from_slice(b" is a function"),
+        Kind::Builtin => line.extend_from_slice(b" is a shell builtin"),
+        Kind::File(path) => {
+            line.extend_from_slice(b" is ");
+            line.extend_from_slice(path);
+        }
+    }
+    line.push(b'\n');
+    line
+}
+
+fn type_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let mut names = &args[1..];
+    let (mut kind_only, mut path_only) = (false, false);
+    while let Some((first, rest)) = names.split_first() {
+        match first.as_slice() {
+            b"-t" => kind_only = true,
+            b"-p" | b"-P" => path_only = true,
+            b"-a" | b"-f" => {}
+            b"--" => {
+                names = rest;
+                break;
+            }
+            _ => break,
+        }
+        names = rest;
+    }
+    let mut status = 0;
+    let mut text = Bytes::new();
+    for name in names {
+        let Some(kind) = classify(shell, name) else {
+            if !kind_only && !path_only {
+                // What was found so far comes first, as the names were given.
+                print(shell, &std::mem::take(&mut text));
+                shell.report(format_args!("type: {}: not found", lossy(name)));
+            }
+            status = 1;
+            continue;
+        };
+        if kind_only {
+            text.extend_from_slice(match kind {
+                Kind::Alias(_) => b"alias\n",
+                Kind::Keyword => b"keyword\n",
+                Kind::Function => b"function\n",
+                Kind::Builtin => b"builtin\n",
+                Kind::File(_) => b"file\n",
+            });
+        } else if path_only {
+            if let Kind::File(path) = kind {
+                text.extend_from_slice(&path);
+                text.push(b'\n');
+            }
+        } else {
+            text.extend_from_slice(&describe_command(name, &kind));
+        }
+    }
+    Ok(print(shell, &text).max(status))
+}
+
+fn command(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let mut words = &args[1..];
+    let (mut describe, mut verbose) = (false, false);
+    while let Some((first, rest)) = words.split_first() {
+        match first.as_slice() {
+            b"-v" => describe = true,
+            b"-V" => verbose = true,
+            b"-p" => {}
+            b"--" => {
+                words = rest;
+                break;
+            }
+            _ => break,
+        }
+        words = rest;
+    }
+    if !describe && !verbose {
+        if words.is_empty() {
+            return Ok(0);
+        }
+        shell.run_argv(words)?;
+        return Ok(shell.status);
+    }
+    let mut status = 1;
+    let mut text = Bytes::new();
+    for name in words {
+        let Some(kind) = classify(shell, name) else {
+            if verbose {
+                shell.report(format_args!("command: {}: not found", lossy(name)));
+            }
+            continue;
+        };
+        status = 0;
+        if verbose {
+            text.extend_from_slice(&describe_command(name, &kind));
+            continue;
+        }
+        match kind {
+            Kind::Alias(value) => {
+                text.extend_from_slice(b"alias ");
+                text.extend_from_slice(name);
+                text.push(b'=');
+                text.extend_from_slice(&escape::quote_single(&value));
+            }
+            Kind::File(path) => text.extend_from_slice(&path),
+            _ => text.extend_from_slice(name),
+        }
+        text.push(b'\n');
+    }
+    Ok(print(shell, &text).max(status))
+}
+
+fn builtin(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let words = operands(args);
+    let Some(name) = words.first() else {
+        return Ok(0);
+    };
+    if is_declaration(name) {
+        return declare(shell, words, Vec::new());
+    }
+    if let Some(builtin) = find(name) {
+        builtin(shell, words)
+    } else {
+        shell.report(format_args!(
+            "builtin: {}: not a shell builtin",
+            lossy(name)
+        ));
+        Ok(1)
+    }
+}
+
+fn let_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let mut last = 0;
+    for expression in &args[1..] {
+        last = shell.eval_arith(expression)?;
+    }
+    Ok(i32::from(last == 0))
+}
+
+fn exec(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let mut words = operands(args);
+    let mut zeroth = None;
+    while let [flag, rest @ ..] = words {
+        match flag.as_slice() {
+            b"-a" => {
+                zeroth = rest.first();
+                words = rest.get(1..).unwrap_or_default();
+            }
+            b"-c" | b"-l" | b"-cl" | b"-lc" => words = rest,
+            _ => break,
+        }
+    }
+    let Some(name) = words.first() else {
+        return Ok(0);
+    };
+    let Some(path) = shell.find_command(name) else {
+        shell.report(format_args!("exec: {}: not found", lossy(name)));
+        shell.status = 127;
+        return Err(Flow::Exit);
+    };
+    shell.status = match zeroth {
+        Some(zeroth) => {
+            let mut renamed = words.to_vec();
+            renamed[0].clone_from(zeroth);
+            shell.exec_program(&path, &renamed)
+        }
+        None => shell.exec_program(&path, words),
+    };
+    Err(Flow::Exit)
+}
+
+fn umask(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let operands = operands(args);
+    let symbolic = operands.first().is_some_and(|first| first == b"-S");
+    let operands = if symbolic { &operands[1..] } else { operands };
+    if let Some(mask) = operands.first() {
+        let text = lossy(mask);
+        let parsed = if text.starts_with(|first: char| first.is_ascii_digit()) {
+            u32::from_str_radix(&text, 8).ok()
+        } else {
+            let current = ponsh_sys::set_umask(0o022);
+            ponsh_sys::set_umask(current);
+            symbolic_umask(current, &text)
+        };
+        return match parsed {
+            Some(mask) if mask <= 0o777 => {
+                ponsh_sys::set_umask(mask);
+                Ok(0)
+            }
+            _ => {
+                shell.report(format_args!(
+                    "umask: {}: octal number out of range",
+                    lossy(mask)
+                ));
+                Ok(1)
+            }
+        };
+    }
+    let mask = ponsh_sys::set_umask(0o022);
+    ponsh_sys::set_umask(mask);
+    let text = if symbolic {
+        let class = |shift: u32| {
+            let allowed = !(mask >> shift) & 7;
+            let letters = [(4, 'r'), (2, 'w'), (1, 'x')];
+            letters
+                .iter()
+                .filter(|(bit, _)| allowed & bit != 0)
+                .map(|&(_, letter)| letter)
+                .collect::<String>()
+        };
+        format!("u={},g={},o={}\n", class(6), class(3), class(0))
+    } else {
+        format!("{mask:04o}\n")
+    };
+    Ok(print(shell, text.as_bytes()))
+}
+
+/// The mask that `current` becomes by a symbolic mode such as `u=rwx,g=rx,o=`, which names
+/// the permissions to allow; `None` if the mode is malformed.
+fn symbolic_umask(current: u32, mode: &str) -> Option<u32> {
+    let mut allowed = !current & 0o777;
+    for clause in mode.split(',') {
+        let (who, change) = clause.split_at(clause.find(['=', '+', '-'])?);
+        let mut permissions = change.chars();
+        let operator = permissions.next()?;
+        let mut bits = 0;
+        for letter in permissions {
+            bits |= match letter {
+                'r' => 4,
+                'w' => 2,
+                'x' => 1,
+                _ => return None,
+            };
+        }
+        for class in if who.is_empty() { "a" } else { who }.chars() {
+            let shifts: &[u32] = match class {
+                'u' => &[6],
+                'g' => &[3],
+                'o' => &[0],
+                'a' => &[6, 3, 0],
+                _ => return None,
+            };
+            for shift in shifts {
+                match operator {
+                    '=' => allowed = allowed & !(7 << shift) | bits << shift,
+                    '+' => allowed |= bits << shift,
+                    _ => allowed &= !(bits << shift),
+                }
+            }
+        }
+    }
+    Some(!allowed & 0o777)
+}
+
+fn alias(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let line = |name: &str, value: &[u8]| {
+        let mut line = format!("alias {name}=").into_bytes();
+        line.extend_from_slice(&escape::quote_single(value));
+        line.push(b'\n');
+        line
+    };
+    let operands = operands(args);
+    let listing = operands.is_empty() || operands == [b"-p".to_vec()];
+    if listing {
+        let text: Vec<Bytes> = shell
+            .aliases
+            .iter()
+            .map(|(name, value)| line(name, value))
+            .collect();
+        return Ok(print(shell, &text.concat()));
+    }
+    let mut status = 0;
+    let mut text = Bytes::new();
+    for operand in operands {
+        let operand_text = lossy(operand);
+        if let Some((name, value)) = operand_text.split_once('=') {
+            shell
+                .aliases
+                .insert(name.to_owned(), value.as_bytes().to_vec());
+        } else if let Some(value) = shell.aliases.get(&*operand_text) {
+            text.extend_from_slice(&line(&operand_text, value));
+        } else {
+            shell.report(format_args!("alias: {operand_text}: not found"));
+            status = 1;
+        }
+    }
+    Ok(print(shell, &text).max(status))
+}
+
+fn unalias(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let mut status = 0;
+    for operand in operands(args) {
+        if operand == b"-a" {
+            shell.aliases.clear();
+        } else if shell.aliases.remove(&*lossy(operand)).is_none() {
+            shell.report(format_args!("unalias: {}: not found", lossy(operand)));
+            status = 1;
+        }
+    }
+    Ok(status)
+}
+
+fn hash(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    if operands(args).is_empty() {
+        if shell.command_paths.is_empty() {
+            return Ok(print(shell, b"hash: hash table empty\n"));
+        }
+        let mut paths: Vec<&Bytes> = shell.command_paths.values().collect();
+        paths.sort_unstable();
+        let mut text = b"hits\tcommand\n".to_vec();
+        for path in paths {
+            text.extend_from_slice(b"   1\t");
+            text.extend_from_slice(path);
+            text.push(b'\n');
+        }
+        return Ok(print(shell, &text));
+    }
+    let mut status = 0;
+    for operand in operands(args) {
+        if operand == b"-r" {
+            shell.command_paths.clear();
+        } else if !operand.starts_with(b"-") && shell.find_command(operand).is_none() {
+            shell.report(format_args!("hash: {}: not found", lossy(operand)));
+            status = 1;
+        }
+    }
+    Ok(status)
+}
+
+fn kill(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let mut operands = &args[1..];
+    let mut signal = 15;
+    if let Some((first, rest)) = operands.split_first() {
+        let text = lossy(first).into_owned();
+        let spelled = |name: &str| {
+            name.parse::<i32>()
+                .ok()
+                .or_else(|| ponsh_sys::signal_number(name))
+        };
+        if text == "-l" || text == "-L" {
+            let names: Vec<&str> = ponsh_sys::signals().map(|(name, _)| name).collect();
+            return Ok(print(shell, format!("{}\n", names.join(" ")).as_bytes()));
+        }
+        if text == "-s" || text == "-n" {
+            let Some(found) = rest.first().and_then(|name| spelled(&lossy(name))) else {
+                return usage(shell, args, "invalid signal specification");
+            };
+            signal = found;
+            operands = &rest[1..];
+        } else if text == "--" {
+            operands = rest;
+        } else if let Some(name) = text.strip_prefix('-') {
+            let Some(found) = spelled(name) else {
+                return usage(
+                    shell,
+                    args,
+                    &format!("{name}: invalid signal specification"),
+                );
+            };
+            signal = found;
+            operands = rest;
+        }
+    }
+    if operands.is_empty() {
+        return usage(shell, args, "usage: kill [-s sigspec | -sigspec] pid ...");
+    }
+    let mut status = 0;
+    for operand in operands {
+        let pid = parse_int(operand).and_then(|pid| ponsh_sys::Pid::try_from(pid).ok());
+        let sent = match pid {
+            Some(pid) => ponsh_sys::kill(pid, signal).map_err(|error| describe(&error)),
+            None => Err("arguments must be process IDs".to_owned()),
+        };
+        if let Err(message) = sent {
+            shell.report(format_args!("kill: ({}) - {message}", lossy(operand)));
+            status = 1;
+        }
+    }
+    Ok(status)
+}
+
+fn times(shell: &mut Shell, _args: &[Bytes]) -> Exec<i32> {
+    let show = |time: std::time::Duration| {
+        format!("{}m{:.3}s", time.as_secs() / 60, time.as_secs_f64() % 60.0)
+    };
+    let (own, children) = (
+        ponsh_sys::cpu_time(ponsh_sys::Who::Own),
+        ponsh_sys::cpu_time(ponsh_sys::Who::Children),
+    );
+    let text = format!(
+        "{} {}\n{} {}\n",
+        show(own.user),
+        show(own.system),
+        show(children.user),
+        show(children.system)
+    );
+    Ok(print(shell, text.as_bytes()))
+}
+
+/// The attributes `declare` and its relatives set or clear.
+#[derive(Debug, Default, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag for each option letter"
+)]
+struct Attributes {
+    indexed: bool,
+    associative: bool,
+    integer: bool,
+    readonly: bool,
+    exported: bool,
+    lower: bool,
+    upper: bool,
+    nameref: bool,
+    global: bool,
+    print: bool,
+    functions: bool,
+}
+
+/// The line `declare -p` prints for a variable.
+fn declaration(name: &str, var: &Var) -> Bytes {
+    let mut flags = String::new();
+    let letters = [
+        (matches!(var.value, Some(Value::Indexed(_))), 'a'),
+        (matches!(var.value, Some(Value::Assoc(_))), 'A'),
+        (var.integer, 'i'),
+        (var.lower, 'l'),
+        (var.nameref, 'n'),
+        (var.readonly, 'r'),
+        (var.upper, 'u'),
+        (var.exported, 'x'),
+    ];
+    flags.extend(
+        letters
+            .iter()
+            .filter(|(set, _)| *set)
+            .map(|&(_, letter)| letter),
+    );
+    if flags.is_empty() {
+        flags.push('-');
+    }
+    let mut line = format!("declare -{flags} {name}").into_bytes();
+    match &var.value {
+        None => {}
+        Some(Value::Scalar(text)) => {
+            line.push(b'=');
+            line.extend_from_slice(&double_quoted(text));
+        }
+        Some(Value::Indexed(elements)) => {
+            line.extend_from_slice(b"=(");
+            for (index, (key, value)) in elements.iter().enumerate() {
+                if index > 0 {
+                    line.push(b' ');
+                }
+                line.extend_from_slice(format!("[{key}]=").as_bytes());
+                line.extend_from_slice(&double_quoted(value));
+            }
+            line.push(b')');
+        }
+        Some(Value::Assoc(elements)) => {
+            line.extend_from_slice(b"=(");
+            for (key, value) in elements {
+                line.push(b'[');
+                line.extend_from_slice(&shell_quoted(key));
+                line.extend_from_slice(b"]=");
+                line.extend_from_slice(&double_quoted(value));
+                line.push(b' ');
+            }
+            line.push(b')');
+        }
+    }
+    line.push(b'\n');
+    line
+}
+
+/// One operand of a declaration: a name, with a value if one is assigned.
+struct Operand<'a> {
+    name: std::borrow::Cow<'a, str>,
+    subscript: Option<Bytes>,
+    append: bool,
+    value: Option<Rhs>,
+}
+
+/// Reads an operand that came from a word: `name`, `name=value` or `name+=value`.
+fn word_operand(word: &[u8]) -> Operand<'static> {
+    let text = lossy(word);
+    let (target, value) = match text.split_once('=') {
+        Some((target, value)) => (target, Some(value)),
+        None => (&*text, None),
+    };
+    let (target, append) = match target.strip_suffix('+') {
+        Some(target) if value.is_some() => (target, true),
+        _ => (target, false),
+    };
+    let (name, subscript) = match target.split_once('[') {
+        Some((name, rest)) if rest.ends_with(']') => {
+            (name, Some(rest.as_bytes()[..rest.len() - 1].to_vec()))
+        }
+        _ => (target, None),
+    };
+    Operand {
+        name: std::borrow::Cow::Owned(name.to_owned()),
+        subscript,
+        append,
+        value: value.map(|value| Rhs::Scalar(value.as_bytes().to_vec())),
+    }
+}
+
+/// The builtins `declare`, `typeset`, `local`, `export` and `readonly`.
+///
+/// `assigned` holds the arguments the parser recognized as assignments, each with its index
+/// in `args`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the options and the steps of a declaration, in order"
+)]
+pub(crate) fn declare(
+    shell: &mut Shell,
+    args: &[Bytes],
+    assigned: Vec<(usize, Assign)>,
+) -> Exec<i32> {
+    let command = args[0].as_slice();
+    let mut set = Attributes::default();
+    let mut clear = Attributes::default();
+    let mut unexport = false;
+    match command {
+        b"export" => set.exported = true,
+        b"readonly" => set.readonly = true,
+        _ => {}
+    }
+    let mut assigned = assigned.into_iter().peekable();
+    let mut operands: Vec<Operand> = Vec::new();
+    let mut options_done = false;
+    for (index, arg) in args.iter().enumerate().skip(1) {
+        if let Some((_, assign)) = assigned.next_if(|(position, _)| *position == index) {
+            operands.push(Operand {
+                name: std::borrow::Cow::Borrowed(assign.name),
+                subscript: assign.subscript,
+                append: assign.append,
+                value: Some(assign.value),
+            });
+            continue;
+        }
+        let option = match arg.split_first() {
+            Some((sign @ (b'-' | b'+'), flags)) if !options_done && !flags.is_empty() => {
+                Some((*sign == b'-', flags))
+            }
+            _ => None,
+        };
+        let Some((enable, flags)) = option else {
+            operands.push(word_operand(arg));
+            continue;
+        };
+        if arg == b"--" {
+            options_done = true;
+            continue;
+        }
+        let target = if enable { &mut set } else { &mut clear };
+        for flag in flags {
+            match flag {
+                b'a' => target.indexed = true,
+                b'A' => target.associative = true,
+                b'i' => target.integer = true,
+                b'r' => target.readonly = true,
+                b'x' => target.exported = true,
+                b'l' => target.lower = true,
+                b'u' => target.upper = true,
+                b'n' if command == b"export" => unexport = true,
+                b'n' => target.nameref = true,
+                b'g' => target.global = true,
+                b'p' => target.print = true,
+                b'f' | b'F' => target.functions = true,
+                _ => {
+                    return usage(
+                        shell,
+                        args,
+                        &format!("-{}: invalid option", char::from(*flag)),
+                    );
+                }
+            }
+        }
+    }
+    if set.functions {
+        // Function bodies cannot be printed yet; the status still tells whether they exist.
+        let mut status = 0;
+        let mut text = Bytes::new();
+        if command == b"export" {
+            // Functions are not passed on to other shells.
+            return Ok(0);
+        }
+        if operands.is_empty() {
+            let mut names: Vec<&Bytes> = shell.functions.keys().collect();
+            names.sort_unstable();
+            for name in names {
+                text.extend_from_slice(b"declare -f ");
+                text.extend_from_slice(name);
+                text.push(b'\n');
+            }
+        }
+        for operand in &operands {
+            if shell.functions.contains_key(operand.name.as_bytes()) {
+                text.extend_from_slice(operand.name.as_bytes());
+                text.push(b'\n');
+            } else {
+                status = 1;
+            }
+        }
+        return Ok(print(shell, &text).max(status));
+    }
+    if operands.is_empty() || set.print {
+        let mut lines: Vec<Bytes> = Vec::new();
+        let mut status = 0;
+        if operands.is_empty() {
+            let wanted =
+                |var: &Var| (var.readonly || !set.readonly) && (var.exported || !set.exported);
+            let only_local = command == b"local";
+            let shown = shell
+                .vars
+                .iter()
+                .filter(|(name, var)| wanted(var) && (!only_local || shell.vars.is_local(name)));
+            lines.extend(shown.map(|(name, var)| declaration(name, var)));
+            lines.sort_unstable();
+        } else {
+            for operand in &operands {
+                if let Some(var) = shell.vars.get(&operand.name) {
+                    lines.push(declaration(&operand.name, var));
+                } else {
+                    shell.report(format_args!(
+                        "{}: {}: not found",
+                        lossy(command),
+                        operand.name
+                    ));
+                    status = 1;
+                }
+            }
+        }
+        return Ok(print(shell, &lines.concat()).max(status));
+    }
+    let local = command == b"local"
+        || matches!(command, b"declare" | b"typeset") && shell.vars.in_scope() && !set.global;
+    if command == b"local" && !shell.vars.in_scope() {
+        shell.report(format_args!("local: can only be used in a function"));
+        return Ok(1);
+    }
+    let mut status = 0;
+    for operand in operands {
+        let name = &*operand.name;
+        if !is_name(name.as_bytes()) {
+            shell.report(format_args!(
+                "{}: {name}: not a valid identifier",
+                lossy(command)
+            ));
+            status = 1;
+            continue;
+        }
+        if local {
+            shell.vars.make_local(name, false);
+        }
+        let var = shell.vars.entry(name);
+        if var.readonly && (operand.value.is_some() || clear.readonly) {
+            shell.report(format_args!(
+                "{}: {name}: readonly variable",
+                lossy(command)
+            ));
+            status = 1;
+            continue;
+        }
+        if set.associative && !matches!(var.value, Some(Value::Assoc(_))) {
+            var.value = Some(Value::Assoc(std::collections::BTreeMap::new()));
+        } else if set.indexed && !matches!(var.value, Some(Value::Indexed(_))) {
+            let elements = match var.value.take() {
+                Some(Value::Scalar(text)) => std::iter::once((0, text)).collect(),
+                _ => std::collections::BTreeMap::new(),
+            };
+            var.value = Some(Value::Indexed(elements));
+        }
+        var.integer = (var.integer || set.integer) && !clear.integer;
+        var.lower = (var.lower || set.lower) && !clear.lower && !set.upper;
+        var.upper = (var.upper || set.upper) && !clear.upper && !set.lower;
+        var.nameref = (var.nameref || set.nameref) && !clear.nameref;
+        var.exported = (var.exported || set.exported) && !clear.exported && !unexport;
+        let nameref = var.nameref;
+        let assigned = match operand.value {
+            None => Ok(()),
+            Some(Rhs::Scalar(value)) if nameref && operand.subscript.is_none() => {
+                // The value of a name reference is the name it stands for, not a value for it.
+                shell.vars.entry(name).value = Some(Value::Scalar(value));
+                Ok(())
+            }
+            Some(Rhs::Scalar(value)) => {
+                shell.try_assign(name, operand.subscript.as_deref(), value, operand.append)
+            }
+            Some(Rhs::Array(items)) => shell.assign_array(name, items, operand.append),
+        };
+        if let Err(message) = assigned {
+            shell.report(format_args!("{}: {message}", lossy(command)));
+            status = 1;
+        }
+        if set.readonly {
+            shell.vars.entry(name).readonly = true;
+        }
+    }
+    Ok(status)
+}
+
+impl Shell {
+    /// Runs the command `args` without looking for a function of that name: a builtin, or a
+    /// program.
+    pub(crate) fn run_argv(&mut self, args: &[Bytes]) -> Exec {
+        if is_declaration(&args[0]) {
+            self.status = declare(self, args, Vec::new())?;
+            return Ok(());
+        }
+        if let Some(builtin) = find(&args[0]) {
+            self.status = builtin(self, args)?;
+            return Ok(());
+        }
+        let Some(path) = self.find_command(&args[0]) else {
+            self.report(format_args!("{}: command not found", lossy(&args[0])));
+            self.status = 127;
+            return Ok(());
+        };
+        match self.fork()? {
+            ponsh_sys::Fork::Child => {
+                let status = self.exec_program(&path, args);
+                ponsh_sys::exit(status)
+            }
+            ponsh_sys::Fork::Parent(pid) => {
+                self.status = self.wait_for(pid);
+                Ok(())
+            }
+        }
+    }
+}

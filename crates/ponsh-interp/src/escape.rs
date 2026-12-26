@@ -1,0 +1,169 @@
+//! Backslash escapes and quoting for output.
+
+use crate::util::Bytes;
+
+/// Which dialect of backslash escapes to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dialect {
+    /// `$'...'`: `\'` and `\"` are quotes, and octal is `\nnn`.
+    AnsiC,
+    /// `echo -e` and `printf %b`: octal is `\0nnn` and `\c` ends the output.
+    Echo,
+    /// A `printf` format: octal is `\nnn`, and `\c` is not special.
+    Format,
+}
+
+fn push_char(out: &mut Bytes, code: u32) {
+    match char::from_u32(code) {
+        Some(character) => out.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes()),
+        None => out.push(b'?'),
+    }
+}
+
+/// Reads up to `max` digits of `radix` from the front of `text`.
+fn digits(text: &[u8], radix: u32, max: usize) -> (u32, usize) {
+    let mut value = 0_u32;
+    let mut used = 0;
+    while used < max {
+        let Some(digit) = text
+            .get(used)
+            .and_then(|&byte| char::from(byte).to_digit(radix))
+        else {
+            break;
+        };
+        value = value.wrapping_mul(radix).wrapping_add(digit);
+        used += 1;
+    }
+    (value, used)
+}
+
+/// Replaces the backslash escapes in `text`. Returns the result and whether `\c` cut it
+/// short.
+pub(crate) fn unescape(text: &[u8], dialect: Dialect) -> (Bytes, bool) {
+    let mut out = Bytes::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let byte = text[index];
+        index += 1;
+        if byte != b'\\' || index == text.len() {
+            out.push(byte);
+            continue;
+        }
+        let escape = text[index];
+        index += 1;
+        let rest = &text[index..];
+        match escape {
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b'e' | b'E' => out.push(0x1b),
+            b'f' => out.push(0x0c),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'v' => out.push(0x0b),
+            b'\\' => out.push(b'\\'),
+            b'\'' | b'"' | b'?' if dialect == Dialect::AnsiC => out.push(escape),
+            b'"' if dialect == Dialect::Format => out.push(escape),
+            b'c' if dialect == Dialect::Echo => return (out, true),
+            b'c' if dialect == Dialect::AnsiC && !rest.is_empty() => {
+                out.push(rest[0] & 0x1f);
+                index += 1;
+            }
+            b'0' if dialect == Dialect::Echo => {
+                let (value, used) = digits(rest, 8, 3);
+                out.push(value.to_le_bytes()[0]);
+                index += used;
+            }
+            b'0'..=b'7' if dialect != Dialect::Echo => {
+                let (value, used) = digits(&text[index - 1..], 8, 3);
+                out.push(value.to_le_bytes()[0]);
+                index += used - 1;
+            }
+            b'x' => {
+                let (value, used) = digits(rest, 16, 2);
+                if used == 0 {
+                    out.extend_from_slice(b"\\x");
+                } else {
+                    out.push(value.to_le_bytes()[0]);
+                    index += used;
+                }
+            }
+            b'u' | b'U' => {
+                let (value, used) = digits(rest, 16, if escape == b'u' { 4 } else { 8 });
+                if used == 0 {
+                    out.extend_from_slice(&[b'\\', escape]);
+                } else {
+                    push_char(&mut out, value);
+                    index += used;
+                }
+            }
+            other => out.extend_from_slice(&[b'\\', other]),
+        }
+    }
+    (out, false)
+}
+
+fn is_plain(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'_' | b'/' | b'.' | b'-' | b'+' | b':' | b',' | b'@' | b'%' | b'='
+        )
+        || byte >= 0x80
+}
+
+/// Quotes `text` with single quotes so that the shell reads it back as the same text.
+pub(crate) fn quote_single(text: &[u8]) -> Bytes {
+    if text.iter().any(|&byte| byte < 0x20 || byte == 0x7f) {
+        return quote_ansi_c(text);
+    }
+    let mut out = Bytes::with_capacity(text.len() + 2);
+    out.push(b'\'');
+    for &byte in text {
+        if byte == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
+fn quote_ansi_c(text: &[u8]) -> Bytes {
+    let mut out = b"$'".to_vec();
+    for &byte in text {
+        match byte {
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            0x1b => out.extend_from_slice(b"\\E"),
+            b'\'' | b'\\' => out.extend_from_slice(&[b'\\', byte]),
+            byte if byte < 0x20 || byte == 0x7f => {
+                out.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+            }
+            byte => out.push(byte),
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
+/// Quotes `text` the way `printf %q` does: a backslash before each special character.
+pub(crate) fn quote_backslash(text: &[u8]) -> Bytes {
+    if text.is_empty() {
+        return b"''".to_vec();
+    }
+    if text.iter().any(|&byte| byte < 0x20 || byte == 0x7f) {
+        return quote_ansi_c(text);
+    }
+    let mut out = Bytes::with_capacity(text.len() + 4);
+    for (index, &byte) in text.iter().enumerate() {
+        let tilde_first = byte == b'~' && index == 0;
+        if !(is_plain(byte) || byte == b'~' && !tilde_first) {
+            out.push(b'\\');
+        }
+        out.push(byte);
+    }
+    out
+}

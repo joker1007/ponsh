@@ -1,0 +1,187 @@
+//! Pattern matching, by example and against the C library.
+
+use std::ffi::CString;
+
+use ponsh_pattern::{MatchOptions, Pattern, escape};
+use proptest::prelude::*;
+
+fn extended() -> MatchOptions {
+    let mut options = MatchOptions::default();
+    options.extended = true;
+    options
+}
+
+fn matches(pattern: &str, text: &str) -> bool {
+    Pattern::new(pattern.as_bytes(), extended()).matches(text.as_bytes())
+}
+
+#[test]
+fn patterns_match_the_expected_texts() {
+    let cases: &[(&str, &str, bool)] = &[
+        ("", "", true),
+        ("", "a", false),
+        ("abc", "abc", true),
+        ("abc", "abd", false),
+        ("a?c", "abc", true),
+        ("a?c", "ac", false),
+        ("?", "日", true),
+        ("??", "日", false),
+        ("*", "", true),
+        ("*", "anything", true),
+        ("a*", "abc", true),
+        ("*c", "abc", true),
+        ("a*c", "abbbc", true),
+        ("a*c", "abbbd", false),
+        ("*.md", "README.md", true),
+        (
+            "*a*a*a*b",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            false,
+        ),
+        ("[abc]", "b", true),
+        ("[abc]", "d", false),
+        ("[a-c]x", "bx", true),
+        ("[!a-c]", "d", true),
+        ("[^a-c]", "b", false),
+        ("[]]", "]", true),
+        ("[!]]", "a", true),
+        ("[a-]", "-", true),
+        ("[[:digit:]]*", "42", true),
+        ("[[:alpha:][:digit:]]", "_", false),
+        ("[abc", "[abc", true),
+        ("a\\*b", "a*b", true),
+        ("a\\*b", "axb", false),
+        ("\\[a]", "[a]", true),
+        ("@(foo|bar)", "foo", true),
+        ("@(foo|bar)", "baz", false),
+        ("?(a)b", "b", true),
+        ("?(a)b", "ab", true),
+        ("?(a)b", "aab", false),
+        ("*(ab)", "", true),
+        ("*(ab)", "ababab", true),
+        ("*(ab)", "aba", false),
+        ("+(ab)", "", false),
+        ("+(ab|c)d", "abcabd", true),
+        ("!(foo)", "bar", true),
+        ("!(foo)", "foo", false),
+        ("!(*.txt)", "a.md", true),
+        ("!(*.txt)", "a.txt", false),
+        ("a@(b|c", "a@(b|c", true),
+        ("*.@(c|h)", "main.c", true),
+    ];
+    for &(pattern, text, expected) in cases {
+        assert_eq!(
+            matches(pattern, text),
+            expected,
+            "pattern {pattern:?}, text {text:?}"
+        );
+    }
+}
+
+#[test]
+fn case_can_be_ignored() {
+    let mut options = MatchOptions::default();
+    options.ignore_case = true;
+    let pattern = Pattern::new(b"a[b-d]E*", options);
+    assert!(pattern.matches(b"ACe"));
+    assert!(pattern.matches(b"abEXY"));
+    assert!(!pattern.matches(b"aze"));
+}
+
+#[test]
+fn prefixes_and_suffixes_are_found_by_length() {
+    let pattern = Pattern::new(b"*/", MatchOptions::default());
+    let text = b"/usr/local/bin";
+    assert_eq!(pattern.shortest_prefix(text), Some(1));
+    assert_eq!(pattern.longest_prefix(text), Some(11));
+    let pattern = Pattern::new(b"/*", MatchOptions::default());
+    assert_eq!(pattern.shortest_suffix(text), Some(10));
+    assert_eq!(pattern.longest_suffix(text), Some(0));
+    assert_eq!(
+        Pattern::new(b"x", MatchOptions::default()).shortest_prefix(text),
+        None
+    );
+}
+
+#[test]
+fn find_returns_the_leftmost_longest_match() {
+    let pattern = Pattern::new(b"a*b", MatchOptions::default());
+    assert_eq!(pattern.find(b"xxabxabx"), Some((2, 7)));
+    assert_eq!(pattern.find(b"xyz"), None);
+}
+
+/// Patterns the C library and this crate are both asked about.
+///
+/// Bracket expressions with ranges are left out: their meaning depends on the C library's
+/// locale. So are negated groups next to other parts: for `*!(a)` the C library, bash and
+/// the plain reading of the pattern give three different answers on the empty string and on
+/// `a`. This crate follows the plain reading.
+fn pattern_text() -> impl Strategy<Value = String> {
+    let piece = prop_oneof![
+        4 => "[abc]".prop_map(String::from),
+        2 => Just("*".to_owned()),
+        2 => Just("?".to_owned()),
+        1 => Just("[ab]".to_owned()),
+        1 => Just("[!a]".to_owned()),
+        1 => Just("\\*".to_owned()),
+        1 => Just("@(a|bc)".to_owned()),
+        1 => Just("*(ab)".to_owned()),
+        1 => Just("+(a|b)".to_owned()),
+        1 => Just("?(c)".to_owned()),
+    ];
+    prop::collection::vec(piece, 0..6).prop_map(|pieces| pieces.concat())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4000))]
+
+    #[test]
+    fn matching_agrees_with_the_c_library(pattern in pattern_text(), text in "[abc]{0,8}") {
+        let expected = ponsh_sys::fnmatch(
+            &CString::new(pattern.as_str()).expect("no NUL in the pattern"),
+            &CString::new(text.as_str()).expect("no NUL in the text"),
+            true,
+        );
+        prop_assert_eq!(matches(&pattern, &text), expected, "pattern {:?}, text {:?}", pattern, text);
+    }
+
+    #[test]
+    fn escaped_text_matches_only_itself(text in "\\PC{0,12}", other in "\\PC{0,12}") {
+        let mut pattern = Vec::new();
+        escape(text.as_bytes(), &mut pattern);
+        let pattern = Pattern::new(&pattern, extended());
+        prop_assert!(pattern.matches(text.as_bytes()));
+        prop_assert_eq!(pattern.matches(other.as_bytes()), text == other);
+    }
+
+    #[test]
+    fn any_bytes_are_a_pattern_and_a_text(pattern in prop::collection::vec(any::<u8>(), 0..24), text in prop::collection::vec(any::<u8>(), 0..24)) {
+        let _ = Pattern::new(&pattern, extended()).matches(&text);
+    }
+}
+
+proptest! {
+    /// A `*` beside literal text takes a shortcut; a group around the text does not, and
+    /// means the same.
+    #[test]
+    fn prefixes_and_suffixes_of_simple_patterns_agree_with_the_general_matcher(
+        literal in "[ab/.日]{0,3}",
+        text in "[ab/.日]{0,8}",
+    ) {
+        let pairs = [
+            (format!("*{literal}"), format!("*@({literal})")),
+            (format!("{literal}*"), format!("@({literal})*")),
+            (literal.clone(), format!("@({literal})")),
+        ];
+        for (simple, grouped) in pairs {
+            let simple = Pattern::new(simple.as_bytes(), extended());
+            let grouped = Pattern::new(grouped.as_bytes(), extended());
+            let text = text.as_bytes();
+            prop_assert_eq!(simple.shortest_prefix(text), grouped.shortest_prefix(text));
+            prop_assert_eq!(simple.longest_prefix(text), grouped.longest_prefix(text));
+            prop_assert_eq!(simple.shortest_suffix(text), grouped.shortest_suffix(text));
+            prop_assert_eq!(simple.longest_suffix(text), grouped.longest_suffix(text));
+            prop_assert_eq!(simple.find(text), grouped.find(text));
+        }
+    }
+}

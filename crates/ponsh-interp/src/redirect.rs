@@ -1,0 +1,283 @@
+//! Redirections.
+
+use ponsh_syntax::ast::{Redirect, RedirectFd, RedirectOp, RedirectTarget};
+use ponsh_sys::{Fd, OpenMode};
+
+use crate::shell::{Chunk, Exec, Shell};
+use crate::util::{c_string, describe, int_bytes, lossy, parse_int};
+
+/// The lowest descriptor the shell uses for itself. Scripts use the ones below.
+pub(crate) const FIRST_PRIVATE_FD: Fd = 10;
+
+/// What a descriptor referred to before a redirection changed it.
+#[derive(Debug)]
+pub(crate) struct Saved {
+    fd: Fd,
+    /// A copy of what the descriptor referred to, or `None` if it was closed.
+    backup: Option<Fd>,
+}
+
+/// Where a redirection takes its descriptor from.
+enum Source {
+    /// A descriptor opened for this redirection, which moves to the target.
+    Opened(Fd),
+    /// A descriptor that stays open and is copied to the target.
+    Copy(Fd),
+    /// Like `Copy`, but the original is closed afterwards.
+    Move(Fd),
+    /// The target is closed.
+    Close,
+}
+
+impl Shell {
+    /// Performs `redirects` in order. With `saved`, records there how to undo them.
+    ///
+    /// Returns `Ok(false)` after reporting an error, with the status set to 1; the
+    /// redirections done before the error stay in effect until they are undone.
+    pub(crate) fn redirect(
+        &mut self,
+        chunk: &Chunk,
+        redirects: &[Redirect],
+        mut saved: Option<&mut Vec<Saved>>,
+    ) -> Exec<bool> {
+        for redirect in redirects {
+            if !self.redirect_one(chunk, redirect, saved.as_deref_mut())? {
+                self.status = 1;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Undoes the redirections recorded in `saved`.
+    #[expect(
+        clippy::unused_self,
+        reason = "a method for symmetry with redirect; the descriptors belong to the shell"
+    )]
+    pub(crate) fn restore(&mut self, saved: Vec<Saved>) {
+        for entry in saved.into_iter().rev() {
+            match entry.backup {
+                Some(backup) => {
+                    let _ = ponsh_sys::dup2(backup, entry.fd);
+                    ponsh_sys::close(backup);
+                }
+                None => ponsh_sys::close(entry.fd),
+            }
+        }
+    }
+
+    fn open_file(&mut self, path: &[u8], op: RedirectOp) -> Option<Fd> {
+        let mode = match op {
+            RedirectOp::Input => OpenMode::Read,
+            RedirectOp::Append | RedirectOp::AppendBoth => OpenMode::Append,
+            RedirectOp::ReadWrite => OpenMode::ReadWrite,
+            _ => OpenMode::Truncate,
+        };
+        let protects = self.options.noclobber && op == RedirectOp::Output;
+        if protects && std::fs::metadata(crate::util::os_str(path)).is_ok_and(|file| file.is_file())
+        {
+            self.report(format_args!(
+                "{}: cannot overwrite existing file",
+                lossy(path)
+            ));
+            return None;
+        }
+        match ponsh_sys::open(&c_string(path), mode) {
+            Ok(fd) => Some(fd),
+            Err(error) => {
+                self.report(format_args!("{}: {}", lossy(path), describe(&error)));
+                None
+            }
+        }
+    }
+
+    /// Keeps a copy of `fd` so that [`Self::restore`] can put it back. Returns `false`, after
+    /// a message, if the copy cannot be made: redirecting anyway would lose `fd` for good.
+    fn save(&self, saved: Option<&mut Vec<Saved>>, fd: Fd) -> bool {
+        let Some(saved) = saved else {
+            return true;
+        };
+        let backup = if ponsh_sys::is_open(fd) {
+            match ponsh_sys::dup_above(fd, FIRST_PRIVATE_FD) {
+                Ok(copy) => Some(copy),
+                Err(error) => {
+                    self.report(format_args!("{fd}: {}", describe(&error)));
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+        saved.push(Saved { fd, backup });
+        true
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm for each kind of redirection"
+    )]
+    fn redirect_one(
+        &mut self,
+        chunk: &Chunk,
+        redirect: &Redirect,
+        mut saved: Option<&mut Vec<Saved>>,
+    ) -> Exec<bool> {
+        let mut op = redirect.op;
+        let text = match &redirect.target {
+            RedirectTarget::HereDoc(index) => {
+                let Some(document) = chunk.heredocs.get(*index) else {
+                    return Ok(false);
+                };
+                self.expand_heredoc(chunk, document, op == RedirectOp::HereDocStripTabs)?
+            }
+            RedirectTarget::Word(word) if op == RedirectOp::HereString => {
+                self.expand_string(chunk, word)?
+            }
+            RedirectTarget::Word(word) => {
+                // A file name is expanded like an argument and must come out as one word.
+                let mut names = Vec::with_capacity(1);
+                self.expand_word_into(chunk, word, &mut names)?;
+                if let Ok([name]) = <[_; 1]>::try_from(names) {
+                    name
+                } else {
+                    let written = word.span.text(&chunk.source);
+                    self.report(format_args!("{written}: ambiguous redirect"));
+                    return Ok(false);
+                }
+            }
+        };
+        let source = match op {
+            RedirectOp::HereDoc | RedirectOp::HereDocStripTabs => {
+                Source::Opened(self.text_fd(&text)?)
+            }
+            RedirectOp::HereString => {
+                let mut text = text;
+                text.push(b'\n');
+                Source::Opened(self.text_fd(&text)?)
+            }
+            RedirectOp::DupInput | RedirectOp::DupOutput => {
+                let (number, moved) = match text.strip_suffix(b"-") {
+                    Some(number) if !number.is_empty() => (number, true),
+                    _ => (text.as_slice(), false),
+                };
+                let fd = parse_int(number).and_then(|fd| Fd::try_from(fd).ok());
+                match fd {
+                    _ if text == b"-" => Source::Close,
+                    Some(fd) if number.iter().all(u8::is_ascii_digit) => {
+                        if !ponsh_sys::is_open(fd) {
+                            self.report(format_args!("{fd}: bad file descriptor"));
+                            return Ok(false);
+                        }
+                        if moved {
+                            Source::Move(fd)
+                        } else {
+                            Source::Copy(fd)
+                        }
+                    }
+                    _ if op == RedirectOp::DupOutput && redirect.fd.is_none() => {
+                        // `>&file` sends both standard output and standard error to the file.
+                        op = RedirectOp::OutputBoth;
+                        match self.open_file(&text, op) {
+                            Some(fd) => Source::Opened(fd),
+                            None => return Ok(false),
+                        }
+                    }
+                    _ => {
+                        self.report(format_args!("{}: ambiguous redirect", lossy(&text)));
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => match self.open_file(&text, op) {
+                Some(fd) => Source::Opened(fd),
+                None => return Ok(false),
+            },
+        };
+        let default_target = match op {
+            RedirectOp::Input
+            | RedirectOp::ReadWrite
+            | RedirectOp::DupInput
+            | RedirectOp::HereString
+            | RedirectOp::HereDoc
+            | RedirectOp::HereDocStripTabs => ponsh_sys::STDIN,
+            _ => ponsh_sys::STDOUT,
+        };
+        let target = match redirect.fd {
+            None => default_target,
+            Some(RedirectFd::Number(number)) => {
+                if let Ok(fd) = Fd::try_from(number) {
+                    fd
+                } else {
+                    self.report(format_args!("{number}: bad file descriptor"));
+                    return Ok(false);
+                }
+            }
+            Some(RedirectFd::Variable(name)) => {
+                let name = name.text(&chunk.source);
+                return self.redirect_variable(name, &source);
+            }
+        };
+        if !self.save(saved.as_deref_mut(), target) {
+            return Ok(false);
+        }
+        let done = match source {
+            Source::Copy(fd) => ponsh_sys::dup2(fd, target),
+            Source::Opened(fd) | Source::Move(fd) => {
+                let done = ponsh_sys::dup2(fd, target);
+                if fd != target {
+                    ponsh_sys::close(fd);
+                }
+                done
+            }
+            Source::Close => {
+                ponsh_sys::close(target);
+                Ok(())
+            }
+        };
+        if let Err(error) = done {
+            self.report(format_args!("{target}: {}", describe(&error)));
+            return Ok(false);
+        }
+        if matches!(op, RedirectOp::OutputBoth | RedirectOp::AppendBoth) {
+            if !self.save(saved, ponsh_sys::STDERR) {
+                return Ok(false);
+            }
+            let _ = ponsh_sys::dup2(target, ponsh_sys::STDERR);
+        }
+        Ok(true)
+    }
+
+    /// Performs a redirection of the form `{name}>file`: the shell picks the descriptor and
+    /// stores its number in the variable. It stays open after the command.
+    fn redirect_variable(&mut self, name: &str, source: &Source) -> Exec<bool> {
+        if let Source::Close = source {
+            let fd = self
+                .lookup(name)
+                .and_then(|value| parse_int(&value))
+                .and_then(|fd| Fd::try_from(fd).ok());
+            if let Some(fd) = fd {
+                ponsh_sys::close(fd);
+            }
+            return Ok(true);
+        }
+        let (Source::Opened(fd) | Source::Copy(fd) | Source::Move(fd)) = *source else {
+            return Ok(true);
+        };
+        let copy = ponsh_sys::dup_above(fd, FIRST_PRIVATE_FD);
+        if !matches!(source, Source::Copy(_)) {
+            ponsh_sys::close(fd);
+        }
+        match copy {
+            Ok(copy) => {
+                // Unlike the shell's own descriptors, this one is passed on to commands.
+                let _ = ponsh_sys::dup2(copy, copy);
+                self.assign(name, None, int_bytes(i64::from(copy)), false)?;
+                Ok(true)
+            }
+            Err(error) => {
+                self.report(format_args!("{name}: {}", describe(&error)));
+                Ok(false)
+            }
+        }
+    }
+}

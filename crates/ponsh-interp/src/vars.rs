@@ -1,0 +1,169 @@
+//! Variables and their scopes.
+
+use std::collections::BTreeMap;
+
+use crate::util::{Bytes, FastMap};
+
+/// What a variable holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Value {
+    Scalar(Bytes),
+    /// An indexed array. It may have holes.
+    Indexed(BTreeMap<i64, Bytes>),
+    /// An associative array. Keys are kept sorted, so that listing them is deterministic.
+    Assoc(BTreeMap<Bytes, Bytes>),
+}
+
+/// A variable: its value and its attributes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each field is an independent attribute of declare"
+)]
+pub(crate) struct Var {
+    /// `None` for a variable that was declared and never assigned.
+    pub(crate) value: Option<Value>,
+    pub(crate) exported: bool,
+    pub(crate) readonly: bool,
+    /// Assigned values are evaluated as arithmetic.
+    pub(crate) integer: bool,
+    /// The value names another variable, which this one stands for.
+    pub(crate) nameref: bool,
+    pub(crate) lower: bool,
+    pub(crate) upper: bool,
+}
+
+impl Var {
+    /// The value as a string: an array stands for its element zero.
+    pub(crate) fn scalar(&self) -> Option<&[u8]> {
+        match self.value.as_ref()? {
+            Value::Scalar(text) => Some(text),
+            Value::Indexed(elements) => elements.get(&0).map(Vec::as_slice),
+            Value::Assoc(elements) => elements.get(b"0".as_slice()).map(Vec::as_slice),
+        }
+    }
+}
+
+/// The variables of a shell.
+///
+/// There is one table. A function call opens a scope, and making a variable local saves the
+/// variable it hides in that scope; leaving the scope puts the saved variables back. Lookups
+/// never walk a chain, and the functions a function calls see its locals, as bash specifies.
+#[derive(Debug, Default)]
+pub(crate) struct Vars {
+    table: FastMap<String, Var>,
+    /// For each open scope, the variables it hides, oldest first.
+    scopes: Vec<Vec<(String, Option<Var>)>>,
+    /// Bumped whenever a variable changes that the shell caches something about.
+    watched_changes: u64,
+}
+
+/// Variables the shell derives cached state from.
+fn is_watched(name: &str) -> bool {
+    matches!(name, "IFS" | "PATH")
+}
+
+impl Vars {
+    pub(crate) fn get(&self, name: &str) -> Option<&Var> {
+        self.table.get(name)
+    }
+
+    /// The variable `name`, created empty if it does not exist.
+    pub(crate) fn entry(&mut self, name: &str) -> &mut Var {
+        if is_watched(name) {
+            self.watched_changes += 1;
+        }
+        if !self.table.contains_key(name) {
+            self.table.insert(name.to_owned(), Var::default());
+        }
+        self.table
+            .get_mut(name)
+            .expect("the variable was just inserted")
+    }
+
+    /// Removes `name` and returns whether it existed.
+    pub(crate) fn remove(&mut self, name: &str) -> bool {
+        if is_watched(name) {
+            self.watched_changes += 1;
+        }
+        self.table.remove(name).is_some()
+    }
+
+    /// A number that changes when `IFS` or `PATH` may have changed.
+    pub(crate) fn watched_changes(&self) -> u64 {
+        self.watched_changes
+    }
+
+    pub(crate) fn push_scope(&mut self) {
+        self.scopes.push(Vec::new());
+    }
+
+    /// Leaves the innermost scope and puts back the variables it hid.
+    pub(crate) fn pop_scope(&mut self) {
+        let Some(hidden) = self.scopes.pop() else {
+            return;
+        };
+        for (name, var) in hidden.into_iter().rev() {
+            if is_watched(&name) {
+                self.watched_changes += 1;
+            }
+            match var {
+                Some(var) => {
+                    self.table.insert(name, var);
+                }
+                None => {
+                    self.table.remove(&name);
+                }
+            }
+        }
+    }
+
+    /// Returns whether a scope is open, which is to say a function is running.
+    pub(crate) fn in_scope(&self) -> bool {
+        !self.scopes.is_empty()
+    }
+
+    /// Returns whether `name` is already local to the innermost scope.
+    pub(crate) fn is_local(&self, name: &str) -> bool {
+        self.scopes
+            .last()
+            .is_some_and(|hidden| hidden.iter().any(|(hidden, _)| hidden == name))
+    }
+
+    /// Makes `name` local to the innermost scope: the variable it hides comes back when the
+    /// scope is left. The local starts as a copy when `inherit`, and unset otherwise.
+    pub(crate) fn make_local(&mut self, name: &str, inherit: bool) {
+        if self.is_local(name) || self.scopes.is_empty() {
+            return;
+        }
+        if is_watched(name) {
+            self.watched_changes += 1;
+        }
+        let outer = self.table.remove(name);
+        let local = match &outer {
+            Some(outer) if inherit => outer.clone(),
+            _ => Var::default(),
+        };
+        self.table.insert(name.to_owned(), local);
+        if let Some(hidden) = self.scopes.last_mut() {
+            hidden.push((name.to_owned(), outer));
+        }
+    }
+
+    /// Every variable, in no particular order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Var)> {
+        self.table.iter().map(|(name, var)| (name.as_str(), var))
+    }
+
+    /// The names of the set variables that start with `prefix`, sorted.
+    pub(crate) fn names_with_prefix(&self, prefix: &str) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .table
+            .iter()
+            .filter(|(name, var)| name.starts_with(prefix) && var.value.is_some())
+            .map(|(name, _)| name.as_str())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+}

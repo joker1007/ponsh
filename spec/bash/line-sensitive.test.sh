@@ -1,0 +1,71 @@
+# Cases whose meaning depends on how the script is cut into lines.
+#
+# bash reads and runs a script line by line: an error in an expansion or an assignment to a
+# readonly variable abandons the rest of its line, `shopt -s extglob` changes how the lines
+# after it are read, and LINENO counts them. Printing these scripts one command to a line
+# would change what they do, so the syntax oracle test leaves this file out.
+
+## dialect: bash
+
+#### basic 031: echo $((1/0)); echo after
+echo $((1/0)); echo after
+## stdout:
+## status: 1
+
+#### basic 071: readonly r=1; r=2; echo $? $r; unset r; echo $r
+readonly r=1; r=2; echo $? $r; unset r; echo $r
+## stdout:
+## status: 1
+
+#### basic 114: shopt -s nullglob; echo none*; shopt -u nullglob; echo none*; shopt -s
+shopt -s nullglob; echo none*; shopt -u nullglob; echo none*; shopt -s extglob; touch a1 a2 b1; echo !(a*); echo @(a|b)1
+## stdout:
+## status: 2
+
+#### basic 121: echo $LINENO
+echo $LINENO
+echo $LINENO
+f() { echo $LINENO; }
+f
+## STDOUT:
+1
+2
+3
+## END
+
+#### edge 099: x=1; readonly x; x=2 2>/dev/null; echo "still $x"
+x=1; readonly x; x=2 2>/dev/null; echo "still $x"
+## stdout:
+## status: 1
+
+#### edge 101: f() { local r=1; readonly r; r=2; }; f 2>/dev/null; echo "after $?"
+f() { local r=1; readonly r; r=2; }; f 2>/dev/null; echo "after $?"
+## stdout:
+## status: 1
+
+#### edge 113: shopt -s extglob; touch a.c b.h c.o; echo !(*.o); echo *.@(c|h); echo 
+shopt -s extglob; touch a.c b.h c.o; echo !(*.o); echo *.@(c|h); echo ?(a|b).c; echo +(a|b|c).?; echo *(z).c
+## stdout:
+## status: 2
+
+#### edge 114: shopt -s extglob; x=aaabbb; echo ${x##+(a)} ${x%%+(b)} ${x/+(a)/X}; [[
+shopt -s extglob; x=aaabbb; echo ${x##+(a)} ${x%%+(b)} ${x/+(a)/X}; [[ foo.c == *.@(c|h) ]] && echo m; case foo in !(bar)) echo notbar;; esac
+## stdout:
+## status: 2
+
+#### edge 116: shopt -s failglob; echo nomatch* 2>/dev/null; echo "st=$?"
+shopt -s failglob; echo nomatch* 2>/dev/null; echo "st=$?"
+## stdout:
+## status: 1
+
+#### edge 133: echo "$" "$ " $ "a$" "\$" '$' "$'x'" "${}" 2>/dev/null; echo "$[1+1]"
+echo "$" "$ " $ "a$" "\$" '$' "$'x'" "${}" 2>/dev/null; echo "$[1+1]"
+## stdout:
+## status: 1
+
+#### edge 223: declare x=1 y=2; echo $x $y; declare -r ro=1; ro=2 2>/dev/null; echo $
+declare x=1 y=2; echo $x $y; declare -r ro=1; ro=2 2>/dev/null; echo $ro; declare -x ex=1; sh -c 'echo $ex'; declare -p x; declare -p ro ex | sort
+## STDOUT:
+1 2
+## END
+## status: 1

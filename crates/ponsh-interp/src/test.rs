@@ -1,0 +1,390 @@
+//! Conditions: the tests of `[[ ]]` and of the `test` builtin.
+
+use std::cmp::Ordering;
+use std::fs::{self, Metadata};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+use ponsh_pattern::Pattern;
+use ponsh_syntax::ast::CondExpr;
+use ponsh_sys::{Access, Case, Regex};
+
+use crate::shell::{Chunk, Exec, Shell};
+use crate::util::{Bytes, c_string, lossy, os_str, parse_int};
+
+/// Returns whether `path` is a regular file this process may execute.
+pub(crate) fn is_executable_file(path: &[u8]) -> bool {
+    fs::metadata(os_str(path)).is_ok_and(|file| file.is_file())
+        && ponsh_sys::can_access(&c_string(path), Access::Execute)
+}
+
+/// The result of the file test `-letter path`, or `None` if there is no such test.
+fn file_test(letter: u8, path: &[u8]) -> Option<bool> {
+    let followed = || fs::metadata(os_str(path)).ok();
+    let holds = |test: fn(&Metadata) -> bool| followed().is_some_and(|file| test(&file));
+    let access = |access: Access| ponsh_sys::can_access(&c_string(path), access);
+    Some(match letter {
+        b'e' | b'a' => followed().is_some(),
+        b'f' => holds(Metadata::is_file),
+        b'd' => holds(Metadata::is_dir),
+        b'L' | b'h' => {
+            fs::symlink_metadata(os_str(path)).is_ok_and(|file| file.file_type().is_symlink())
+        }
+        b's' => holds(|file| file.len() > 0),
+        b'r' => access(Access::Read),
+        b'w' => access(Access::Write),
+        b'x' => access(Access::Execute),
+        b'b' => holds(|file| file.file_type().is_block_device()),
+        b'c' => holds(|file| file.file_type().is_char_device()),
+        b'p' => holds(|file| file.file_type().is_fifo()),
+        b'S' => holds(|file| file.file_type().is_socket()),
+        b'u' => holds(|file| file.mode() & 0o4000 != 0),
+        b'g' => holds(|file| file.mode() & 0o2000 != 0),
+        b'k' => holds(|file| file.mode() & 0o1000 != 0),
+        b'O' => holds(|file| file.uid() == ponsh_sys::user_ids().1),
+        b'G' => holds(|file| file.gid() == ponsh_sys::group_ids().1),
+        b'N' => holds(|file| file.mtime() > file.atime()),
+        _ => return None,
+    })
+}
+
+/// Returns whether `text` is a unary test operator.
+fn is_unary(text: &[u8]) -> bool {
+    matches!(text, [b'-', letter] if b"abcdefghknoprstuvwxzGLNORS".contains(letter))
+}
+
+/// Returns whether `text` is a binary test operator.
+fn is_binary(text: &[u8]) -> bool {
+    matches!(
+        text,
+        b"=" | b"=="
+            | b"!="
+            | b"<"
+            | b">"
+            | b"-eq"
+            | b"-ne"
+            | b"-lt"
+            | b"-le"
+            | b"-gt"
+            | b"-ge"
+            | b"-nt"
+            | b"-ot"
+            | b"-ef"
+    )
+}
+
+fn compare_numbers(operator: &[u8], left: i64, right: i64) -> bool {
+    match operator {
+        b"-eq" => left == right,
+        b"-ne" => left != right,
+        b"-lt" => left < right,
+        b"-le" => left <= right,
+        b"-gt" => left > right,
+        _ => left >= right,
+    }
+}
+
+/// The result of comparing two files with `-nt`, `-ot` or `-ef`.
+fn compare_files(operator: &[u8], left: &[u8], right: &[u8]) -> bool {
+    let (left, right) = (
+        fs::metadata(os_str(left)).ok(),
+        fs::metadata(os_str(right)).ok(),
+    );
+    let modified = |file: &Metadata| (file.mtime(), file.mtime_nsec());
+    match (operator, left, right) {
+        (b"-ef", Some(left), Some(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+        (b"-nt", Some(left), Some(right)) => modified(&left) > modified(&right),
+        (b"-ot", Some(left), Some(right)) => modified(&left) < modified(&right),
+        (b"-nt", Some(_), None) | (b"-ot", None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+impl Shell {
+    /// Returns whether the variable or array element that `reference` names is set.
+    fn is_set(&mut self, reference: &[u8]) -> bool {
+        let text = lossy(reference).into_owned();
+        match text.split_once('[') {
+            Some((name, rest)) if rest.ends_with(']') => {
+                let key = &rest[..rest.len() - 1];
+                if matches!(key, "@" | "*") {
+                    !self.elements(name).is_empty()
+                } else {
+                    self.element(name, key.as_bytes())
+                        .is_ok_and(|value| value.is_some())
+                }
+            }
+            _ => {
+                let name = self.resolve(&text);
+                self.vars
+                    .get(&name)
+                    .is_some_and(|var| var.scalar().is_some())
+            }
+        }
+    }
+
+    /// The result of a unary test, or `None` if `operator` is not one.
+    fn unary_test(&mut self, operator: &[u8], operand: &[u8]) -> Option<bool> {
+        let &[b'-', letter] = operator else {
+            return None;
+        };
+        Some(match letter {
+            b'z' => operand.is_empty(),
+            b'n' => !operand.is_empty(),
+            b't' => parse_int(operand)
+                .and_then(|fd| i32::try_from(fd).ok())
+                .is_some_and(ponsh_sys::is_terminal),
+            b'v' => self.is_set(operand),
+            b'o' => self
+                .option_by_name(&lossy(operand))
+                .is_some_and(|option| *option),
+            b'R' => self
+                .vars
+                .get(&lossy(operand))
+                .is_some_and(|var| var.nameref),
+            letter => file_test(letter, operand)?,
+        })
+    }
+
+    /// Evaluates the expression of `[[ ]]`.
+    pub(crate) fn eval_cond(&mut self, chunk: &Chunk, expression: &CondExpr) -> Exec<bool> {
+        Ok(match expression {
+            CondExpr::Or(left, right) => {
+                self.eval_cond(chunk, left)? || self.eval_cond(chunk, right)?
+            }
+            CondExpr::And(left, right) => {
+                self.eval_cond(chunk, left)? && self.eval_cond(chunk, right)?
+            }
+            CondExpr::Not(inner) => !self.eval_cond(chunk, inner)?,
+            CondExpr::Group(inner) => self.eval_cond(chunk, inner)?,
+            CondExpr::Word(word) => !self.expand_string(chunk, word)?.is_empty(),
+            CondExpr::Unary(operator, word) => {
+                let operator = operator.text(&chunk.source).as_bytes();
+                let operand = self.expand_string(chunk, word)?;
+                match self.unary_test(operator, &operand) {
+                    Some(holds) => holds,
+                    None => {
+                        return self
+                            .fail(format_args!("{}: unknown test operator", lossy(operator)));
+                    }
+                }
+            }
+            CondExpr::Binary(left, operator, right) => {
+                let operator = operator.text(&chunk.source).as_bytes();
+                let left = self.expand_string(chunk, left)?;
+                match operator {
+                    b"==" | b"=" | b"!=" => {
+                        let pattern = self.expand_pattern(chunk, right)?;
+                        let mut options = self.match_options();
+                        options.extended = true;
+                        options.ignore_case = self.shopts.nocasematch;
+                        Pattern::new(&pattern, options).matches(&left) != (operator == b"!=")
+                    }
+                    b"=~" => {
+                        let regex = self.expand_regex(chunk, right)?;
+                        self.regex_test(&left, &regex)
+                    }
+                    b"<" => left < self.expand_string(chunk, right)?,
+                    b">" => left > self.expand_string(chunk, right)?,
+                    b"-nt" | b"-ot" | b"-ef" => {
+                        let right = self.expand_string(chunk, right)?;
+                        compare_files(operator, &left, &right)
+                    }
+                    _ => {
+                        let right = self.expand_string(chunk, right)?;
+                        let (left, right) = (self.eval_arith(&left)?, self.eval_arith(&right)?);
+                        compare_numbers(operator, left, right)
+                    }
+                }
+            }
+        })
+    }
+
+    /// Matches `text` against the extended regular expression `regex` and sets
+    /// `BASH_REMATCH` to what matched.
+    fn regex_test(&mut self, text: &[u8], regex: &[u8]) -> bool {
+        let case = if self.shopts.nocasematch {
+            Case::Insensitive
+        } else {
+            Case::Sensitive
+        };
+        let Some(compiled) = Regex::new(&c_string(regex), case) else {
+            self.report(format_args!("{}: invalid regular expression", lossy(regex)));
+            return false;
+        };
+        let Some(groups) = compiled.captures(&c_string(text)) else {
+            self.set_array("BASH_REMATCH", std::iter::empty());
+            return false;
+        };
+        let matched = groups.into_iter().map(|group| match group {
+            Some((start, end)) => text.get(start..end).unwrap_or_default().to_vec(),
+            None => Bytes::new(),
+        });
+        self.set_array("BASH_REMATCH", matched.collect::<Vec<Bytes>>());
+        true
+    }
+}
+
+/// The arguments of `test` being evaluated.
+struct Test<'a, 's> {
+    shell: &'s mut Shell,
+    args: &'a [Bytes],
+    pos: usize,
+}
+
+type TestResult = Result<bool, String>;
+
+impl<'a> Test<'a, '_> {
+    fn peek(&self) -> Option<&'a [u8]> {
+        self.args.get(self.pos).map(Vec::as_slice)
+    }
+
+    fn next(&mut self) -> Result<&'a [u8], String> {
+        let args = self.args;
+        let arg = args.get(self.pos).ok_or("argument expected")?;
+        self.pos += 1;
+        Ok(arg)
+    }
+
+    fn remaining(&self) -> usize {
+        self.args.len() - self.pos
+    }
+
+    fn binary(left: &[u8], operator: &[u8], right: &[u8]) -> TestResult {
+        Ok(match operator {
+            b"=" | b"==" => left == right,
+            b"!=" => left != right,
+            b"<" => left.cmp(right) == Ordering::Less,
+            b">" => left.cmp(right) == Ordering::Greater,
+            b"-nt" | b"-ot" | b"-ef" => compare_files(operator, left, right),
+            _ => {
+                let number = |text: &[u8]| {
+                    parse_int(text)
+                        .ok_or_else(|| format!("{}: integer expression expected", lossy(text)))
+                };
+                compare_numbers(operator, number(left)?, number(right)?)
+            }
+        })
+    }
+
+    fn unary(&mut self, operator: &[u8], operand: &[u8]) -> TestResult {
+        self.shell
+            .unary_test(operator, operand)
+            .ok_or_else(|| format!("{}: unary operator expected", lossy(operator)))
+    }
+
+    /// Evaluates the next `count` arguments by the rules POSIX gives for up to four.
+    fn fixed(&mut self, count: usize) -> TestResult {
+        let args = self.args;
+        let at = |offset: usize| args[self.pos + offset].as_slice();
+        let result = match count {
+            0 => false,
+            1 => !at(0).is_empty(),
+            2 if at(0) == b"!" => at(1).is_empty(),
+            2 if is_unary(at(0)) => self.unary(at(0), at(1))?,
+            2 => return Err(format!("{}: unary operator expected", lossy(at(0)))),
+            3 if is_binary(at(1)) => Self::binary(at(0), at(1), at(2))?,
+            3 if at(1) == b"-a" => !at(0).is_empty() && !at(2).is_empty(),
+            3 if at(1) == b"-o" => !at(0).is_empty() || !at(2).is_empty(),
+            3 if at(0) == b"!" => {
+                self.pos += 1;
+                return Ok(!self.fixed(2)?);
+            }
+            3 if at(0) == b"(" && at(2) == b")" => !at(1).is_empty(),
+            3 => return Err(format!("{}: binary operator expected", lossy(at(1)))),
+            _ => unreachable!("fixed is called with at most three arguments"),
+        };
+        self.pos += count;
+        Ok(result)
+    }
+
+    fn or(&mut self) -> TestResult {
+        let mut result = self.and()?;
+        while self.peek() == Some(b"-o") {
+            self.pos += 1;
+            let right = self.and()?;
+            result = result || right;
+        }
+        Ok(result)
+    }
+
+    fn and(&mut self) -> TestResult {
+        let mut result = self.term()?;
+        while self.peek() == Some(b"-a") {
+            self.pos += 1;
+            let right = self.term()?;
+            result = result && right;
+        }
+        Ok(result)
+    }
+
+    fn term(&mut self) -> TestResult {
+        let args = self.args;
+        let first = self.next()?;
+        if first == b"!" && self.remaining() > 0 {
+            return Ok(!self.term()?);
+        }
+        if first == b"(" && self.remaining() > 0 {
+            let result = self.or()?;
+            if self.next()? != b")" {
+                return Err("')' expected".to_owned());
+            }
+            return Ok(result);
+        }
+        if let Some(operator) = args.get(self.pos).filter(|operator| is_binary(operator))
+            && let Some(right) = args.get(self.pos + 1)
+        {
+            self.pos += 2;
+            return Self::binary(first, operator, right);
+        }
+        if is_unary(first)
+            && let Some(operand) = args.get(self.pos)
+        {
+            self.pos += 1;
+            return self.unary(first, operand);
+        }
+        Ok(!first.is_empty())
+    }
+}
+
+/// The `test` and `[` builtins.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "every builtin has the one signature, whether or not it can stop the shell"
+)]
+pub(crate) fn test(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let mut operands = &args[1..];
+    if args[0] == b"[" {
+        match operands.split_last() {
+            Some((last, rest)) if last == b"]" => operands = rest,
+            _ => {
+                shell.report(format_args!("[: missing ']'"));
+                return Ok(2);
+            }
+        }
+    }
+    let mut test = Test {
+        shell,
+        args: operands,
+        pos: 0,
+    };
+    let result = if operands.len() <= 3 {
+        test.fixed(operands.len())
+    } else if operands.len() == 4 && operands[0] == b"!" {
+        test.pos = 1;
+        test.fixed(3).map(|result| !result)
+    } else {
+        test.or()
+    };
+    let complete = test.pos == operands.len();
+    match result {
+        Ok(holds) if complete => Ok(i32::from(!holds)),
+        Ok(_) => {
+            shell.report(format_args!("{}: too many arguments", lossy(&args[0])));
+            Ok(2)
+        }
+        Err(message) => {
+            shell.report(format_args!("{}: {message}", lossy(&args[0])));
+            Ok(2)
+        }
+    }
+}

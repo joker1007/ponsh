@@ -14,6 +14,10 @@ use ponsh_testkit::spec::{SpecCase, SpecFile};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The spec file whose cases mean something else once every command has its own line. Their
+/// canonical form is still checked against the parser, but not run.
+const LINE_SENSITIVE: &str = "line-sensitive.test.sh";
+
 fn spec_files(dir: &Path, found: &mut Vec<PathBuf>) {
     let entries =
         fs::read_dir(dir).unwrap_or_else(|error| panic!("reading {}: {error}", dir.display()));
@@ -60,10 +64,12 @@ fn the_canonical_form_of_every_spec_case_behaves_the_same_in_bash() {
         let file: SpecFile = source
             .parse()
             .unwrap_or_else(|error| panic!("parsing {}: {error}", path.display()));
+        let line_sensitive = path.file_name().is_some_and(|name| name == LINE_SENSITIVE);
         for case in &file.cases {
             cases += 1;
             let detail = match canonical(&case.script) {
                 Err(detail) => detail,
+                Ok(_) if line_sensitive => continue,
                 Ok(script) => {
                     let printed = SpecCase {
                         script,

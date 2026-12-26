@@ -1,0 +1,1032 @@
+//! Word expansion: from the words of the syntax tree to the strings a command gets.
+
+use std::borrow::Cow;
+use std::rc::Rc;
+
+use ponsh_expand::arith::Expr;
+use ponsh_expand::brace::{self, Unit};
+use ponsh_expand::split::Ifs;
+use ponsh_pattern::{GlobOptions, MatchOptions, Pattern};
+use ponsh_syntax::ast::{
+    HereDoc, Param, ParamOp, ReplaceScope, Subscript, TestKind, TrimSide, Word, WordPart,
+    WordPartKind,
+};
+
+use crate::escape::{self, Dialect};
+use crate::fields::{Field, Fields};
+use crate::shell::{Chunk, Exec, Flow, Shell};
+use crate::util::{Bytes, c_string, char_len, chars, int_bytes, is_name, lossy};
+use crate::vars::Value;
+
+/// How many parsed arithmetic expressions are kept before the cache starts over.
+const ARITH_CACHE_LIMIT: usize = 4096;
+
+/// What the text being expanded is part of.
+#[derive(Clone, Copy)]
+struct Cx<'a> {
+    chunk: &'a Chunk,
+    ifs: &'a Ifs,
+    /// Inside double quotes, or in a place that behaves that way.
+    quoted: bool,
+    /// Unquoted literal text is split at `IFS` as if an expansion had produced it: the
+    /// case for the word of `${name:-word}`.
+    split_literals: bool,
+    /// A tilde is also expanded after a colon, as in the value of an assignment.
+    assignment: bool,
+}
+
+/// The value of a parameter before it becomes fields.
+enum Val {
+    /// One string, or `None` if the parameter is unset.
+    Scalar(Option<Bytes>),
+    /// The elements of `$@`, `$*` or an array with `[@]` or `[*]`.
+    List { items: Vec<Bytes>, star: bool },
+}
+
+impl Val {
+    /// Applies `change` to the string, or to each element.
+    fn map(self, mut change: impl FnMut(&[u8]) -> Bytes) -> Val {
+        match self {
+            Val::Scalar(value) => Val::Scalar(Some(change(value.as_deref().unwrap_or_default()))),
+            Val::List { items, star } => Val::List {
+                items: items.iter().map(|item| change(item)).collect(),
+                star,
+            },
+        }
+    }
+}
+
+fn is_literal(part: &WordPart) -> bool {
+    matches!(part.kind, WordPartKind::Literal)
+}
+
+/// Returns whether expanding literal `text` could give anything but the text itself.
+fn is_special_literal(text: &[u8]) -> bool {
+    text.iter()
+        .any(|byte| matches!(byte, b'~' | b'{' | b'*' | b'?' | b'[' | b'('))
+}
+
+fn change_case(text: &[u8], upper: bool, all: bool, pattern: Option<&Pattern>) -> Bytes {
+    let mut out = Bytes::with_capacity(text.len());
+    for (index, character) in chars(text).enumerate() {
+        let selected =
+            (all || index == 0) && pattern.is_none_or(|pattern| pattern.matches(character));
+        match std::str::from_utf8(character) {
+            Ok(character) if selected && upper => {
+                out.extend_from_slice(character.to_uppercase().as_bytes());
+            }
+            Ok(character) if selected => out.extend_from_slice(character.to_lowercase().as_bytes()),
+            _ => out.extend_from_slice(character),
+        }
+    }
+    out
+}
+
+/// Splits the replacement of `${name/pattern/replacement}` at each `&` that stands for the
+/// matched text. In double quotes a backslash makes the `&` literal; elsewhere any quoting
+/// does.
+fn replacement_pieces(field: &Field, in_quotes: bool) -> Vec<Bytes> {
+    let text = &field.text;
+    let mut pieces = vec![Bytes::new()];
+    let mut current = Bytes::new();
+    let mut index = 0;
+    while let Some(&byte) = text.get(index) {
+        let next = text.get(index + 1).copied();
+        if in_quotes && byte == b'\\' && matches!(next, Some(b'&' | b'\\')) {
+            current.extend(next);
+            index += 2;
+            continue;
+        }
+        if byte == b'&' && (in_quotes || !field.is_quoted(index)) {
+            pieces.push(std::mem::take(&mut current));
+        } else {
+            current.push(byte);
+        }
+        index += 1;
+    }
+    pieces.push(current);
+    pieces.remove(0);
+    pieces
+}
+
+/// Appends the replacement to `out`, with `matched` between its pieces.
+fn put_replacement(out: &mut Bytes, pieces: &[Bytes], matched: &[u8]) {
+    for (index, piece) in pieces.iter().enumerate() {
+        if index > 0 {
+            out.extend_from_slice(matched);
+        }
+        out.extend_from_slice(piece);
+    }
+}
+
+fn replace(text: &[u8], pattern: &Pattern, replacement: &[Bytes], scope: ReplaceScope) -> Bytes {
+    let mut out = Bytes::with_capacity(text.len());
+    match scope {
+        ReplaceScope::Prefix => match pattern.longest_prefix(text) {
+            Some(length) => {
+                put_replacement(&mut out, replacement, &text[..length]);
+                out.extend_from_slice(&text[length..]);
+            }
+            None => out.extend_from_slice(text),
+        },
+        ReplaceScope::Suffix => match pattern.longest_suffix(text) {
+            Some(start) => {
+                out.extend_from_slice(&text[..start]);
+                put_replacement(&mut out, replacement, &text[start..]);
+            }
+            None => out.extend_from_slice(text),
+        },
+        ReplaceScope::First | ReplaceScope::All => {
+            let mut done = 0;
+            while done < text.len() {
+                let Some((start, end)) = pattern.find(&text[done..]) else {
+                    break;
+                };
+                let (start, end) = (done + start, done + end);
+                out.extend_from_slice(&text[done..start]);
+                if start == end {
+                    // An empty match replaces nothing; step over one character.
+                    if start == text.len() {
+                        done = start;
+                        break;
+                    }
+                    let next = start + char_len(&text[start..]);
+                    out.extend_from_slice(&text[start..next]);
+                    done = next;
+                    continue;
+                }
+                put_replacement(&mut out, replacement, &text[start..end]);
+                done = end;
+                if scope == ReplaceScope::First {
+                    break;
+                }
+            }
+            out.extend_from_slice(&text[done..]);
+        }
+    }
+    out
+}
+
+/// Removes the tabs at the start of each line of `text`. `at_line_start` tells whether the
+/// text begins a line, and is updated to whether what follows it does.
+fn strip_tabs(text: &[u8], at_line_start: &mut bool, out: &mut Bytes) {
+    for &byte in text {
+        if *at_line_start && byte == b'\t' {
+            continue;
+        }
+        out.push(byte);
+        *at_line_start = byte == b'\n';
+    }
+}
+
+/// The part of a list that `${list[@]:offset:length}` selects.
+fn slice_list(items: Vec<Bytes>, offset: i64, length: Option<i64>) -> Vec<Bytes> {
+    let count = i64::try_from(items.len()).unwrap_or(i64::MAX);
+    let start = if offset < 0 { count + offset } else { offset };
+    if start < 0 || start >= count {
+        return Vec::new();
+    }
+    let end = match length {
+        Some(length) => start.saturating_add(length.max(0)).min(count),
+        None => count,
+    };
+    let (start, end) = (
+        usize::try_from(start).unwrap_or(0),
+        usize::try_from(end).unwrap_or(0),
+    );
+    items.into_iter().skip(start).take(end - start).collect()
+}
+
+impl Shell {
+    /// How patterns are matched outside `[[ ]]`.
+    pub(crate) fn match_options(&self) -> MatchOptions {
+        let mut options = MatchOptions::default();
+        options.extended = self.shopts.extglob;
+        options
+    }
+
+    /// Expands `words` to the arguments of a command: every expansion, field splitting and
+    /// pathname expansion.
+    pub(crate) fn expand_args<'w>(
+        &mut self,
+        chunk: &Chunk,
+        words: impl IntoIterator<Item = &'w Word>,
+    ) -> Exec<Vec<Bytes>> {
+        let mut args = Vec::new();
+        for word in words {
+            self.expand_word_into(chunk, word, &mut args)?;
+        }
+        Ok(args)
+    }
+
+    /// Appends the arguments `word` expands to.
+    pub(crate) fn expand_word_into(
+        &mut self,
+        chunk: &Chunk,
+        word: &Word,
+        args: &mut Vec<Bytes>,
+    ) -> Exec {
+        let source = chunk.source.as_bytes();
+        if let [part] = word.parts.as_slice()
+            && is_literal(part)
+            && !is_special_literal(&source[part.span.range()])
+        {
+            args.push(source[part.span.range()].to_vec());
+            return Ok(());
+        }
+        let ifs = self.ifs();
+        let cx = Cx {
+            chunk,
+            ifs: &ifs,
+            quoted: false,
+            split_literals: false,
+            assignment: false,
+        };
+        let mut fields = Fields::new(true);
+        let braces = word
+            .parts
+            .iter()
+            .any(|part| is_literal(part) && source[part.span.range()].contains(&b'{'));
+        let alternatives = if braces {
+            Self::brace_words(cx, word)
+        } else {
+            None
+        };
+        if let Some(alternatives) = alternatives {
+            for units in &alternatives {
+                self.units_into(cx, word, units, &mut fields)?;
+                fields.end_field();
+            }
+        } else {
+            self.parts_into(cx, &word.parts, &mut fields)?;
+        }
+        self.glob_into(fields.finish(), args)
+    }
+
+    fn brace_words(cx: Cx, word: &Word) -> Option<Vec<Vec<Unit>>> {
+        let source = cx.chunk.source.as_bytes();
+        let mut units = Vec::new();
+        for (index, part) in word.parts.iter().enumerate() {
+            if is_literal(part) {
+                units.extend(
+                    source[part.span.range()]
+                        .iter()
+                        .map(|&byte| Unit::Byte(byte)),
+                );
+            } else {
+                units.push(Unit::Opaque(index));
+            }
+        }
+        brace::expand(&units)
+    }
+
+    /// Expands one word that brace expansion produced.
+    fn units_into(&mut self, cx: Cx, word: &Word, units: &[Unit], out: &mut Fields) -> Exec {
+        let mut text = Bytes::new();
+        // Whether nothing of the word precedes the text being collected.
+        let mut first = true;
+        for unit in units {
+            match *unit {
+                Unit::Byte(byte) => text.push(byte),
+                Unit::Opaque(part) => {
+                    if !text.is_empty() {
+                        self.literal_into(cx, &text, first, false, out);
+                        text.clear();
+                    }
+                    first = false;
+                    self.part_into(cx, &word.parts[part], out)?;
+                }
+            }
+        }
+        if !text.is_empty() {
+            self.literal_into(cx, &text, first, true, out);
+        }
+        Ok(())
+    }
+
+    fn parts_into(&mut self, cx: Cx, parts: &[WordPart], out: &mut Fields) -> Exec {
+        for (index, part) in parts.iter().enumerate() {
+            if is_literal(part) {
+                let text = &cx.chunk.source.as_bytes()[part.span.range()];
+                self.literal_into(cx, text, index == 0, index + 1 == parts.len(), out);
+            } else {
+                self.part_into(cx, part, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The directory a tilde prefix at the start of `text` stands for, and the text after
+    /// the prefix. `last` tells whether the word ends with `text`.
+    fn tilde<'t>(&self, text: &'t [u8], last: bool, assignment: bool) -> Option<(Bytes, &'t [u8])> {
+        let end = text
+            .iter()
+            .position(|&byte| byte == b'/' || assignment && byte == b':')
+            .unwrap_or(text.len());
+        if end == text.len() && !last {
+            // The prefix runs into a quoted part or an expansion.
+            return None;
+        }
+        let home = match &text[1..end] {
+            b"" => self.lookup("HOME")?.into_owned(),
+            b"+" => self.lookup("PWD")?.into_owned(),
+            b"-" => self.lookup("OLDPWD")?.into_owned(),
+            user if user.iter().all(|&byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+            }) =>
+            {
+                ponsh_sys::home_dir(&c_string(user))?
+            }
+            _ => return None,
+        };
+        Some((home, &text[end..]))
+    }
+
+    /// Expands literal text. `first` and `last` tell whether the word starts and ends with
+    /// it.
+    fn literal_into(&mut self, cx: Cx, text: &[u8], first: bool, last: bool, out: &mut Fields) {
+        if cx.quoted {
+            out.quoted(text);
+            return;
+        }
+        let plain = |text: &[u8], out: &mut Fields| {
+            if text.is_empty() {
+                return;
+            }
+            if cx.split_literals {
+                out.expansion(text, cx.ifs);
+            } else {
+                out.literal(text);
+            }
+        };
+        let mut rest = text;
+        let mut prefix_allowed = first;
+        loop {
+            if prefix_allowed
+                && rest.first() == Some(&b'~')
+                && let Some((home, after)) = self.tilde(rest, last, cx.assignment)
+            {
+                out.quoted(&home);
+                rest = after;
+            }
+            if !cx.assignment {
+                break;
+            }
+            let Some(colon) = rest.windows(2).position(|pair| pair == b":~") else {
+                break;
+            };
+            plain(&rest[..=colon], out);
+            rest = &rest[colon + 1..];
+            prefix_allowed = true;
+        }
+        plain(rest, out);
+    }
+
+    fn emit(cx: Cx, text: &[u8], out: &mut Fields) {
+        if cx.quoted {
+            out.quoted(text);
+        } else {
+            out.expansion(text, cx.ifs);
+        }
+    }
+
+    fn part_into(&mut self, cx: Cx, part: &WordPart, out: &mut Fields) -> Exec {
+        let text = &cx.chunk.source.as_bytes()[part.span.range()];
+        match &part.kind {
+            WordPartKind::Literal => self.literal_into(cx, text, false, false, out),
+            WordPartKind::Escaped => out.quoted(&text[1..]),
+            WordPartKind::SingleQuoted => out.quoted(&text[1..text.len() - 1]),
+            WordPartKind::AnsiC => {
+                let (value, _) = escape::unescape(&text[2..text.len() - 1], Dialect::AnsiC);
+                // A value cannot hold a NUL: it ends there, as in bash.
+                let end = value.iter().position(|&byte| byte == 0);
+                out.quoted(&value[..end.unwrap_or(value.len())]);
+            }
+            WordPartKind::DoubleQuoted(parts) | WordPartKind::Locale(parts) => {
+                let inner = Cx {
+                    quoted: true,
+                    split_literals: false,
+                    ..cx
+                };
+                out.at_empty = false;
+                self.parts_into(inner, parts, out)?;
+                if !out.at_empty {
+                    out.quoted(b"");
+                }
+                out.at_empty = false;
+            }
+            WordPartKind::Param(param) => self.param_into(cx, param, out)?,
+            WordPartKind::CommandSubst(list) => {
+                let output = self.command_subst(cx.chunk, list)?;
+                Self::emit(cx, &output, out);
+            }
+            WordPartKind::Backquote => {
+                let output = self.backquote(&text[1..text.len() - 1], cx.quoted)?;
+                Self::emit(cx, &output, out);
+            }
+            WordPartKind::Arith(word) => {
+                let value = self.expand_arith(cx.chunk, word)?;
+                Self::emit(cx, &int_bytes(value), out);
+            }
+            WordPartKind::ProcessSubst(direction, list) => {
+                let path = self.process_subst(cx.chunk, *direction, list)?;
+                out.quoted(&path);
+            }
+            WordPartKind::BadSubstitution => {
+                return self.fail(format_args!("{}: bad substitution", lossy(text)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the text of a backquoted command substitution.
+    fn backquote(&mut self, raw: &[u8], quoted: bool) -> Exec<Bytes> {
+        let mut text = Bytes::with_capacity(raw.len());
+        let mut bytes = raw.iter().copied().peekable();
+        while let Some(byte) = bytes.next() {
+            let escapes = |next: u8| matches!(next, b'$' | b'`' | b'\\') || quoted && next == b'"';
+            if byte == b'\\' && bytes.peek().copied().is_some_and(escapes) {
+                text.extend(bytes.next());
+            } else {
+                text.push(byte);
+            }
+        }
+        let source = String::from_utf8_lossy(&text).into_owned();
+        let Some((chunk, script)) = self.parse(&source) else {
+            return Ok(Bytes::new());
+        };
+        self.command_subst(&chunk, &script.items)
+    }
+
+    fn string_field(
+        &mut self,
+        chunk: &Chunk,
+        word: &Word,
+        quoted: bool,
+        assignment: bool,
+    ) -> Exec<Field> {
+        let ifs = self.ifs();
+        let cx = Cx {
+            chunk,
+            ifs: &ifs,
+            quoted,
+            split_literals: false,
+            assignment,
+        };
+        let mut fields = Fields::new(false);
+        self.parts_into(cx, &word.parts, &mut fields)?;
+        Ok(fields.finish().pop().unwrap_or_default())
+    }
+
+    /// Expands `word` to one string: no field splitting and no pathname expansion.
+    pub(crate) fn expand_string(&mut self, chunk: &Chunk, word: &Word) -> Exec<Bytes> {
+        let source = chunk.source.as_bytes();
+        if let [part] = word.parts.as_slice()
+            && is_literal(part)
+            && source[part.span.start as usize] != b'~'
+        {
+            return Ok(source[part.span.range()].to_vec());
+        }
+        Ok(self.string_field(chunk, word, false, false)?.text)
+    }
+
+    /// Expands the value of an assignment: one string, with a tilde also expanded after a
+    /// colon.
+    pub(crate) fn expand_assignment(&mut self, chunk: &Chunk, word: &Word) -> Exec<Bytes> {
+        Ok(self.string_field(chunk, word, false, true)?.text)
+    }
+
+    /// Expands `word` as inside double quotes.
+    pub(crate) fn expand_quoted(&mut self, chunk: &Chunk, word: &Word) -> Exec<Bytes> {
+        Ok(self.string_field(chunk, word, true, false)?.text)
+    }
+
+    /// Expands `word` to an extended regular expression: what was quoted matches only
+    /// itself.
+    pub(crate) fn expand_regex(&mut self, chunk: &Chunk, word: &Word) -> Exec<Bytes> {
+        Ok(self.string_field(chunk, word, false, false)?.regex())
+    }
+
+    /// Expands `word` to a pattern: what was quoted matches only itself.
+    pub(crate) fn expand_pattern(&mut self, chunk: &Chunk, word: &Word) -> Exec<Bytes> {
+        Ok(self.string_field(chunk, word, false, false)?.pattern())
+    }
+
+    /// The text of a here-document.
+    pub(crate) fn expand_heredoc(
+        &mut self,
+        chunk: &Chunk,
+        document: &HereDoc,
+        tabs_stripped: bool,
+    ) -> Exec<Bytes> {
+        let source = chunk.source.as_bytes();
+        let mut at_line_start = true;
+        if document.quoted {
+            let raw = &source[document.body.span.range()];
+            if !tabs_stripped {
+                return Ok(raw.to_vec());
+            }
+            let mut text = Bytes::with_capacity(raw.len());
+            strip_tabs(raw, &mut at_line_start, &mut text);
+            return Ok(text);
+        }
+        let ifs = self.ifs();
+        let cx = Cx {
+            chunk,
+            ifs: &ifs,
+            quoted: true,
+            split_literals: false,
+            assignment: false,
+        };
+        let mut fields = Fields::new(false);
+        let mut stripped = Bytes::new();
+        for part in &document.body.parts {
+            if is_literal(part) && tabs_stripped {
+                stripped.clear();
+                strip_tabs(
+                    &source[part.span.range()],
+                    &mut at_line_start,
+                    &mut stripped,
+                );
+                fields.quoted(&stripped);
+            } else {
+                self.part_into(cx, part, &mut fields)?;
+                at_line_start = false;
+            }
+        }
+        Ok(fields.finish().pop().unwrap_or_default().text)
+    }
+
+    /// Evaluates `text` as an arithmetic expression.
+    pub(crate) fn eval_arith(&mut self, text: &[u8]) -> Exec<i64> {
+        let cached = self.arith_cache.get(text).map(Rc::clone);
+        let expr = match cached {
+            Some(expr) => expr,
+            None => match Expr::parse(text) {
+                Ok(expr) => {
+                    let expr = Rc::new(expr);
+                    if self.arith_cache.len() >= ARITH_CACHE_LIMIT {
+                        self.arith_cache.clear();
+                    }
+                    self.arith_cache.insert(text.to_vec(), Rc::clone(&expr));
+                    expr
+                }
+                Err(error) => return self.fail(format_args!("{}: {error}", lossy(text).trim())),
+            },
+        };
+        match expr.eval(self) {
+            Ok(value) => Ok(value),
+            Err(error) => self.fail(format_args!("{}: {error}", lossy(text).trim())),
+        }
+    }
+
+    /// Expands and evaluates the expression of `$(( ))`, `(( ))` or a subscript.
+    pub(crate) fn expand_arith(&mut self, chunk: &Chunk, word: &Word) -> Exec<i64> {
+        match word.parts.as_slice() {
+            [] => Ok(0),
+            [part] if is_literal(part) => {
+                let text = &chunk.source.as_bytes()[part.span.range()];
+                self.eval_arith(text)
+            }
+            _ => {
+                let text = self.expand_quoted(chunk, word)?;
+                self.eval_arith(&text)
+            }
+        }
+    }
+
+    fn glob_into(&mut self, fields: Vec<Field>, args: &mut Vec<Bytes>) -> Exec {
+        for field in fields {
+            if field.maybe_pattern && !self.options.noglob {
+                let pattern = field.pattern();
+                let mut matching = self.match_options();
+                if ponsh_pattern::has_special(&pattern, matching) {
+                    matching.ignore_case = self.shopts.nocaseglob;
+                    let mut options = GlobOptions::default();
+                    options.matching = matching;
+                    options.dotfiles = self.shopts.dotglob;
+                    options.recursive = self.shopts.globstar;
+                    let found = ponsh_pattern::glob(&pattern, options);
+                    if !found.is_empty() {
+                        args.extend(found);
+                        continue;
+                    }
+                    if self.shopts.failglob {
+                        return self.fail(format_args!("no match: {}", lossy(&field.text)));
+                    }
+                    if self.shopts.nullglob {
+                        continue;
+                    }
+                }
+            }
+            args.push(field.text);
+        }
+        Ok(())
+    }
+
+    /// The text of the subscript of `param`, if it has one that is not `@` or `*`.
+    fn subscript_text(&mut self, cx: Cx, param: &Param) -> Exec<Option<Bytes>> {
+        match &param.subscript {
+            Some(Subscript::Index(word)) => Ok(Some(self.expand_string(cx.chunk, word)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// The value of the parameter `name` with an optional subscript.
+    fn base_value(&mut self, cx: Cx, name: &str, subscript: Option<&Subscript>) -> Exec<Val> {
+        let number = |value: i64| Val::Scalar(Some(int_bytes(value)));
+        Ok(match name.as_bytes().first().copied().unwrap_or(b' ') {
+            b'@' => Val::List {
+                items: self.positional.clone(),
+                star: false,
+            },
+            b'*' => Val::List {
+                items: self.positional.clone(),
+                star: true,
+            },
+            b'#' => number(i64::try_from(self.positional.len()).unwrap_or(i64::MAX)),
+            b'?' => number(i64::from(self.status)),
+            b'-' => Val::Scalar(Some(self.option_flags())),
+            b'$' => number(i64::from(self.pid)),
+            b'!' => Val::Scalar(self.last_background.map(|pid| int_bytes(i64::from(pid)))),
+            b'0'..=b'9' => match name.parse::<usize>() {
+                Ok(0) => Val::Scalar(Some(self.name.clone())),
+                Ok(index) => Val::Scalar(self.positional.get(index - 1).cloned()),
+                Err(_) => Val::Scalar(None),
+            },
+            _ => match subscript {
+                None => Val::Scalar(self.lookup(name).map(Cow::into_owned)),
+                Some(Subscript::At) => Val::List {
+                    items: self.elements(name),
+                    star: false,
+                },
+                Some(Subscript::Star) => Val::List {
+                    items: self.elements(name),
+                    star: true,
+                },
+                Some(Subscript::Index(word)) => {
+                    let key = self.expand_string(cx.chunk, word)?;
+                    match self.element(name, &key) {
+                        Ok(value) => Val::Scalar(value),
+                        Err(message) => return self.fail(format_args!("{message}")),
+                    }
+                }
+            },
+        })
+    }
+
+    /// The value of the parameter that the text `reference` names, for `${!name}`.
+    fn reference_value(&mut self, cx: Cx, reference: &[u8]) -> Exec<Val> {
+        let text = lossy(reference).into_owned();
+        let (name, subscript) = match text.split_once('[') {
+            Some((name, rest)) if rest.ends_with(']') => (name, Some(&rest[..rest.len() - 1])),
+            _ => (text.as_str(), None),
+        };
+        let special = matches!(name, "@" | "*" | "#" | "?" | "-" | "$" | "!");
+        let valid = special
+            || is_name(name.as_bytes())
+            || !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit());
+        if !valid {
+            return self.fail(format_args!("{text}: invalid variable name"));
+        }
+        match subscript {
+            None => self.base_value(cx, name, None),
+            Some("@") => self.base_value(cx, name, Some(&Subscript::At)),
+            Some("*") => self.base_value(cx, name, Some(&Subscript::Star)),
+            Some(key) => match self.element(name, key.as_bytes()) {
+                Ok(value) => Ok(Val::Scalar(value)),
+                Err(message) => self.fail(format_args!("{message}")),
+            },
+        }
+    }
+
+    fn param_value(&mut self, cx: Cx, param: &Param, name: &str) -> Exec<Val> {
+        if let Some(ParamOp::PrefixNames { at }) = &param.op {
+            let names = self.vars.names_with_prefix(name);
+            return Ok(Val::List {
+                items: names
+                    .into_iter()
+                    .map(|name| name.as_bytes().to_vec())
+                    .collect(),
+                star: !at,
+            });
+        }
+        if !param.indirect {
+            return self.base_value(cx, name, param.subscript.as_ref());
+        }
+        if let Some(subscript @ (Subscript::At | Subscript::Star)) = &param.subscript {
+            return Ok(Val::List {
+                items: self.keys(name),
+                star: matches!(subscript, Subscript::Star),
+            });
+        }
+        match self.base_value(cx, name, param.subscript.as_ref())? {
+            Val::Scalar(Some(target)) => self.reference_value(cx, &target),
+            _ => Ok(Val::Scalar(None)),
+        }
+    }
+
+    fn param_into(&mut self, cx: Cx, param: &Param, out: &mut Fields) -> Exec {
+        let name = param.name.text(&cx.chunk.source);
+        let plain = param.op.is_none() && !param.indirect && param.subscript.is_none();
+        if plain
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        {
+            if let Some(value) = self.lookup(name) {
+                Self::emit(cx, &value, out);
+                return Ok(());
+            }
+            return self.unset_parameter(name);
+        }
+        let value = self.param_value(cx, param, name)?;
+        let value = match &param.op {
+            None | Some(ParamOp::PrefixNames { .. }) => value,
+            Some(op) => match self.apply_op(cx, param, name, value, op, out)? {
+                Some(value) => value,
+                None => return Ok(()),
+            },
+        };
+        self.emit_value(cx, name, value, out)
+    }
+
+    /// What expanding an unset parameter without a default does: nothing, or an error under
+    /// `set -u`.
+    fn unset_parameter(&mut self, name: &str) -> Exec {
+        if !self.options.nounset {
+            return Ok(());
+        }
+        self.report(format_args!("{name}: unbound variable"));
+        self.status = self.unbound_status();
+        Err(Flow::Exit)
+    }
+
+    fn emit_value(&mut self, cx: Cx, name: &str, value: Val, out: &mut Fields) -> Exec {
+        match value {
+            Val::Scalar(None) => self.unset_parameter(name)?,
+            Val::Scalar(Some(text)) => Self::emit(cx, &text, out),
+            Val::List { items, star } => {
+                let joined = |separator: Option<u8>| {
+                    let mut text = Bytes::new();
+                    for (index, item) in items.iter().enumerate() {
+                        if index > 0 {
+                            text.extend(separator);
+                        }
+                        text.extend_from_slice(item);
+                    }
+                    text
+                };
+                let separator = if star { cx.ifs.first() } else { Some(b' ') };
+                if !out.splits() || cx.quoted && star {
+                    Self::emit(cx, &joined(separator), out);
+                } else if cx.quoted {
+                    if items.is_empty() {
+                        out.at_empty = true;
+                    }
+                    for (index, item) in items.iter().enumerate() {
+                        if index > 0 {
+                            out.end_field();
+                        }
+                        out.quoted(item);
+                    }
+                } else {
+                    for item in &items {
+                        out.expansion(item, cx.ifs);
+                        out.end_field();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies `op` to `value`. Returns the new value, or `None` if the result has already
+    /// been written to `out`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm for each operator of parameter expansion"
+    )]
+    fn apply_op(
+        &mut self,
+        cx: Cx,
+        param: &Param,
+        name: &str,
+        value: Val,
+        op: &ParamOp,
+        out: &mut Fields,
+    ) -> Exec<Option<Val>> {
+        let count =
+            |length: usize| Val::Scalar(Some(int_bytes(i64::try_from(length).unwrap_or(i64::MAX))));
+        Ok(Some(match op {
+            ParamOp::Length => match value {
+                Val::Scalar(text) => count(chars(text.as_deref().unwrap_or_default()).count()),
+                Val::List { items, .. } => count(items.len()),
+            },
+            ParamOp::Test { kind, colon, word } => {
+                let missing = match &value {
+                    Val::Scalar(None) => true,
+                    Val::Scalar(Some(text)) => *colon && text.is_empty(),
+                    Val::List { items, .. } => {
+                        // Several empty elements still join to something that is not null.
+                        items.is_empty()
+                            || *colon && matches!(items.as_slice(), [only] if only.is_empty())
+                    }
+                };
+                match (kind, missing) {
+                    (TestKind::Default, true) | (TestKind::Alternative, false) => {
+                        let inner = Cx {
+                            split_literals: !cx.quoted,
+                            ..cx
+                        };
+                        self.parts_into(inner, &word.parts, out)?;
+                        return Ok(None);
+                    }
+                    (TestKind::Alternative, true) => return Ok(None),
+                    (TestKind::Assign, true) => {
+                        let text = self.string_field(cx.chunk, word, cx.quoted, false)?.text;
+                        let subscript = self.subscript_text(cx, param)?;
+                        self.assign(name, subscript.as_deref(), text.clone(), false)?;
+                        Val::Scalar(Some(text))
+                    }
+                    (TestKind::Error, true) => {
+                        let message = self.string_field(cx.chunk, word, cx.quoted, false)?.text;
+                        if message.is_empty() {
+                            self.report(format_args!("{name}: parameter null or not set"));
+                        } else {
+                            self.report(format_args!("{name}: {}", lossy(&message)));
+                        }
+                        self.status = self.unbound_status();
+                        return Err(Flow::Exit);
+                    }
+                    (TestKind::Default | TestKind::Assign | TestKind::Error, false) => value,
+                }
+            }
+            ParamOp::Trim {
+                side,
+                longest,
+                pattern,
+            } => {
+                let pattern = self.expand_pattern(cx.chunk, pattern)?;
+                let pattern = Pattern::new(&pattern, self.match_options());
+                value.map(|text| match (side, longest) {
+                    (TrimSide::Prefix, false) => {
+                        text[pattern.shortest_prefix(text).unwrap_or(0)..].to_vec()
+                    }
+                    (TrimSide::Prefix, true) => {
+                        text[pattern.longest_prefix(text).unwrap_or(0)..].to_vec()
+                    }
+                    (TrimSide::Suffix, false) => {
+                        text[..pattern.shortest_suffix(text).unwrap_or(text.len())].to_vec()
+                    }
+                    (TrimSide::Suffix, true) => {
+                        text[..pattern.longest_suffix(text).unwrap_or(text.len())].to_vec()
+                    }
+                })
+            }
+            ParamOp::Replace {
+                scope,
+                pattern,
+                replacement,
+            } => {
+                let pattern = self.expand_pattern(cx.chunk, pattern)?;
+                let replacement = match replacement {
+                    Some(word) => {
+                        let field = self.string_field(cx.chunk, word, cx.quoted, false)?;
+                        replacement_pieces(&field, cx.quoted)
+                    }
+                    None => vec![Bytes::new()],
+                };
+                if pattern.is_empty() {
+                    value
+                } else {
+                    let pattern = Pattern::new(&pattern, self.match_options());
+                    value.map(|text| replace(text, &pattern, &replacement, *scope))
+                }
+            }
+            ParamOp::Substring { offset, length } => {
+                let offset = self.expand_arith(cx.chunk, offset)?;
+                let length = match length {
+                    Some(length) => Some(self.expand_arith(cx.chunk, length)?),
+                    None => None,
+                };
+                match value {
+                    Val::Scalar(text) => {
+                        let text = text.unwrap_or_default();
+                        let characters: Vec<&[u8]> = chars(&text).collect();
+                        let count = i64::try_from(characters.len()).unwrap_or(i64::MAX);
+                        let start = if offset < 0 { count + offset } else { offset };
+                        let end = match length {
+                            None => count,
+                            Some(length) if length >= 0 => start.saturating_add(length).min(count),
+                            Some(length) => count + length,
+                        };
+                        if start < 0 || start > count {
+                            Val::Scalar(Some(Bytes::new()))
+                        } else if end < start {
+                            return self.fail(format_args!("{name}: substring expression < 0"));
+                        } else {
+                            let (start, end) = (
+                                usize::try_from(start).unwrap_or(0),
+                                usize::try_from(end).unwrap_or(0),
+                            );
+                            Val::Scalar(Some(characters[start..end].concat()))
+                        }
+                    }
+                    Val::List { mut items, star } => {
+                        if matches!(name, "@" | "*") {
+                            // The positional parameters are numbered from one; zero is $0.
+                            items.insert(0, self.name.clone());
+                            if offset < 0 && length.is_none() {
+                                items.remove(0);
+                            }
+                        }
+                        if length.is_some_and(|length| length < 0) {
+                            return self.fail(format_args!("{name}: substring expression < 0"));
+                        }
+                        let items = match self.indexed_keys(name) {
+                            // The offset into an indexed array is an index, not a position.
+                            Some(keys) => {
+                                let top = keys.last().map_or(0, |last| last.saturating_add(1));
+                                let from = if offset < 0 { top + offset } else { offset };
+                                let skipped = keys.iter().take_while(|&&key| key < from).count();
+                                let wanted = length.map_or(usize::MAX, |length| {
+                                    usize::try_from(length).unwrap_or(0)
+                                });
+                                if from < 0 {
+                                    Vec::new()
+                                } else {
+                                    items.into_iter().skip(skipped).take(wanted).collect()
+                                }
+                            }
+                            None => slice_list(items, offset, length),
+                        };
+                        Val::List { items, star }
+                    }
+                }
+            }
+            ParamOp::Case {
+                upper,
+                all,
+                pattern,
+            } => {
+                let pattern = match pattern {
+                    Some(word) => {
+                        let text = self.expand_pattern(cx.chunk, word)?;
+                        (!text.is_empty()).then(|| Pattern::new(&text, self.match_options()))
+                    }
+                    None => None,
+                };
+                value.map(|text| change_case(text, *upper, *all, pattern.as_ref()))
+            }
+            ParamOp::Transform(operator) => {
+                let operator = operator.text(&cx.chunk.source);
+                match operator {
+                    "Q" => match value {
+                        Val::Scalar(None) => Val::Scalar(None),
+                        value => value.map(escape::quote_single),
+                    },
+                    "U" => value.map(|text| change_case(text, true, true, None)),
+                    "u" => value.map(|text| change_case(text, true, false, None)),
+                    "L" => value.map(|text| change_case(text, false, true, None)),
+                    "E" => value.map(|text| escape::unescape(text, Dialect::AnsiC).0),
+                    "a" => Val::Scalar(Some(self.attribute_flags(name))),
+                    "A" => match value {
+                        Val::Scalar(Some(text)) => {
+                            let mut statement = format!("{name}=").into_bytes();
+                            statement.extend_from_slice(&escape::quote_single(&text));
+                            Val::Scalar(Some(statement))
+                        }
+                        value => value,
+                    },
+                    _ => value,
+                }
+            }
+            ParamOp::PrefixNames { .. } => value,
+        }))
+    }
+
+    /// The letters of the attributes of `name`, as `declare -p` shows them.
+    pub(crate) fn attribute_flags(&self, name: &str) -> Bytes {
+        let name = self.resolve(name);
+        let Some(var) = self.vars.get(&name) else {
+            return Bytes::new();
+        };
+        let flags = [
+            (matches!(var.value, Some(Value::Indexed(_))), b'a'),
+            (matches!(var.value, Some(Value::Assoc(_))), b'A'),
+            (var.integer, b'i'),
+            (var.lower, b'l'),
+            (var.nameref, b'n'),
+            (var.readonly, b'r'),
+            (var.upper, b'u'),
+            (var.exported, b'x'),
+        ];
+        flags
+            .iter()
+            .filter(|(set, _)| *set)
+            .map(|&(_, flag)| flag)
+            .collect()
+    }
+}

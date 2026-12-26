@@ -1,0 +1,111 @@
+//! The ponsh shell.
+
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::process::ExitCode;
+use std::{env, fs, io, thread};
+
+use ponsh_interp::Shell;
+
+/// The stack of the thread that runs the shell. A shell function that calls itself uses
+/// stack for every call, and scripts go thousands of calls deep; the memory is only
+/// reserved, not used, until they do.
+const STACK_SIZE: usize = 1 << 30;
+
+const USAGE: &str = "usage: ponsh [-c command [name [argument ...]]] [script [argument ...]]";
+
+/// What the command line asks the shell to run.
+struct Invocation {
+    /// The name of the shell or of the script, for `$0` and for messages.
+    name: Vec<u8>,
+    source: String,
+    /// Whether the source is the argument of `-c`.
+    command_string: bool,
+    args: Vec<Vec<u8>>,
+}
+
+fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
+    let shell_name = args
+        .next()
+        .map_or_else(|| b"ponsh".to_vec(), OsString::into_vec);
+    let mut args = args.map(OsString::into_vec).peekable();
+    match args.peek().map(Vec::as_slice) {
+        Some(b"-c") => {
+            args.next();
+            let command = args.next().ok_or("-c: option requires an argument")?;
+            let source =
+                String::from_utf8(command).map_err(|_| "-c: the command is not valid UTF-8")?;
+            Ok(Invocation {
+                name: args.next().unwrap_or(shell_name),
+                source,
+                command_string: true,
+                args: args.collect(),
+            })
+        }
+        Some(option) if option.starts_with(b"-") && option != b"-" => Err(format!(
+            "{}: invalid option\n{USAGE}",
+            String::from_utf8_lossy(option)
+        )),
+        Some(_) => {
+            let script = args.next().unwrap_or_default();
+            let path = OsString::from_vec(script.clone());
+            let source = fs::read_to_string(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok(Invocation {
+                name: script,
+                source,
+                command_string: false,
+                args: args.collect(),
+            })
+        }
+        None => {
+            let source = io::read_to_string(io::stdin())
+                .map_err(|error| format!("standard input: {error}"))?;
+            Ok(Invocation {
+                name: shell_name,
+                source,
+                command_string: false,
+                args: Vec::new(),
+            })
+        }
+    }
+}
+
+fn run(invocation: Invocation) -> u8 {
+    // The main thread keeps every signal blocked, so that they all arrive here.
+    ponsh_sys::unblock_signals();
+    // Rust starts every program with SIGPIPE ignored, and what is ignored stays so in the
+    // programs the shell starts. A writer whose reader is gone must die of it instead.
+    if let Some(pipe) = ponsh_sys::signal_number("PIPE") {
+        let _ = ponsh_sys::set_disposition(pipe, ponsh_sys::Disposition::Default);
+    }
+    let mut shell = Shell::new(invocation.name, invocation.args);
+    if invocation.command_string {
+        shell.run_command_string(&invocation.source);
+    } else {
+        shell.run(&invocation.source);
+    }
+    u8::try_from(shell.finish()).unwrap_or(1)
+}
+
+fn main() -> ExitCode {
+    let invocation = match invocation(env::args_os()) {
+        Ok(invocation) => invocation,
+        Err(message) => {
+            eprintln!("ponsh: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    ponsh_sys::block_signals();
+    let shell = thread::Builder::new()
+        .stack_size(STACK_SIZE)
+        .spawn(move || run(invocation));
+    match shell.map(thread::JoinHandle::join) {
+        Ok(Ok(status)) => ExitCode::from(status),
+        Ok(Err(_)) => ExitCode::from(134),
+        Err(error) => {
+            eprintln!("ponsh: cannot start: {error}");
+            ExitCode::from(2)
+        }
+    }
+}

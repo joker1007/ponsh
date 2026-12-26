@@ -1,0 +1,688 @@
+//! The state of a shell and access to its variables.
+
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::rc::Rc;
+use std::time::Instant;
+
+use ponsh_expand::arith::{self, ArithError, Expr};
+use ponsh_expand::split::Ifs;
+use ponsh_syntax::ast::{Command, HereDoc};
+use ponsh_sys::Pid;
+
+use crate::util::{Bytes, FastMap, int_bytes, is_name, lossy, parse_int};
+use crate::vars::{Value, Var, Vars};
+
+/// Why execution left the normal path. The exit status is in [`Shell::status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flow {
+    /// `break` out of this many loops.
+    Break(u32),
+    /// `continue` with the next iteration of the loop this many levels up.
+    Continue(u32),
+    /// `return` from the function or sourced file.
+    Return,
+    /// `exit`, or an error that ends the shell.
+    Exit,
+    /// An error that abandons the command line being run; the shell goes on with the next.
+    Abort,
+}
+
+/// The result of running something: `Ok` when execution goes on with what follows.
+pub(crate) type Exec<T = ()> = Result<T, Flow>;
+
+/// Source text with the here-documents that were parsed from it.
+///
+/// Syntax trees refer to their source by offsets, so whoever runs a tree needs its chunk.
+#[derive(Debug, Clone)]
+pub(crate) struct Chunk {
+    pub(crate) source: Rc<str>,
+    pub(crate) heredocs: Rc<[HereDoc]>,
+}
+
+/// A shell function.
+#[derive(Debug)]
+pub(crate) struct Function {
+    pub(crate) name: Bytes,
+    pub(crate) chunk: Chunk,
+    pub(crate) body: Command,
+}
+
+/// The options of `set`.
+#[derive(Debug, Clone, Copy, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each field is an independent shell option"
+)]
+pub(crate) struct Options {
+    pub(crate) allexport: bool,
+    pub(crate) errexit: bool,
+    pub(crate) noclobber: bool,
+    pub(crate) noglob: bool,
+    pub(crate) nounset: bool,
+    pub(crate) pipefail: bool,
+    pub(crate) verbose: bool,
+    pub(crate) xtrace: bool,
+}
+
+/// The options of `shopt`.
+#[derive(Debug, Clone, Copy, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each field is an independent shell option"
+)]
+pub(crate) struct Shopts {
+    pub(crate) dotglob: bool,
+    pub(crate) extglob: bool,
+    pub(crate) failglob: bool,
+    pub(crate) globstar: bool,
+    pub(crate) nocaseglob: bool,
+    pub(crate) nocasematch: bool,
+    pub(crate) nullglob: bool,
+    pub(crate) expand_aliases: bool,
+    pub(crate) lastpipe: bool,
+    pub(crate) inherit_errexit: bool,
+}
+
+/// The key of an array element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Key {
+    Index(i64),
+    Text(Bytes),
+}
+
+/// A shell: its variables, functions, options and what it is doing.
+#[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a separate fact about the process, not a state to choose among"
+)]
+pub struct Shell {
+    pub(crate) vars: Vars,
+    pub(crate) functions: FastMap<Bytes, Rc<Function>>,
+    pub(crate) aliases: BTreeMap<String, Bytes>,
+    /// `$1` and up.
+    pub(crate) positional: Vec<Bytes>,
+    /// `$0`.
+    pub(crate) name: Bytes,
+    /// `$?`.
+    pub(crate) status: i32,
+    /// `$!`.
+    pub(crate) last_background: Option<Pid>,
+    /// `$$`: the process that started as this shell, even inside a subshell.
+    pub(crate) pid: Pid,
+    pub(crate) options: Options,
+    pub(crate) shopts: Shopts,
+    /// The commands of `trap`, by condition: `EXIT`, `ERR` or a signal name.
+    pub(crate) traps: BTreeMap<String, Bytes>,
+    /// How many enclosing constructs test the status, which keeps `set -e` from acting.
+    pub(crate) no_errexit: u32,
+    /// The functions being run, innermost last.
+    pub(crate) call_stack: Vec<Rc<Function>>,
+    /// Whether a trap for a signal is set, so that arrived signals have to be looked for.
+    pub(crate) traps_armed: bool,
+    /// Where `getopts` stopped: the value of `OPTIND` and the offset in that word.
+    pub(crate) getopts_state: (usize, usize),
+    pub(crate) loop_depth: u32,
+    /// How many `.` files are being read.
+    pub(crate) source_depth: u32,
+    /// The directories of `pushd`, most recent last. The current directory is not in it.
+    pub(crate) dir_stack: Vec<Bytes>,
+    /// Background processes that have not been waited for.
+    pub(crate) background: Vec<Pid>,
+    /// Background processes that ended before anything waited for them, with their status.
+    pub(crate) finished: Vec<(Pid, i32)>,
+    /// How many children run with nothing waiting for them; see `reap`.
+    pub(crate) unreaped: usize,
+    /// Where commands were found in `PATH`.
+    pub(crate) command_paths: FastMap<Bytes, Bytes>,
+    paths_stamp: u64,
+    /// Parsed arithmetic expressions, by their text.
+    pub(crate) arith_cache: FastMap<Bytes, Rc<Expr>>,
+    /// The statuses of the commands of the last pipeline. Empty after a single command,
+    /// whose status is then the only element of `PIPESTATUS`.
+    pub(crate) pipestatus: Vec<i32>,
+    /// Whether the shell runs the argument of `-c`.
+    pub(crate) command_string: bool,
+    /// The status of the last command substitution of the command being expanded.
+    pub(crate) substitution_status: Option<i32>,
+    /// Whether this process is a subshell of the shell that was started.
+    pub(crate) subshell: bool,
+    /// Descriptors of process substitutions, to close when the command has run.
+    pub(crate) process_fds: Vec<ponsh_sys::Fd>,
+    /// The source and offset of the command being run, for `LINENO`.
+    pub(crate) position: Option<(Rc<str>, u32)>,
+    ifs: Rc<Ifs>,
+    ifs_stamp: u64,
+    started: Instant,
+    random: Cell<u32>,
+    pub(crate) trap_running: bool,
+}
+
+impl Shell {
+    /// Creates a shell named `name` with the positional parameters `args`. Its variables
+    /// start as the environment of the process.
+    #[must_use]
+    pub fn new(name: Vec<u8>, args: Vec<Vec<u8>>) -> Self {
+        let mut vars = Vars::default();
+        for (key, value) in std::env::vars_os() {
+            let key = key.into_vec();
+            if is_name(&key) {
+                let var = vars.entry(&String::from_utf8_lossy(&key));
+                var.value = Some(Value::Scalar(value.into_vec()));
+                var.exported = true;
+            }
+        }
+        let pid = ponsh_sys::pid();
+        let mut shell = Shell {
+            vars,
+            functions: FastMap::default(),
+            aliases: BTreeMap::new(),
+            positional: args,
+            name,
+            status: 0,
+            last_background: None,
+            pid,
+            options: Options::default(),
+            shopts: Shopts::default(),
+            traps: BTreeMap::new(),
+            no_errexit: 0,
+            call_stack: Vec::new(),
+            traps_armed: false,
+            getopts_state: (1, 0),
+            loop_depth: 0,
+            source_depth: 0,
+            dir_stack: Vec::new(),
+            background: Vec::new(),
+            finished: Vec::new(),
+            unreaped: 0,
+            command_paths: FastMap::default(),
+            paths_stamp: 0,
+            arith_cache: FastMap::default(),
+            pipestatus: Vec::new(),
+            command_string: false,
+            substitution_status: None,
+            subshell: false,
+            process_fds: Vec::new(),
+            position: None,
+            ifs: Rc::new(Ifs::default()),
+            ifs_stamp: u64::MAX,
+            started: Instant::now(),
+            random: Cell::new(pid.unsigned_abs() ^ 0x9e37_79b9),
+            trap_running: false,
+        };
+        shell.init_vars();
+        shell
+    }
+
+    fn init_vars(&mut self) {
+        let set = |shell: &mut Shell, name: &str, value: Bytes| {
+            shell.vars.entry(name).value = Some(Value::Scalar(value));
+        };
+        set(self, "IFS", b" \t\n".to_vec());
+        set(self, "OPTIND", b"1".to_vec());
+        set(self, "PPID", int_bytes(i64::from(ponsh_sys::parent_pid())));
+        let (uid, euid) = ponsh_sys::user_ids();
+        set(self, "UID", int_bytes(i64::from(uid)));
+        set(self, "EUID", int_bytes(i64::from(euid)));
+        if self.vars.get("PS4").is_none() {
+            set(self, "PS4", b"+ ".to_vec());
+        }
+        let level = self.vars.get("SHLVL").and_then(Var::scalar);
+        let level = level.and_then(parse_int).unwrap_or(0).saturating_add(1);
+        set(self, "SHLVL", int_bytes(level));
+        self.vars.entry("SHLVL").exported = true;
+        // PWD is trusted only if it names the current directory, as a logical path may.
+        let actual = std::env::current_dir().ok();
+        let inherited = self
+            .vars
+            .get("PWD")
+            .and_then(Var::scalar)
+            .map(<[u8]>::to_vec);
+        let trusted = inherited.filter(|path| {
+            let path = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
+            path.is_absolute() && path.canonicalize().ok().as_deref() == actual.as_deref()
+        });
+        let pwd = trusted
+            .or_else(|| actual.map(|path| path.into_os_string().into_vec()))
+            .unwrap_or_else(|| b"/".to_vec());
+        let var = self.vars.entry("PWD");
+        var.value = Some(Value::Scalar(pwd));
+        var.exported = true;
+    }
+
+    /// The exit status of the last command.
+    #[must_use]
+    pub fn status(&self) -> i32 {
+        self.status
+    }
+
+    /// Writes a message to standard error, prefixed with the shell's name.
+    pub(crate) fn report(&self, message: fmt::Arguments<'_>) {
+        let text = match &self.position {
+            Some(_) => format!(
+                "{}: line {}: {message}\n",
+                lossy(&self.name),
+                self.line_number()
+            ),
+            None => format!("{}: {message}\n", lossy(&self.name)),
+        };
+        let _ = ponsh_sys::write_all(ponsh_sys::STDERR, text.as_bytes());
+    }
+
+    /// Reports `message` and abandons the command line with status 1.
+    pub(crate) fn fail<T>(&mut self, message: fmt::Arguments<'_>) -> Exec<T> {
+        self.report(message);
+        self.status = 1;
+        Err(Flow::Abort)
+    }
+
+    /// The field separators in effect.
+    pub(crate) fn ifs(&mut self) -> Rc<Ifs> {
+        let stamp = self.vars.watched_changes();
+        if self.ifs_stamp != stamp {
+            self.ifs = Rc::new(match self.vars.get("IFS").and_then(Var::scalar) {
+                Some(value) => Ifs::new(value),
+                None => Ifs::default(),
+            });
+            self.ifs_stamp = stamp;
+        }
+        Rc::clone(&self.ifs)
+    }
+
+    /// Forgets where commands were found if `PATH` may have changed since they were.
+    pub(crate) fn refresh_command_paths(&mut self) {
+        let stamp = self.vars.watched_changes();
+        if self.paths_stamp != stamp {
+            self.command_paths.clear();
+            self.paths_stamp = stamp;
+        }
+    }
+
+    /// Follows name references from `name` to the variable they stand for.
+    pub(crate) fn resolve<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        let mut current = Cow::Borrowed(name);
+        for _ in 0..8 {
+            let target = match self.vars.get(&current) {
+                Some(var) if var.nameref => var.scalar(),
+                _ => None,
+            };
+            match target.and_then(|target| std::str::from_utf8(target).ok()) {
+                Some(target) if is_name(target.as_bytes()) => {
+                    current = Cow::Owned(target.to_owned());
+                }
+                _ => break,
+            }
+        }
+        current
+    }
+
+    fn next_random(&self) -> u32 {
+        // xorshift32; bash documents only that the values are between 0 and 32767.
+        let mut state = self.random.get();
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        self.random.set(state);
+        state & 0x7fff
+    }
+
+    /// The value of the variable `name` as a string, if it is set.
+    pub(crate) fn lookup(&self, name: &str) -> Option<Cow<'_, [u8]>> {
+        let dynamic = match name {
+            "RANDOM" => i64::from(self.next_random()),
+            "SECONDS" => i64::try_from(self.started.elapsed().as_secs()).unwrap_or(i64::MAX),
+            "BASHPID" => i64::from(ponsh_sys::pid()),
+            "LINENO" => self.line_number(),
+            "EPOCHSECONDS" => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| {
+                    i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+                }),
+            "FUNCNAME" => {
+                return self
+                    .call_stack
+                    .last()
+                    .map(|function| Cow::Borrowed(function.name.as_slice()));
+            }
+            "PIPESTATUS" => i64::from(self.pipestatus.first().copied().unwrap_or(self.status)),
+            _ => {
+                let name = self.resolve(name);
+                let var = self.vars.get(&name)?;
+                return var.scalar().map(Cow::Borrowed);
+            }
+        };
+        Some(Cow::Owned(int_bytes(dynamic)))
+    }
+
+    fn line_number(&self) -> i64 {
+        let Some((source, offset)) = &self.position else {
+            return 0;
+        };
+        let before = &source.as_bytes()[..(*offset as usize).min(source.len())];
+        // One line more than there are line breaks before the position.
+        let lines = before.split(|&byte| byte == b'\n').count();
+        i64::try_from(lines).unwrap_or(i64::MAX)
+    }
+
+    /// The elements of `name` in order: the values of an array, or the one value of a scalar.
+    pub(crate) fn elements(&self, name: &str) -> Vec<Bytes> {
+        if let Some(items) = self.dynamic_array(name) {
+            return items;
+        }
+        let name = self.resolve(name);
+        match self.vars.get(&name).and_then(|var| var.value.as_ref()) {
+            None => Vec::new(),
+            Some(Value::Scalar(text)) => vec![text.clone()],
+            Some(Value::Indexed(elements)) => elements.values().cloned().collect(),
+            Some(Value::Assoc(elements)) => elements.values().cloned().collect(),
+        }
+    }
+
+    /// The elements of an array the shell computes when it is read.
+    fn dynamic_array(&self, name: &str) -> Option<Vec<Bytes>> {
+        match name {
+            "FUNCNAME" => {
+                let functions = self.call_stack.iter().rev();
+                let mut names: Vec<Bytes> =
+                    functions.map(|function| function.name.clone()).collect();
+                if !names.is_empty() && !self.command_string {
+                    // Below every function is the script itself.
+                    names.push(b"main".to_vec());
+                }
+                Some(names)
+            }
+            "PIPESTATUS" if self.pipestatus.is_empty() => {
+                Some(vec![int_bytes(i64::from(self.status))])
+            }
+            "PIPESTATUS" => Some(
+                self.pipestatus
+                    .iter()
+                    .map(|&status| int_bytes(i64::from(status)))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// The indices of the indexed array `name`, in order; `None` if it is not one.
+    pub(crate) fn indexed_keys(&self, name: &str) -> Option<Vec<i64>> {
+        let name = self.resolve(name);
+        match self.vars.get(&name)?.value.as_ref()? {
+            Value::Indexed(elements) => Some(elements.keys().copied().collect()),
+            _ => None,
+        }
+    }
+
+    /// The keys of `name` in order: indices, keys, or `0` for a scalar.
+    pub(crate) fn keys(&self, name: &str) -> Vec<Bytes> {
+        if let Some(items) = self.dynamic_array(name) {
+            return (0..items.len())
+                .map(|index| int_bytes(i64::try_from(index).unwrap_or(i64::MAX)))
+                .collect();
+        }
+        let name = self.resolve(name);
+        match self.vars.get(&name).and_then(|var| var.value.as_ref()) {
+            None => Vec::new(),
+            Some(Value::Scalar(_)) => vec![b"0".to_vec()],
+            Some(Value::Indexed(elements)) => {
+                elements.keys().map(|&index| int_bytes(index)).collect()
+            }
+            Some(Value::Assoc(elements)) => elements.keys().cloned().collect(),
+        }
+    }
+
+    /// Turns the text of a subscript into the key it names in `name`.
+    fn key(&mut self, name: &str, subscript: &[u8]) -> Result<Key, String> {
+        let (associative, top) = match self.vars.get(name).and_then(|var| var.value.as_ref()) {
+            Some(Value::Assoc(_)) => (true, None),
+            Some(Value::Indexed(elements)) => (false, elements.keys().next_back().copied()),
+            _ => (false, None),
+        };
+        if associative {
+            return Ok(Key::Text(subscript.to_vec()));
+        }
+        let index = arith::eval_text(subscript, self).map_err(|error| error.to_string())?;
+        if index >= 0 {
+            return Ok(Key::Index(index));
+        }
+        // A negative index counts back from one past the last element.
+        match top.and_then(|top| top.checked_add(index + 1)) {
+            Some(index) if index >= 0 => Ok(Key::Index(index)),
+            _ => Err(format!("{name}[{}]: bad array subscript", lossy(subscript))),
+        }
+    }
+
+    /// The element of `name` that `subscript` names.
+    pub(crate) fn element(
+        &mut self,
+        name: &str,
+        subscript: &[u8],
+    ) -> Result<Option<Bytes>, String> {
+        if let Some(items) = self.dynamic_array(name) {
+            let index = arith::eval_text(subscript, self).map_err(|error| error.to_string())?;
+            let found = usize::try_from(index)
+                .ok()
+                .and_then(|index| items.into_iter().nth(index));
+            return Ok(found);
+        }
+        let name = self.resolve(name).into_owned();
+        let key = self.key(&name, subscript)?;
+        let Some(value) = self.vars.get(&name).and_then(|var| var.value.as_ref()) else {
+            return Ok(None);
+        };
+        Ok(match (value, key) {
+            (Value::Scalar(text), Key::Index(0)) => Some(text.clone()),
+            (Value::Indexed(elements), Key::Index(index)) => elements.get(&index).cloned(),
+            (Value::Assoc(elements), Key::Text(key)) => elements.get(&key).cloned(),
+            _ => None,
+        })
+    }
+
+    /// Applies the attributes of `var` to a value about to be assigned to it.
+    fn convert(&mut self, name: &str, value: Bytes) -> Result<Bytes, String> {
+        let (integer, lower, upper) = match self.vars.get(name) {
+            Some(var) => (var.integer, var.lower, var.upper),
+            None => return Ok(value),
+        };
+        if integer {
+            let number = arith::eval_text(&value, self).map_err(|error| error.to_string())?;
+            return Ok(int_bytes(number));
+        }
+        if lower || upper {
+            let text = lossy(&value);
+            let text = if lower {
+                text.to_lowercase()
+            } else {
+                text.to_uppercase()
+            };
+            return Ok(text.into_bytes());
+        }
+        Ok(value)
+    }
+
+    /// Assigns `value` to `name` or to its element `subscript`, or appends it.
+    ///
+    /// Returns the message of the error if the assignment is not allowed.
+    pub(crate) fn try_assign(
+        &mut self,
+        name: &str,
+        subscript: Option<&[u8]>,
+        value: Bytes,
+        append: bool,
+    ) -> Result<(), String> {
+        let name = self.resolve(name).into_owned();
+        if self.vars.get(&name).is_some_and(|var| var.readonly) {
+            return Err(format!("{name}: readonly variable"));
+        }
+        let key = match subscript {
+            Some(subscript) => Some(self.key(&name, subscript)?),
+            None => None,
+        };
+        let integer = self.vars.get(&name).is_some_and(|var| var.integer);
+        let mut value = self.convert(&name, value)?;
+        let allexport = self.options.allexport;
+        let var = self.vars.entry(&name);
+        var.exported |= allexport;
+        // Without a subscript, an array is assigned at its element zero.
+        let key = key.unwrap_or_else(|| match var.value {
+            Some(Value::Assoc(_)) => Key::Text(b"0".to_vec()),
+            _ => Key::Index(0),
+        });
+        let slot: &mut Bytes = match (&mut var.value, key) {
+            (Some(Value::Assoc(elements)), Key::Text(key)) => elements.entry(key).or_default(),
+            (Some(Value::Assoc(elements)), Key::Index(index)) => {
+                elements.entry(int_bytes(index)).or_default()
+            }
+            (Some(Value::Indexed(elements)), Key::Index(index)) => {
+                elements.entry(index).or_default()
+            }
+            (Some(Value::Scalar(text)), Key::Index(0)) if subscript.is_none() => text,
+            (current, key) => {
+                // A scalar or an unset variable becomes an indexed array.
+                let mut elements = BTreeMap::new();
+                if let Some(Value::Scalar(text)) = current.take() {
+                    elements.insert(0, text);
+                }
+                let index = match key {
+                    Key::Index(index) => index,
+                    Key::Text(text) => parse_int(&text).unwrap_or(0),
+                };
+                if subscript.is_none() && elements.is_empty() {
+                    *current = Some(Value::Scalar(Bytes::new()));
+                    match current {
+                        Some(Value::Scalar(text)) => text,
+                        _ => unreachable!("the value was just set to a scalar"),
+                    }
+                } else {
+                    *current = Some(Value::Indexed(elements));
+                    match current {
+                        Some(Value::Indexed(elements)) => elements.entry(index).or_default(),
+                        _ => unreachable!("the value was just set to an indexed array"),
+                    }
+                }
+            }
+        };
+        if !append {
+            *slot = value;
+        } else if integer {
+            let sum = parse_int(slot)
+                .unwrap_or(0)
+                .wrapping_add(parse_int(&value).unwrap_or(0));
+            *slot = int_bytes(sum);
+        } else {
+            slot.append(&mut value);
+        }
+        Ok(())
+    }
+
+    /// Assigns, reporting an error and abandoning the command line if it is not allowed.
+    pub(crate) fn assign(
+        &mut self,
+        name: &str,
+        subscript: Option<&[u8]>,
+        value: Bytes,
+        append: bool,
+    ) -> Exec {
+        match self.try_assign(name, subscript, value, append) {
+            Ok(()) => Ok(()),
+            Err(message) => self.fail(format_args!("{message}")),
+        }
+    }
+
+    /// Sets the scalar variable `name`, ignoring an error: for variables the shell maintains.
+    pub(crate) fn set(&mut self, name: &str, value: impl Into<Bytes>) {
+        let _ = self.try_assign(name, None, value.into(), false);
+    }
+
+    /// Replaces `name` with an indexed array of `values`.
+    pub(crate) fn set_array(&mut self, name: &str, values: impl IntoIterator<Item = Bytes>) {
+        let elements = (0..).zip(values).collect();
+        let var = self.vars.entry(name);
+        if !var.readonly {
+            var.value = Some(Value::Indexed(elements));
+        }
+    }
+
+    /// Removes the variable `name`. Returns the message of the error if it is read-only.
+    pub(crate) fn unset(&mut self, name: &str, subscript: Option<&[u8]>) -> Result<(), String> {
+        if self.vars.get(name).is_some_and(|var| var.readonly) {
+            return Err(format!("{name}: cannot unset: readonly variable"));
+        }
+        let Some(subscript) = subscript else {
+            self.vars.remove(name);
+            return Ok(());
+        };
+        if matches!(subscript, b"@" | b"*") {
+            self.vars.remove(name);
+            return Ok(());
+        }
+        let key = self.key(name, subscript)?;
+        match (self.vars.entry(name).value.as_mut(), key) {
+            (Some(Value::Indexed(elements)), Key::Index(index)) => {
+                elements.remove(&index);
+            }
+            (Some(Value::Assoc(elements)), Key::Text(key)) => {
+                elements.remove(&key);
+            }
+            (Some(Value::Scalar(_)), Key::Index(0)) => {
+                self.vars.remove(name);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The flags of `$-`.
+    /// The status the shell exits with when an expansion fails for want of a value. As in
+    /// bash, it differs for a command string.
+    pub(crate) fn unbound_status(&self) -> i32 {
+        if self.command_string && !self.subshell {
+            127
+        } else {
+            1
+        }
+    }
+
+    pub(crate) fn option_flags(&self) -> Bytes {
+        let options = &self.options;
+        let flags = [
+            (options.allexport, b'a'),
+            (options.errexit, b'e'),
+            (options.noglob, b'f'),
+            (true, b'h'),
+            (options.nounset, b'u'),
+            (options.verbose, b'v'),
+            (options.xtrace, b'x'),
+            (true, b'B'),
+            (options.noclobber, b'C'),
+            (self.command_string, b'c'),
+        ];
+        flags
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|&(_, flag)| flag)
+            .collect()
+    }
+}
+
+impl arith::Env for Shell {
+    fn get(&mut self, name: &str, subscript: Option<&[u8]>) -> Result<Option<Vec<u8>>, ArithError> {
+        let value = match subscript {
+            Some(subscript) => self.element(name, subscript).map_err(ArithError::new)?,
+            None => self.lookup(name).map(Cow::into_owned),
+        };
+        if value.is_none() && self.options.nounset {
+            return Err(ArithError::new(format!("{name}: unbound variable")));
+        }
+        Ok(value)
+    }
+
+    fn set(&mut self, name: &str, subscript: Option<&[u8]>, value: i64) -> Result<(), ArithError> {
+        self.try_assign(name, subscript, int_bytes(value), false)
+            .map_err(ArithError::new)
+    }
+}

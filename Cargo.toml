@@ -13,6 +13,11 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 
+# A forked child has only the interpreter's thread. If that thread unwound, the child would
+# exit with status 0 and hide the panic, so a panic aborts in every profile.
+[profile.dev]
+panic = "abort"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
