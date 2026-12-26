@@ -1,0 +1,28 @@
+//! The syntax of the ponsh shell language: bash, of which POSIX sh is a subset.
+//!
+//! [`parse`] turns source text into a [`Script`]. The tree does not own any text: it refers to
+//! the source through [`Span`]s, so the source must be kept for as long as the tree is used.
+//! [`print()`] writes a tree back as source in a canonical layout, and [`dump`] renders its
+//! structure for tests and debugging.
+//!
+//! ```
+//! let source = "if true; then echo yes; fi";
+//! let script = ponsh_syntax::parse(source)?;
+//! assert_eq!(ponsh_syntax::print(&script, source), "if true; then\n  echo yes\nfi\n");
+//! # Ok::<(), ponsh_syntax::ParseError>(())
+//! ```
+
+pub mod ast;
+mod dump;
+mod error;
+mod lexer;
+mod parser;
+mod printer;
+mod span;
+
+pub use ast::Script;
+pub use dump::dump;
+pub use error::{ParseError, ParseErrorKind};
+pub use parser::{ParseOptions, parse, parse_line, parse_with};
+pub use printer::print;
+pub use span::Span;

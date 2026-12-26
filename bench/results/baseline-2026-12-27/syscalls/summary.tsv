@@ -1,0 +1,5 @@
+case	syscalls	execve	forks
+zsh-startup	153	1	0
+bash-startup	159	1	0
+zsh-interactive	9329	92	43
+bash-interactive	3261	5	10

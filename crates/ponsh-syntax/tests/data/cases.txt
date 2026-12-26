@@ -1,0 +1,580 @@
+# Cases for tests/cases.rs. Each case starts with a line of five equal signs and has three
+# parts: the source, then after `--- tree` the tree as `ponsh_syntax::dump` renders it, then
+# after `--- printed` the canonical form as `ponsh_syntax::print` writes it. The source ends
+# before the last line break of its part.
+=====
+echo hello world
+--- tree
+(simple (w "echo") (w "hello") (w "world"))
+--- printed
+echo hello world
+=====
+x=1 y+=2 cmd "a $b ${c:-d}" 'q' $'\n' > out 2>&1 <in
+--- tree
+(redirected (simple (assign "x" = (w "1")) (assign "y" += (w "2")) (w "cmd") (w (double-quoted "a " (param "b") " " (param "c" (test :- (w "d"))))) (w (single-quoted "'q'")) (w (ansi-c "$'\\n'"))) (redirect > (w "out")) (redirect 2 >& (w "1")) (redirect < (w "in")))
+--- printed
+x=1 y+=2 cmd "a $b ${c:-d}" 'q' $'\n' > out 2>&1 < in
+=====
+a | b |& c && d || ! e &
+f; g
+--- tree
+(background (and-or (pipeline (simple (w "a")) | (simple (w "b")) |& (simple (w "c"))) && (simple (w "d")) || (pipeline ! (simple (w "e")))))
+(simple (w "f"))
+(simple (w "g"))
+--- printed
+a | b |& c && d || ! e &
+f
+g
+=====
+if a; then b; elif c; then d; else e; fi
+--- tree
+(if (list (simple (w "a"))) (list (simple (w "b"))) (list (simple (w "c"))) (list (simple (w "d"))) else (list (simple (w "e"))))
+--- printed
+if a; then
+  b
+elif c; then
+  d
+else
+  e
+fi
+=====
+while read -r l; do echo "$l"; done < file
+--- tree
+(redirected (while (list (simple (w "read") (w "-r") (w "l"))) (list (simple (w "echo") (w (double-quoted (param "l")))))) (redirect < (w "file")))
+--- printed
+while read -r l; do
+  echo "$l"
+done < file
+=====
+for i in 1 2 3; do echo $i; done; for x; do :; done; for ((i=0; i<3; i++)); do :; done
+--- tree
+(for "i" (in (w "1") (w "2") (w "3")) (list (simple (w "echo") (w (param "i")))))
+(for "x" (list (simple (w ":"))))
+(arith-for (w "i=0") (w " i<3") (w " i++") (list (simple (w ":"))))
+--- printed
+for i in 1 2 3; do
+  echo $i
+done
+for x; do
+  :
+done
+for ((i=0; i<3; i++)); do
+  :
+done
+=====
+case $x in a|b) echo 1;; (c) echo 2;& *) ;;& esac
+--- tree
+(case (w (param "x")) (arm (patterns (w "a") (w "b")) (list (simple (w "echo") (w "1"))) ;;) (arm (patterns (w "c")) (list (simple (w "echo") (w "2"))) ;&) (arm (patterns (w "*")) (list) ;;&))
+--- printed
+case $x in
+  a | b)
+    echo 1
+    ;;
+  c)
+    echo 2
+    ;&
+  *)
+    ;;&
+esac
+=====
+f() { echo hi; } >&2; function g { :; }; function h() ( : )
+--- tree
+(function "f" (redirected (brace (list (simple (w "echo") (w "hi")))) (redirect >& (w "2"))))
+(function "g" (brace (list (simple (w ":")))))
+(function "h" (subshell (list (simple (w ":")))))
+--- printed
+f() {
+  echo hi
+} >&2
+g() {
+  :
+}
+h() (
+  :
+)
+=====
+[[ -f $x && ( $a == b* || ! $c =~ ^(a|b)+$ ) ]]
+--- tree
+(cond (and (unary "-f" (w (param "x"))) (group (or (binary (w (param "a")) "==" (w "b*")) (not (binary (w (param "c")) "=~" (w "^(a|b)+$")))))))
+--- printed
+[[ -f $x && ( $a == b* || ! $c =~ ^(a|b)+$ ) ]]
+=====
+(( x = 1 + (2*3) )); echo $(( 1 + 2 )) $(echo $(date)) `ls -l`
+--- tree
+(arith (w " x = 1 + (2*3) "))
+(simple (w "echo") (w (arith (w " 1 + 2 "))) (w (command (list (simple (w "echo") (w (command (list (simple (w "date"))))))))) (w (backquote "`ls -l`")))
+--- printed
+(( x = 1 + (2*3) ))
+echo $(( 1 + 2 )) $(echo $(date)) `ls -l`
+=====
+cat <<EOF | grep x
+hello $name
+$(echo hi)
+EOF
+echo after
+--- tree
+(pipeline (redirected (simple (w "cat")) (redirect << (heredoc (w "EOF") unquoted (w "hello " (param "name") "\n" (command (list (simple (w "echo") (w "hi")))) "\n") "EOF"))) | (simple (w "grep") (w "x")))
+(simple (w "echo") (w "after"))
+--- printed
+cat <<EOF | grep x
+hello $name
+$(echo hi)
+EOF
+echo after
+=====
+cat <<-'E' <<B
+	literal $x
+	E
+body
+B
+--- tree
+(redirected (simple (w "cat")) (redirect <<- (heredoc (w (single-quoted "'E'")) quoted (w "\tliteral $x\n") "E")) (redirect << (heredoc (w "B") unquoted (w "body\n") "B")))
+--- printed
+cat <<-'E' <<B
+	literal $x
+E
+body
+B
+=====
+a=(1 "2 3" [k]=v) b[1]=x declare -A m=([a]=1) c=
+--- tree
+(simple (assign "a" = (array (w "1") (w (double-quoted "2 3")) (key (w "k") (w "v")))) (assign "b" (subscript (w "1")) = (w "x")) (w "declare") (w "-A") (assign "m" = (array (key (w "a") (w "1")))) (assign "c" = (w)))
+--- printed
+a=(1 "2 3" [k]=v) b[1]=x declare -A m=([a]=1) c=
+=====
+echo ${#x} ${x#a} ${x%%b} ${x/a/b} ${x//a} ${x:1:2} ${x^^} ${!x} ${!p*} ${a[@]} ${#a[*]} ${x@Q} ${x:=y} ${a[i+1]}
+--- tree
+(simple (w "echo") (w (param "x" length)) (w (param "x" (trim # (w "a")))) (w (param "x" (trim %% (w "b")))) (w (param "x" (replace / (w "a") (w "b")))) (w (param "x" (replace // (w "a")))) (w (param "x" (substring (w "1") (w "2")))) (w (param "x" (case ^^))) (w (param ! "x")) (w (param "p" (prefix-names *))) (w (param "a" [@])) (w (param "a" [*] length)) (w (param "x" (transform "Q"))) (w (param "x" (test := (w "y")))) (w (param "a" (subscript (w "i+1")))))
+--- printed
+echo ${#x} ${x#a} ${x%%b} ${x/a/b} ${x//a} ${x:1:2} ${x^^} ${!x} ${!p*} ${a[@]} ${#a[*]} ${x@Q} ${x:=y} ${a[i+1]}
+=====
+diff <(a) >(b); cmd {fd}>f 3<&- &>all &>>app <<<str >|c <>rw
+--- tree
+(simple (w "diff") (w (process-in (list (simple (w "a"))))) (w (process-out (list (simple (w "b"))))))
+(redirected (simple (w "cmd")) (redirect (var "fd") > (w "f")) (redirect 3 <& (w "-")) (redirect &> (w "all")) (redirect &>> (w "app")) (redirect <<< (w "str")) (redirect >| (w "c")) (redirect <> (w "rw")))
+--- printed
+diff <(a) >(b)
+cmd {fd}> f 3<&- &> all &>> app <<< str >| c <> rw
+=====
+{ a; b; } && ( c; d )
+--- tree
+(and-or (brace (list (simple (w "a")) (simple (w "b")))) && (subshell (list (simple (w "c")) (simple (w "d")))))
+--- printed
+{
+  a
+  b
+} && (
+  c
+  d
+)
+=====
+time -p a | b; coproc NAME { x; }; coproc y z; select s in a b; do :; done; until a; do b; done
+--- tree
+(pipeline time-p (simple (w "a")) | (simple (w "b")))
+(coproc "NAME" (brace (list (simple (w "x")))))
+(coproc (simple (w "y") (w "z")))
+(select "s" (in (w "a") (w "b")) (list (simple (w ":"))))
+(until (list (simple (w "a"))) (list (simple (w "b"))))
+--- printed
+time -p a | b
+coproc NAME {
+  x
+}
+coproc y z
+select s in a b; do
+  :
+done
+until a; do
+  b
+done
+=====
+((a); b)
+--- tree
+(subshell (list (subshell (list (simple (w "a")))) (simple (w "b"))))
+--- printed
+(
+  (
+    a
+  )
+  b
+)
+=====
+echo a\
+b "c\
+d" # comment
+# only comment
+echo x
+--- tree
+(simple (w "echo") (w "a" "b") (w (double-quoted "c" "d")))
+(simple (w "echo") (w "x"))
+--- printed
+echo a\
+b "c\
+d"
+echo x
+=====
+echo ${(k)aliases} "${=1}" $[1+2] ${x~}
+--- tree
+(simple (w "echo") (w (bad-substitution "${(k)aliases}")) (w (double-quoted (bad-substitution "${=1}"))) (w (arith (w "1+2"))) (w (bad-substitution "${x~}")))
+--- printed
+echo ${(k)aliases} "${=1}" $[1+2] ${x~}
+=====
+>f if x; x=1 if; echo } { ! time
+--- tree
+(redirected (simple (w "if") (w "x")) (redirect > (w "f")))
+(simple (assign "x" = (w "1")) (w "if"))
+(simple (w "echo") (w "}") (w "{") (w "!") (w "time"))
+--- printed
+> f if x
+x=1 if
+echo } { ! time
+=====
+case x in a) b; esac; case y in (esac) ;; esac; case z in
+esac
+--- tree
+(case (w "x") (arm (patterns (w "a")) (list (simple (w "b"))) ;;))
+(case (w "y") (arm (patterns (w "esac")) (list) ;;))
+(case (w "z"))
+--- printed
+case x in
+  a)
+    b
+    ;;
+esac
+case y in
+  (esac)
+    ;;
+esac
+case z in
+esac
+=====
+echo "$(echo "a b")" "${x:-"a b"}" "${x:-'a'}" ${x:-'a'} $"loc $x"
+--- tree
+(simple (w "echo") (w (double-quoted (command (list (simple (w "echo") (w (double-quoted "a b"))))))) (w (double-quoted (param "x" (test :- (w (double-quoted "a b")))))) (w (double-quoted (param "x" (test :- (w "'a'"))))) (w (param "x" (test :- (w (single-quoted "'a'"))))) (w (locale "loc " (param "x"))))
+--- printed
+echo "$(echo "a b")" "${x:-"a b"}" "${x:-'a'}" ${x:-'a'} $"loc $x"
+=====
+echo $? $# $@ $* $1 ${10} $$ $! $- $0 a$ $ "$" $x_y$z
+--- tree
+(simple (w "echo") (w (param "?")) (w (param "#")) (w (param "@")) (w (param "*")) (w (param "1")) (w (param "10")) (w (param "$")) (w (param "!")) (w (param "-")) (w (param "0")) (w "a$") (w "$") (w (double-quoted "$")) (w (param "x_y") (param "z")))
+--- printed
+echo $? $# $@ $* $1 ${10} $$ $! $- $0 a$ $ "$" $x_y$z
+=====
+a=(
+  1 # one
+  2
+)
+x=$(cmd) cmd a=b=c d[$i]=1
+e+=(3) f[1]+=x
+--- tree
+(simple (assign "a" = (array (w "1") (w "2"))))
+(simple (assign "x" = (w (command (list (simple (w "cmd")))))) (w "cmd") (w "a=" "b=c") (w "d[" (param "i") "]=" "1"))
+(simple (assign "e" += (array (w "3"))) (assign "f" (subscript (w "1")) += (w "x")))
+--- printed
+a=(
+  1 # one
+  2
+)
+x=$(cmd) cmd a=b=c d[$i]=1
+e+=(3) f[1]+=x
+=====
+[[ $x ]]; [[ a < b ]]; [[ -z $x ]]; [[ $x == @(a|b) && -n "$y" ]]; [[ ! -e f ]]
+[[ a
+  && b ]]
+--- tree
+(cond (w (param "x")))
+(cond (binary (w "a") "<" (w "b")))
+(cond (unary "-z" (w (param "x"))))
+(cond (and (binary (w (param "x")) "==" (w "@(a|b)")) (unary "-n" (w (double-quoted (param "y"))))))
+(cond (not (unary "-e" (w "f"))))
+(cond (and (w "a") (w "b")))
+--- printed
+[[ $x ]]
+[[ a < b ]]
+[[ -z $x ]]
+[[ $x == @(a|b) && -n "$y" ]]
+[[ ! -e f ]]
+[[ a && b ]]
+=====
+function a-b { :; }; a.b() { :; }; f()
+{
+:
+}
+--- tree
+(function "a-b" (brace (list (simple (w ":")))))
+(function "a.b" (brace (list (simple (w ":")))))
+(function "f" (brace (list (simple (w ":")))))
+--- printed
+a-b() {
+  :
+}
+a.b() {
+  :
+}
+f() {
+  :
+}
+=====
+echo "a\"b\$c\d" \$x a\ b ''  ""
+--- tree
+(simple (w "echo") (w (double-quoted "a" (escaped "\\\"") "b" (escaped "\\$") "c\\d")) (w (escaped "\\$") "x") (w "a" (escaped "\\ ") "b") (w (single-quoted "''")) (w (double-quoted)))
+--- printed
+echo "a\"b\$c\d" \$x a\ b '' ""
+=====
+echo $(cat <<EOF
+inner $x
+EOF
+) after
+--- tree
+(simple (w "echo") (w (command (list (redirected (simple (w "cat")) (redirect << (heredoc (w "EOF") unquoted (w "inner " (param "x") "\n") "EOF")))))) (w "after"))
+--- printed
+echo $(cat <<EOF
+inner $x
+EOF
+) after
+=====
+cat <<"A B"
+x
+A B
+cat <<\EOF
+$x
+EOF
+--- tree
+(redirected (simple (w "cat")) (redirect << (heredoc (w (double-quoted "A B")) quoted (w "x\n") "A B")))
+(redirected (simple (w "cat")) (redirect << (heredoc (w (escaped "\\E") "OF") quoted (w "$x\n") "EOF")))
+--- printed
+cat <<"A B"
+x
+A B
+cat <<\EOF
+$x
+EOF
+=====
+a &
+b & c
+--- tree
+(background (simple (w "a")))
+(background (simple (w "b")))
+(simple (w "c"))
+--- printed
+a &
+b &
+c
+=====
+if a & then b; fi; while a; b; do c; done
+--- tree
+(if (list (background (simple (w "a")))) (list (simple (w "b"))))
+(while (list (simple (w "a")) (simple (w "b"))) (list (simple (w "c"))))
+--- printed
+if a & then
+  b
+fi
+while a; b; do
+  c
+done
+=====
+echo `echo \`date\`` x
+--- tree
+(simple (w "echo") (w (backquote "`echo \\`date\\``")) (w "x"))
+--- printed
+echo `echo \`date\`` x
+=====
+! a | b; ! ! c
+--- tree
+(pipeline ! (simple (w "a")) | (simple (w "b")))
+(simple (w "c"))
+--- printed
+! a | b
+c
+=====
+x=~/foo echo {a,b} *.txt ?x [a-z] ~user
+--- tree
+(simple (assign "x" = (w "~/foo")) (w "echo") (w "{a,b}") (w "*.txt") (w "?x") (w "[a-z]") (w "~user"))
+--- printed
+x=~/foo echo {a,b} *.txt ?x [a-z] ~user
+=====
+{ a; } 2>/dev/null | ( b ) >out
+--- tree
+(pipeline (redirected (brace (list (simple (w "a")))) (redirect 2 > (w "/dev/null"))) | (redirected (subshell (list (simple (w "b")))) (redirect > (w "out"))))
+--- printed
+{
+  a
+} 2> /dev/null | (
+  b
+) > out
+=====
+echo <<<"here" 2>&1 >&2 <&0 >&-
+--- tree
+(redirected (simple (w "echo")) (redirect <<< (w (double-quoted "here"))) (redirect 2 >& (w "1")) (redirect >& (w "2")) (redirect <& (w "0")) (redirect >& (w "-")))
+--- printed
+echo <<< "here" 2>&1 >&2 <&0 >&-
+=====
+
+--- tree
+--- printed
+=====
+
+
+# nothing but a comment
+
+--- tree
+--- printed
+=====
+echo ${x: -1} ${x:a?b:c} ${x/#a/b} ${x/%a/} ${x,} ${x^[a-c]} ${!a[@]} ${!p@} ${x-} ${x+y z} ${x?msg} ${#} ${##} ${x%"$y"*}
+--- tree
+(simple (w "echo") (w (param "x" (substring (w " -1")))) (w (param "x" (substring (w "a?b:c")))) (w (param "x" (replace /# (w "a") (w "b")))) (w (param "x" (replace /% (w "a") (w)))) (w (param "x" (case ,))) (w (param "x" (case ^ (w "[a-c]")))) (w (param ! "a" [@])) (w (param "p" (prefix-names @))) (w (param "x" (test - (w)))) (w (param "x" (test + (w "y z")))) (w (param "x" (test ? (w "msg")))) (w (param "#")) (w (param "#" length)) (w (param "x" (trim % (w (double-quoted (param "y")) "*")))))
+--- printed
+echo ${x: -1} ${x:a?b:c} ${x/#a/b} ${x/%a/} ${x,} ${x^[a-c]} ${!a[@]} ${!p@} ${x-} ${x+y z} ${x?msg} ${#} ${##} ${x%"$y"*}
+=====
+echo 日本語 "引用 $変数" \日
+--- tree
+(simple (w "echo") (w "日本語") (w (double-quoted "引用 $変数")) (w (escaped "\\日")))
+--- printed
+echo 日本語 "引用 $変数" \日
+=====
+! time -p a; time ! b; ! ! time c | d; a | time b
+--- tree
+(pipeline time-p ! (simple (w "a")))
+(pipeline time ! (simple (w "b")))
+(pipeline time (simple (w "c")) | (simple (w "d")))
+(pipeline (simple (w "a")) | (simple (w "time") (w "b")))
+--- printed
+time -p ! a
+time ! b
+time c | d
+a | time b
+=====
+echo ${x:-$(f() a)} $(b) > out
+--- tree
+(redirected (simple (w "echo") (w (bad-substitution "${x:-$(f() a)}")) (w (command (list (simple (w "b")))))) (redirect > (w "out")))
+--- printed
+echo ${x:-$(f() a)} $(b) > out
+=====
+a+ () { :; }; function b* { :; }
+--- tree
+(function "a+" (brace (list (simple (w ":")))))
+(function "b*" (brace (list (simple (w ":")))))
+--- printed
+function a+ () {
+  :
+}
+function b* () {
+  :
+}
+=====
+coproc <in a until b; coproc s<t case y; coproc x y <in
+--- tree
+(coproc (redirected (simple (w "a") (w "until") (w "b")) (redirect < (w "in"))))
+(coproc (redirected (simple (w "s") (w "case") (w "y")) (redirect < (w "t"))))
+(coproc (redirected (simple (w "x") (w "y")) (redirect < (w "in"))))
+--- printed
+coproc < in a until b
+coproc s < t case y
+coproc x y < in
+=====
+time >f -p x; time ! ! -p y
+--- tree
+(pipeline time (redirected (simple (w "-p") (w "x")) (redirect > (w "f"))))
+(pipeline time (simple (w "-p") (w "y")))
+--- printed
+time > f -p x
+time ! ! -p y
+=====
+echo "${a[1}" ${b["x"} ${c[1]x}
+--- tree
+(simple (w "echo") (w (double-quoted (bad-substitution "${a[1}"))) (w (bad-substitution "${b[\"x\"}")) (w (bad-substitution "${c[1]x}")))
+--- printed
+echo "${a[1}" ${b["x"} ${c[1]x}
+=====
+echo ${#a[} ${a[[}]]} "${a[1 }" >f ]}
+--- tree
+(redirected (simple (w "echo") (w (bad-substitution "${#a[}")) (w (bad-substitution "${a[[}") "]]}") (w (double-quoted (bad-substitution "${a[1 }"))) (w "]}")) (redirect > (w "f")))
+--- printed
+echo ${#a[} ${a[[}]]} "${a[1 }" > f ]}
+=====
+>f do\
+ x; coproc function f { :; }; cat << -x
+-x
+--- tree
+(redirected (simple (w "do") (w "x")) (redirect > (w "f")))
+(coproc (function "f" (brace (list (simple (w ":"))))))
+(redirected (simple (w "cat")) (redirect << (heredoc (w "-x") unquoted (w) "-x")))
+--- printed
+> f do\
+ x
+coproc function f () {
+  :
+}
+cat << -x
+-x
+=====
+a[i + 1]=x b[ $(f a) ]+=y cmd c[1 + 2]=3; declare -a d[1 + 2]=3; if a; then e[ 0 ]=1; fi; echo >f g[1 + 2]=3
+--- tree
+(simple (assign "a" (subscript (w "i + 1")) = (w "x")) (assign "b" (subscript (w " " (command (list (simple (w "f") (w "a")))) " ")) += (w "y")) (w "cmd") (w "c[1") (w "+") (w "2]=3"))
+(simple (w "declare") (w "-a") (assign "d" (subscript (w "1 + 2")) = (w "3")))
+(if (list (simple (w "a"))) (list (simple (assign "e" (subscript (w " 0 ")) = (w "1")))))
+(redirected (simple (w "echo") (w "g[1") (w "+") (w "2]=3")) (redirect > (w "f")))
+--- printed
+a[i + 1]=x b[ $(f a) ]+=y cmd c[1 + 2]=3
+declare -a d[1 + 2]=3
+if a; then
+  e[ 0 ]=1
+fi
+echo > f g[1 + 2]=3
+=====
+echo $((a); (b) ) $(( (1) + 2 )); ((c) | d)
+--- tree
+(simple (w "echo") (w (command (list (subshell (list (simple (w "a")))) (subshell (list (simple (w "b"))))))) (w (arith (w " (1) + 2 "))))
+(subshell (list (pipeline (subshell (list (simple (w "c")))) | (simple (w "d")))))
+--- printed
+echo $((a); (b) ) $(( (1) + 2 ))
+(
+  (
+    c
+  ) | d
+)
+=====
+a[1 b; c]=d; e[1 |
+f]=g; h[ $(i; j | k) + `l; m` ]=n; o[x
+--- tree
+(simple (w "a[1") (w "b"))
+(simple (w "c]=d"))
+(pipeline (simple (w "e[1")) | (simple (w "f]=g")))
+(simple (assign "h" (subscript (w " " (command (list (simple (w "i")) (pipeline (simple (w "j")) | (simple (w "k"))))) " + " (backquote "`l; m`") " ")) = (w "n")))
+(simple (w "o[x"))
+--- printed
+a[1 b
+c]=d
+e[1 | f]=g
+h[ $(i; j | k) + `l; m` ]=n
+o[x
+=====
+u[$${a; b}]=c; v[$$(d)]=e
+--- tree
+(simple (w "u[" (param "$") "{a"))
+(simple (w "b}]=c"))
+(simple (assign "v" (subscript (w (param "$") "(d)")) = (w "e")))
+--- printed
+u[$${a
+b}]=c
+v[$$(d)]=e
+=====
+case a in k[$c]=x | b=c) d;; (e[1]=f) ;; esac; echo ${a:-$(b })} ${a:-`c }`} "${g:-'}'}" ${h:-'}'}
+--- tree
+(case (w "a") (arm (patterns (w "k[" (param "c") "]=x") (w "b=c")) (list (simple (w "d"))) ;;) (arm (patterns (w "e[1]=f")) (list) ;;))
+(simple (w "echo") (w (param "a" (test :- (w (command (list (simple (w "b") (w "}")))))))) (w (param "a" (test :- (w (backquote "`c }`"))))) (w (double-quoted (param "g" (test :- (w "'"))) "'}")) (w (param "h" (test :- (w (single-quoted "'}'"))))))
+--- printed
+case a in
+  k[$c]=x | b=c)
+    d
+    ;;
+  e[1]=f)
+    ;;
+esac
+echo ${a:-$(b })} ${a:-`c }`} "${g:-'}'}" ${h:-'}'}
+=====
+m['x y']=1 m["a b"]+=2 m[$'c\'d e']=3 cmd n['x y']=1
+--- tree
+(simple (assign "m" (subscript (w (single-quoted "'x y'"))) = (w "1")) (assign "m" (subscript (w (double-quoted "a b"))) += (w "2")) (assign "m" (subscript (w (ansi-c "$'c\\'d e'"))) = (w "3")) (w "cmd") (w "n[" (single-quoted "'x y'") "]=" "1"))
+--- printed
+m['x y']=1 m["a b"]+=2 m[$'c\'d e']=3 cmd n['x y']=1

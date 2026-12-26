@@ -1,0 +1,24 @@
+[package]
+name = "ponsh-syntax-fuzz"
+version = "0.0.0"
+description = "Fuzz targets for ponsh-syntax"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ponsh-syntax = { path = ".." }
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+# A workspace of its own: the instrumented build must not share the main one's settings.
+[workspace]
+members = ["."]

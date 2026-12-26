@@ -1,0 +1,1390 @@
+//! Tokens and words: the context-dependent part of the grammar.
+//!
+//! Shell tokens cannot be recognized without knowing where in the grammar they occur, and a
+//! word can contain whole commands. The lexer is therefore a set of methods on the
+//! [`Parser`], which it calls back into for substitutions.
+
+use std::mem;
+
+use memchr::{memchr, memchr2};
+
+use crate::Span;
+use crate::ast::{
+    HereDoc, List, Param, ParamOp, ProcessDirection, ReplaceScope, Subscript, TestKind, TrimSide,
+    Word, WordPart, WordPartKind,
+};
+use crate::error::{ParseError, ParseErrorKind};
+use crate::parser::{DECLARATION_BUILTINS, Parser, plain_text};
+
+pub(crate) type Result<T> = std::result::Result<T, ParseError>;
+
+/// How deeply commands, substitutions and quotes may nest.
+///
+/// The parser recurses once or more per level, so a limit keeps hostile input from
+/// overflowing the stack. Hand-written scripts stay far below it.
+const MAX_DEPTH: u32 = 200;
+
+/// How much stack one parse may use, in bytes.
+///
+/// An optimized build reaches [`MAX_DEPTH`] with less than this. An unoptimized build needs
+/// several times more stack for each level, so it refuses deep nesting sooner instead of
+/// overflowing a thread's stack, which is often no larger than 2 MiB.
+const MAX_STACK: usize = 1024 * 1024;
+
+/// An address inside the caller's stack frame.
+#[inline(never)]
+pub(crate) fn stack_position() -> usize {
+    let marker = 0_u8;
+    std::ptr::from_ref(&marker).addr()
+}
+
+/// An operator token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Op {
+    AndIf,
+    OrIf,
+    DSemi,
+    SemiAnd,
+    DSemiAnd,
+    Semi,
+    Amp,
+    Pipe,
+    PipeAmp,
+    LParen,
+    RParen,
+    Less,
+    Great,
+    DGreat,
+    DLess,
+    DLessDash,
+    TLess,
+    LessAnd,
+    GreatAnd,
+    LessGreat,
+    Clobber,
+    AndGreat,
+    AndDGreat,
+}
+
+impl Op {
+    pub(crate) fn is_redirect(self) -> bool {
+        !matches!(
+            self,
+            Op::AndIf
+                | Op::OrIf
+                | Op::DSemi
+                | Op::SemiAnd
+                | Op::DSemiAnd
+                | Op::Semi
+                | Op::Amp
+                | Op::Pipe
+                | Op::PipeAmp
+                | Op::LParen
+                | Op::RParen
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TokenKind {
+    /// A word, and how it splits into an assignment if it has the form of one.
+    Word(Word, Option<AssignPrefix>),
+    Op(Op),
+    /// Digits directly before a redirection operator.
+    IoNumber(u32),
+    /// `{name}` directly before a redirection operator.
+    IoVar(Span),
+    Newline,
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Token {
+    pub(crate) kind: TokenKind,
+    pub(crate) span: Span,
+}
+
+/// The `name=`, `name+=` or `name[subscript]=` at the start of a word.
+#[derive(Debug, Clone)]
+pub(crate) struct AssignPrefix {
+    /// Empty for the `[key]=` of an array element.
+    pub(crate) name: Span,
+    pub(crate) subscript: Option<Word>,
+    pub(crate) append: bool,
+    /// The index of the first word part that belongs to the value.
+    pub(crate) value_part: usize,
+    /// The offset where the value starts.
+    pub(crate) value_start: usize,
+}
+
+/// A here-document whose body starts after the next newline.
+#[derive(Debug)]
+pub(crate) struct PendingHereDoc {
+    pub(crate) index: usize,
+    pub(crate) strip_tabs: bool,
+    /// The delimiter after quote removal.
+    pub(crate) delimiter: String,
+}
+
+/// Where the next word stands in its command, as far as the lexer can tell without the grammar.
+///
+/// Like bash, the lexer lets the subscript of an assignment hold blanks, as in `a[i + 1]=x`,
+/// only where an assignment can stand. Elsewhere the same text is several words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Position {
+    /// Before the command name.
+    CommandStart,
+    /// Among the arguments of a builtin that takes assignments.
+    Declaration,
+    /// Among the arguments of any other command.
+    Args,
+    /// Among the patterns of a `case` clause, where nothing is an assignment.
+    Pattern,
+}
+
+/// What the text after `((` turns out to be.
+pub(crate) enum ArithScan {
+    /// An arithmetic expression that ends before the `))` at this offset.
+    Arith(usize),
+    /// Not arithmetic: the parenthesis at this offset closes the expression and no second
+    /// one follows. bash reads `((a); b)` as nested subshells.
+    Command(usize),
+    /// Nothing closes the expression.
+    Open,
+}
+
+/// What ends a run of word parts and which characters are special in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// An ordinary word, ended by a metacharacter.
+    Normal,
+    /// The right-hand side of `=~`: parentheses nest and metacharacters are literal.
+    Regex,
+    /// Inside double quotes.
+    DoubleQuote,
+    /// The operand of a parameter expansion operator, ended by `}` or by `stop`.
+    Param { quoted: bool, stop: Option<u8> },
+    /// An arithmetic expression.
+    Arith(ArithEnd),
+    /// The body of an unquoted here-document, ended by the parser's input limit.
+    HereDoc,
+}
+
+/// What ends an arithmetic expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArithEnd {
+    /// An unbalanced `)`.
+    Paren,
+    /// An unbalanced `]`.
+    Bracket,
+    /// An unbalanced `]`, or any `}`: the subscript of a parameter expansion, which cannot
+    /// reach past the brace that closes the expansion.
+    Subscript,
+    /// An unbalanced `)` or a `;` outside parentheses, as in the header of a C-style `for`.
+    Section,
+    /// An unbalanced `]`, or what ends a command: the subscript of an assignment. Quotes
+    /// are quotes here, as in `a['x y']=1`. Unless `spaced`, a blank or an operator
+    /// character ends it too, as it ends an ordinary word.
+    Assign {
+        /// Blanks and redirection characters are part of the subscript.
+        spaced: bool,
+    },
+}
+
+enum Backslash {
+    /// Backslash-newline, which is removed.
+    Continuation,
+    /// A quoted character of this many bytes.
+    Escape(usize),
+    /// A backslash that stands for itself.
+    Literal,
+}
+
+fn is_name_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_name_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_special_param(byte: u8) -> bool {
+    matches!(byte, b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!')
+}
+
+fn is_meta(byte: u8) -> bool {
+    matches!(
+        byte,
+        b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'(' | b')' | b'<' | b'>'
+    )
+}
+
+fn test_kind(byte: Option<u8>) -> Option<TestKind> {
+    match byte? {
+        b'-' => Some(TestKind::Default),
+        b'=' => Some(TestKind::Assign),
+        b'?' => Some(TestKind::Error),
+        b'+' => Some(TestKind::Alternative),
+        _ => None,
+    }
+}
+
+/// The length of the UTF-8 sequence that starts with `lead`.
+fn char_len(lead: u8) -> usize {
+    match lead {
+        0x00..=0xbf => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xff => 4,
+    }
+}
+
+impl Parser<'_> {
+    pub(crate) fn cur(&self) -> Option<u8> {
+        self.at(0)
+    }
+
+    pub(crate) fn at(&self, ahead: usize) -> Option<u8> {
+        let index = self.pos + ahead;
+        (index < self.end).then(|| self.bytes[index])
+    }
+
+    fn byte(&self, index: usize) -> Option<u8> {
+        (index < self.end).then(|| self.bytes[index])
+    }
+
+    pub(crate) fn fail<T>(&self, span: Span, kind: ParseErrorKind) -> Result<T> {
+        let at_end = span.start as usize >= self.bytes.len();
+        Err(ParseError { span, kind, at_end })
+    }
+
+    pub(crate) fn fail_here<T>(&self, expected: &'static str) -> Result<T> {
+        let end = (self.pos + self.cur().map_or(0, char_len)).min(self.end);
+        self.fail(
+            Span::new(self.pos, end),
+            ParseErrorKind::Unexpected(expected),
+        )
+    }
+
+    pub(crate) fn unterminated<T>(&self, start: usize, construct: &'static str) -> Result<T> {
+        self.fail(
+            Span::new(start, self.end),
+            ParseErrorKind::Unterminated(construct),
+        )
+    }
+
+    /// Runs `parse` one nesting level down, failing when the limit is reached.
+    pub(crate) fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let stack_used = self.stack_base.abs_diff(stack_position());
+        if self.depth >= MAX_DEPTH || stack_used > MAX_STACK {
+            return self.fail(
+                Span::new(self.pos, self.pos),
+                ParseErrorKind::NestingTooDeep,
+            );
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
+    }
+
+    /// Runs `parse` on the source between `start` and `end` and checks that it consumed all of it.
+    pub(crate) fn within<T>(
+        &mut self,
+        start: usize,
+        end: usize,
+        parse: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let outer_end = mem::replace(&mut self.end, end);
+        self.pos = start;
+        let result = parse(self);
+        let stopped_early = self.pos != end;
+        self.end = outer_end;
+        let value = result?;
+        if stopped_early {
+            return self.fail_here("the end of the expression");
+        }
+        Ok(value)
+    }
+
+    /// Skips blanks, line continuations and a comment.
+    fn skip_blanks(&mut self) {
+        loop {
+            match self.cur() {
+                Some(b' ' | b'\t') => self.pos += 1,
+                Some(b'\\') if self.at(1) == Some(b'\n') => self.pos += 2,
+                Some(b'#') => {
+                    let rest = &self.bytes[self.pos..self.end];
+                    self.pos += memchr(b'\n', rest).unwrap_or(rest.len());
+                }
+                _ => break,
+            }
+        }
+    }
+
+    pub(crate) fn lex_token(&mut self) -> Result<Token> {
+        let token = self.lex_untracked()?;
+        self.track_position(&token);
+        Ok(token)
+    }
+
+    /// Updates what the lexer knows about where the next word stands in its command.
+    fn track_position(&mut self, token: &Token) {
+        match &token.kind {
+            _ if self.position == Position::Pattern => {
+                if matches!(token.kind, TokenKind::Op(Op::RParen)) {
+                    self.position = Position::CommandStart;
+                }
+            }
+            TokenKind::Word(word, prefix) => {
+                if mem::take(&mut self.redirect_target) {
+                    return;
+                }
+                let text = plain_text(word, self.src);
+                if matches!(
+                    text,
+                    "then"
+                        | "do"
+                        | "else"
+                        | "elif"
+                        | "{"
+                        | "!"
+                        | "time"
+                        | "if"
+                        | "while"
+                        | "until"
+                        | "coproc"
+                ) {
+                    self.position = Position::CommandStart;
+                } else if self.position == Position::CommandStart && prefix.is_none() {
+                    self.position = if DECLARATION_BUILTINS.contains(&text) {
+                        Position::Declaration
+                    } else {
+                        Position::Args
+                    };
+                }
+            }
+            TokenKind::Op(op) if op.is_redirect() => self.redirect_target = true,
+            TokenKind::Op(_) | TokenKind::Newline => {
+                self.position = Position::CommandStart;
+                self.redirect_target = false;
+            }
+            TokenKind::IoNumber(_) | TokenKind::IoVar(_) | TokenKind::Eof => {}
+        }
+    }
+
+    fn lex_untracked(&mut self) -> Result<Token> {
+        self.skip_blanks();
+        let start = self.pos;
+        let token = |parser: &Self, kind| {
+            Ok(Token {
+                kind,
+                span: Span::new(start, parser.pos),
+            })
+        };
+        let Some(byte) = self.cur() else {
+            return token(self, TokenKind::Eof);
+        };
+        if byte == b'\n' {
+            self.pos += 1;
+            let end = self.pos;
+            self.read_heredoc_bodies()?;
+            return Ok(Token {
+                kind: TokenKind::Newline,
+                span: Span::new(start, end),
+            });
+        }
+        if self.regex {
+            return self.lex_word();
+        }
+        if matches!(byte, b'<' | b'>') && self.at(1) == Some(b'(') && !self.cond {
+            return self.lex_word();
+        }
+        if let Some((op, len)) = self.operator() {
+            self.pos += len;
+            return token(self, TokenKind::Op(op));
+        }
+        if !self.cond {
+            if byte.is_ascii_digit() {
+                let digits = self.bytes[start..self.end]
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                let number = self.src[start..start + digits].parse();
+                if let (Some(b'<' | b'>'), Ok(number)) = (self.byte(start + digits), number) {
+                    self.pos += digits;
+                    return token(self, TokenKind::IoNumber(number));
+                }
+            } else if byte == b'{' {
+                let name = self.name_len(start + 1);
+                if name > 0
+                    && self.byte(start + 1 + name) == Some(b'}')
+                    && matches!(self.byte(start + 2 + name), Some(b'<' | b'>'))
+                {
+                    self.pos += name + 2;
+                    return token(
+                        self,
+                        TokenKind::IoVar(Span::new(start + 1, start + 1 + name)),
+                    );
+                }
+            }
+        }
+        self.lex_word()
+    }
+
+    /// The operator at the current position and its length.
+    fn operator(&self) -> Option<(Op, usize)> {
+        let (first, second, third) = (self.cur()?, self.at(1), self.at(2));
+        if self.cond {
+            // Inside [[ ]] the angle brackets compare strings; they never start a redirection.
+            return Some(match (first, second) {
+                (b'&', Some(b'&')) => (Op::AndIf, 2),
+                (b'|', Some(b'|')) => (Op::OrIf, 2),
+                (b'(', _) => (Op::LParen, 1),
+                (b')', _) => (Op::RParen, 1),
+                (b'<', _) => (Op::Less, 1),
+                (b'>', _) => (Op::Great, 1),
+                (b'&', _) => (Op::Amp, 1),
+                (b'|', _) => (Op::Pipe, 1),
+                (b';', _) => (Op::Semi, 1),
+                _ => return None,
+            });
+        }
+        Some(match (first, second, third) {
+            (b'&', Some(b'&'), _) => (Op::AndIf, 2),
+            (b'&', Some(b'>'), Some(b'>')) => (Op::AndDGreat, 3),
+            (b'&', Some(b'>'), _) => (Op::AndGreat, 2),
+            (b'&', ..) => (Op::Amp, 1),
+            (b'|', Some(b'|'), _) => (Op::OrIf, 2),
+            (b'|', Some(b'&'), _) => (Op::PipeAmp, 2),
+            (b'|', ..) => (Op::Pipe, 1),
+            (b';', Some(b';'), Some(b'&')) => (Op::DSemiAnd, 3),
+            (b';', Some(b';'), _) => (Op::DSemi, 2),
+            (b';', Some(b'&'), _) => (Op::SemiAnd, 2),
+            (b';', ..) => (Op::Semi, 1),
+            (b'(', ..) => (Op::LParen, 1),
+            (b')', ..) => (Op::RParen, 1),
+            (b'<', Some(b'<'), Some(b'<')) => (Op::TLess, 3),
+            (b'<', Some(b'<'), Some(b'-')) => (Op::DLessDash, 3),
+            (b'<', Some(b'<'), _) => (Op::DLess, 2),
+            (b'<', Some(b'&'), _) => (Op::LessAnd, 2),
+            (b'<', Some(b'>'), _) => (Op::LessGreat, 2),
+            (b'<', ..) => (Op::Less, 1),
+            (b'>', Some(b'>'), _) => (Op::DGreat, 2),
+            (b'>', Some(b'&'), _) => (Op::GreatAnd, 2),
+            (b'>', Some(b'|'), _) => (Op::Clobber, 2),
+            (b'>', ..) => (Op::Great, 1),
+            _ => return None,
+        })
+    }
+
+    fn lex_word(&mut self) -> Result<Token> {
+        let start = self.pos;
+        let mut parts = Vec::new();
+        let (mode, assign) = if mem::take(&mut self.regex) {
+            (Mode::Regex, None)
+        } else {
+            (Mode::Normal, self.assignment_prefix(&mut parts)?)
+        };
+        self.word_parts(mode, &mut parts)?;
+        if self.pos == start {
+            return self.fail_here("a word");
+        }
+        let span = Span::new(start, self.pos);
+        Ok(Token {
+            kind: TokenKind::Word(Word { span, parts }, assign),
+            span,
+        })
+    }
+
+    /// The length of the identifier at `index`, or 0.
+    fn name_len(&self, index: usize) -> usize {
+        match self.byte(index) {
+            Some(byte) if is_name_start(byte) => {
+                1 + self.bytes[index + 1..self.end]
+                    .iter()
+                    .take_while(|byte| is_name_char(**byte))
+                    .count()
+            }
+            _ => 0,
+        }
+    }
+
+    /// The length of the parameter at `index` inside braces: a name, a number or a special
+    /// parameter. Returns 0 when there is none.
+    fn param_len(&self, index: usize) -> usize {
+        match self.byte(index) {
+            Some(byte) if byte.is_ascii_digit() => self.bytes[index..self.end]
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count(),
+            Some(byte) if is_special_param(byte) => 1,
+            _ => self.name_len(index),
+        }
+    }
+
+    /// Recognizes an assignment prefix at the current position and pushes its word parts.
+    ///
+    /// Leaves the position untouched when the word does not start like an assignment.
+    fn assignment_prefix(&mut self, parts: &mut Vec<WordPart>) -> Result<Option<AssignPrefix>> {
+        if self.cond || self.position == Position::Pattern {
+            return Ok(None);
+        }
+        let start = self.pos;
+        let name_end = start + self.name_len(start);
+        if name_end == start && !(self.array && self.cur() == Some(b'[')) {
+            return Ok(None);
+        }
+        let mut index = name_end;
+        let mut brackets = None;
+        if self.byte(index) == Some(b'[') {
+            // A redirection target is never an assignment.
+            let spaced = self.array || (!self.redirect_target && self.position != Position::Args);
+            let Some((word, close)) = self.assignment_subscript(index + 1, spaced)? else {
+                return Ok(None);
+            };
+            brackets = Some((index + 1, close, word));
+            index = close + 1;
+        }
+        let append = self.byte(index) == Some(b'+');
+        index += usize::from(append);
+        if self.byte(index) != Some(b'=') || (name_end == start && brackets.is_none()) {
+            return Ok(None);
+        }
+        let value_start = index + 1;
+
+        let literal = |from, to| WordPart {
+            span: Span::new(from, to),
+            kind: WordPartKind::Literal,
+        };
+        let subscript = if let Some((open, close, word)) = brackets {
+            parts.push(literal(start, open));
+            // The word keeps a copy of these parts, for when it turns out to be an argument.
+            parts.extend(word.parts.iter().cloned());
+            parts.push(literal(close, value_start));
+            Some(word)
+        } else {
+            parts.push(literal(start, value_start));
+            None
+        };
+        self.pos = value_start;
+        Ok(Some(AssignPrefix {
+            name: Span::new(start, name_end),
+            subscript,
+            append,
+            value_part: parts.len(),
+            value_start,
+        }))
+    }
+
+    /// Lexes the subscript of an assignment, which opens just before `open`.
+    ///
+    /// Returns the subscript and the offset of its `]`, or `None` when the text is not the
+    /// start of an assignment. The lexer stands where it stood either way.
+    ///
+    /// The subscript is lexed as it will be read, and not searched for by a simpler scan: a
+    /// scan that disagreed with the lexer about a quote would let text far behind the word
+    /// decide how the word is read.
+    fn assignment_subscript(&mut self, open: usize, spaced: bool) -> Result<Option<(Word, usize)>> {
+        if self.failed_subscripts.contains(&open) {
+            return Ok(None);
+        }
+        let start = self.pos;
+        let (heredocs, pending) = (self.heredocs.len(), self.pending.len());
+        let last_end = self.last_end;
+        self.pos = open;
+        let result = self.word(Mode::Arith(ArithEnd::Assign { spaced }));
+        let close = self.pos;
+        self.pos = start;
+        match result {
+            Ok(word) if self.byte(close) == Some(b']') => {
+                let after = close + 1 + usize::from(self.byte(close + 1) == Some(b'+'));
+                if self.byte(after) == Some(b'=') {
+                    return Ok(Some((word, close)));
+                }
+            }
+            Err(error) if error.kind == ParseErrorKind::NestingTooDeep => return Err(error),
+            Ok(_) | Err(_) => {}
+        }
+        // The text is lexed again as an ordinary word, where it fails again if it is wrong.
+        // Remembering the failure keeps nested attempts from doubling the work at each level.
+        self.heredocs.truncate(heredocs);
+        self.pending.truncate(pending);
+        self.peeked = None;
+        self.last_end = last_end;
+        self.failed_subscripts.insert(open);
+        Ok(None)
+    }
+
+    /// Returns the index of the quote that closes a `$'` string whose content starts at `from`.
+    fn skip_ansi_c(&self, from: usize) -> Option<usize> {
+        let mut index = from;
+        loop {
+            match self.byte(index)? {
+                b'\'' => return Some(index),
+                b'\\' => index += 2,
+                _ => index += 1,
+            }
+        }
+    }
+
+    /// Returns the index of the parenthesis that closes one opened just before `from`.
+    fn skip_parens(&self, from: usize) -> Option<usize> {
+        let mut depth = 0_u32;
+        let mut index = from;
+        loop {
+            match self.byte(index)? {
+                b'(' => depth += 1,
+                b')' if depth == 0 => return Some(index),
+                b')' => depth -= 1,
+                b'\\' => index += 1,
+                b'$' if self.byte(index + 1) == Some(b'\'') => {
+                    index = self.skip_ansi_c(index + 2)?;
+                }
+                quote @ (b'\'' | b'"' | b'`') => index = self.skip_quoted(index + 1, quote)?,
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+
+    /// Returns the index of the `quote` that closes a string whose content starts at `from`.
+    fn skip_quoted(&self, from: usize, quote: u8) -> Option<usize> {
+        let mut index = from;
+        loop {
+            match self.byte(index)? {
+                byte if byte == quote => return Some(index),
+                b'\\' if quote != b'\'' => index += 1,
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+
+    /// Decides whether the text at `from`, which follows `((`, is an arithmetic expression.
+    ///
+    /// The answer depends only on the text up to the offset it returns, and one byte more.
+    pub(crate) fn arith_scan(&self, from: usize) -> ArithScan {
+        let mut depth = 0_u32;
+        let mut index = from;
+        loop {
+            let Some(byte) = self.byte(index) else {
+                return ArithScan::Open;
+            };
+            match byte {
+                b'(' => depth += 1,
+                b')' if depth == 0 && self.byte(index + 1) == Some(b')') => {
+                    return ArithScan::Arith(index);
+                }
+                b')' if depth == 0 => return ArithScan::Command(index),
+                b')' => depth -= 1,
+                b'\\' => index += 1,
+                b'$' if self.byte(index + 1) == Some(b'\'') => match self.skip_ansi_c(index + 2) {
+                    Some(close) => index = close,
+                    None => return ArithScan::Open,
+                },
+                quote @ (b'\'' | b'"') => match self.skip_quoted(index + 1, quote) {
+                    Some(close) => index = close,
+                    None => return ArithScan::Open,
+                },
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+
+    /// Checks that a construct that began with `((` at `start` and has just been parsed as
+    /// commands reaches past the text [`Self::arith_scan`] looked at, up to `seen`.
+    ///
+    /// The scan does not know comments, backquotes or here-documents, so the commands can end
+    /// before the parenthesis it stopped at. The reading of the construct would then hang on
+    /// text that follows it, and no reading is safe.
+    pub(crate) fn check_scan(&self, start: usize, seen: usize) -> Result<()> {
+        if self.pos > seen + 1 {
+            Ok(())
+        } else {
+            let span = Span::new(start, self.pos);
+            self.fail(
+                span,
+                ParseErrorKind::Unexpected("an arithmetic expression or nested commands"),
+            )
+        }
+    }
+
+    /// Lexes word parts in `mode` from the current position into a word.
+    pub(crate) fn word(&mut self, mode: Mode) -> Result<Word> {
+        let start = self.pos;
+        let mut parts = Vec::new();
+        self.word_parts(mode, &mut parts)?;
+        Ok(Word {
+            span: Span::new(start, self.pos),
+            parts,
+        })
+    }
+
+    fn word_parts(&mut self, mode: Mode, parts: &mut Vec<WordPart>) -> Result<()> {
+        self.nested(|parser| parser.word_parts_at_depth(mode, parts))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one loop dispatching on the mode and the next byte"
+    )]
+    fn word_parts_at_depth(&mut self, mode: Mode, parts: &mut Vec<WordPart>) -> Result<()> {
+        let word_start = self.pos;
+        let mut literal = self.pos;
+        // Nesting of parentheses or brackets that belong to the word itself.
+        let mut depth = 0_u32;
+        let flush = |parts: &mut Vec<WordPart>, from: usize, to: usize| {
+            if from < to {
+                parts.push(WordPart {
+                    span: Span::new(from, to),
+                    kind: WordPartKind::Literal,
+                });
+            }
+        };
+
+        while let Some(byte) = self.cur() {
+            let start = self.pos;
+            match mode {
+                Mode::Normal if depth > 0 => match byte {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                },
+                Mode::Normal => {
+                    if matches!(byte, b'<' | b'>') && self.at(1) == Some(b'(') {
+                        flush(parts, literal, start);
+                        let direction = if byte == b'<' {
+                            ProcessDirection::In
+                        } else {
+                            ProcessDirection::Out
+                        };
+                        self.pos += 2;
+                        let list = self.nested_list(start, "process substitution")?;
+                        parts.push(WordPart {
+                            span: Span::new(start, self.pos),
+                            kind: WordPartKind::ProcessSubst(direction, list),
+                        });
+                        literal = self.pos;
+                        continue;
+                    }
+                    if is_meta(byte) {
+                        break;
+                    }
+                    if (self.extglob || self.cond)
+                        && matches!(byte, b'?' | b'*' | b'+' | b'@' | b'!')
+                        && self.at(1) == Some(b'(')
+                    {
+                        depth = 1;
+                        self.pos += 2;
+                        continue;
+                    }
+                }
+                Mode::Regex => match byte {
+                    b'(' => depth += 1,
+                    b')' | b' ' | b'\t' | b'\n' if depth == 0 => break,
+                    b')' => depth -= 1,
+                    _ => {}
+                },
+                Mode::DoubleQuote => {
+                    if byte == b'"' {
+                        break;
+                    }
+                }
+                Mode::Param { stop, .. } => {
+                    if byte == b'}' {
+                        break;
+                    }
+                    if stop == Some(b':') {
+                        // The colon of a conditional expression does not separate the offset
+                        // from the length.
+                        match byte {
+                            b'?' => depth += 1,
+                            b':' if depth == 0 => break,
+                            b':' => depth -= 1,
+                            _ => {}
+                        }
+                    } else if Some(byte) == stop {
+                        break;
+                    }
+                }
+                Mode::Arith(end) => {
+                    let (open, close) = match end {
+                        ArithEnd::Bracket | ArithEnd::Subscript | ArithEnd::Assign { .. } => {
+                            (b'[', b']')
+                        }
+                        ArithEnd::Paren | ArithEnd::Section => (b'(', b')'),
+                    };
+                    if let ArithEnd::Assign { spaced } = end
+                        && (matches!(byte, b'\n' | b';' | b'&' | b'|')
+                            || (!spaced && is_meta(byte)))
+                    {
+                        break;
+                    }
+                    if byte == b'}' && end == ArithEnd::Subscript {
+                        break;
+                    } else if byte == open {
+                        depth += 1;
+                    } else if byte == close {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    } else if byte == b';' && depth == 0 && end == ArithEnd::Section {
+                        break;
+                    }
+                }
+                Mode::HereDoc => {}
+            }
+
+            let quotes = matches!(
+                mode,
+                Mode::Normal
+                    | Mode::Regex
+                    | Mode::Param { quoted: false, .. }
+                    | Mode::Arith(ArithEnd::Assign { .. })
+            );
+            let kind = match byte {
+                // More input always completes this: the next character is quoted, or a line
+                // break joins the next line. Printing it back would need that line break.
+                b'\\' if mode == Mode::Normal && self.pos + 1 == self.bytes.len() => {
+                    return self.unterminated(start, "backslash escape");
+                }
+                b'\\' => match self.backslash(mode) {
+                    Backslash::Continuation => {
+                        flush(parts, literal, start);
+                        self.pos += 2;
+                        literal = self.pos;
+                        continue;
+                    }
+                    Backslash::Escape(len) => {
+                        self.pos = (start + 1 + len).min(self.end);
+                        Some(WordPartKind::Escaped)
+                    }
+                    Backslash::Literal => None,
+                },
+                b'\'' if quotes => {
+                    let Some(close) = memchr(b'\'', &self.bytes[start + 1..self.end]) else {
+                        return self.unterminated(start, "single quote");
+                    };
+                    self.pos = start + close + 2;
+                    Some(WordPartKind::SingleQuoted)
+                }
+                b'"' if mode != Mode::HereDoc => {
+                    self.pos += 1;
+                    Some(WordPartKind::DoubleQuoted(self.double_quoted(start)?))
+                }
+                b'$' => self.dollar(mode, quotes)?,
+                b'`' => {
+                    let mut index = start + 1;
+                    loop {
+                        match memchr2(b'`', b'\\', &self.bytes[index.min(self.end)..self.end]) {
+                            None => return self.unterminated(start, "backquote"),
+                            Some(found) if self.bytes[index + found] == b'`' => {
+                                self.pos = index + found + 1;
+                                break;
+                            }
+                            Some(found) => index += found + 2,
+                        }
+                    }
+                    Some(WordPartKind::Backquote)
+                }
+                _ => None,
+            };
+            match kind {
+                Some(kind) => {
+                    flush(parts, literal, start);
+                    parts.push(WordPart {
+                        span: Span::new(start, self.pos),
+                        kind,
+                    });
+                    literal = self.pos;
+                }
+                None => self.pos = start + 1,
+            }
+        }
+
+        if depth > 0 && mode == Mode::Normal {
+            return self.unterminated(word_start, "pattern group");
+        }
+        flush(parts, literal, self.pos);
+        Ok(())
+    }
+
+    fn backslash(&self, mode: Mode) -> Backslash {
+        let Some(next) = self.at(1) else {
+            return Backslash::Literal;
+        };
+        if next == b'\n' {
+            return Backslash::Continuation;
+        }
+        let escapable = match mode {
+            Mode::DoubleQuote => matches!(next, b'$' | b'`' | b'"' | b'\\'),
+            Mode::HereDoc => matches!(next, b'$' | b'`' | b'\\'),
+            Mode::Param { quoted: true, .. } => matches!(next, b'$' | b'`' | b'"' | b'\\' | b'}'),
+            Mode::Normal | Mode::Regex | Mode::Param { quoted: false, .. } | Mode::Arith(_) => true,
+        };
+        if escapable {
+            Backslash::Escape(char_len(next))
+        } else {
+            Backslash::Literal
+        }
+    }
+
+    /// Lexes the content of a double-quoted string and its closing quote.
+    fn double_quoted(&mut self, open: usize) -> Result<Vec<WordPart>> {
+        let mut parts = Vec::new();
+        self.word_parts(Mode::DoubleQuote, &mut parts)?;
+        if self.cur() != Some(b'"') {
+            return self.unterminated(open, "double quote");
+        }
+        self.pos += 1;
+        Ok(parts)
+    }
+
+    /// Lexes `$(...)` and `$((...))` at the current position.
+    fn dollar_paren(&mut self) -> Result<WordPartKind> {
+        let start = self.pos;
+        let scan = (self.at(2) == Some(b'(')).then(|| self.arith_scan(start + 3));
+        match scan {
+            Some(ArithScan::Arith(close)) => {
+                let word = self.within(start + 3, close, |parser| {
+                    parser.word(Mode::Arith(ArithEnd::Paren))
+                })?;
+                self.pos = close + 2;
+                Ok(WordPartKind::Arith(word))
+            }
+            Some(ArithScan::Open) => self.unterminated(start, "arithmetic expansion"),
+            Some(ArithScan::Command(seen)) => {
+                self.pos += 2;
+                let list = self.nested_list(start, "command substitution")?;
+                self.check_scan(start, seen)?;
+                Ok(WordPartKind::CommandSubst(list))
+            }
+            None => {
+                self.pos += 2;
+                let list = self.nested_list(start, "command substitution")?;
+                Ok(WordPartKind::CommandSubst(list))
+            }
+        }
+    }
+
+    /// Lexes what follows a `$`. Returns `None`, without moving, when the dollar is literal.
+    fn dollar(&mut self, mode: Mode, quotes: bool) -> Result<Option<WordPartKind>> {
+        let start = self.pos;
+        let inside_quotes = matches!(
+            mode,
+            Mode::DoubleQuote | Mode::HereDoc | Mode::Param { quoted: true, .. }
+        );
+        Ok(Some(match self.at(1) {
+            Some(b'\'') if quotes => {
+                let mut index = start + 2;
+                loop {
+                    match memchr2(b'\'', b'\\', &self.bytes[index.min(self.end)..self.end]) {
+                        None => return self.unterminated(start, "single quote"),
+                        Some(found) if self.bytes[index + found] == b'\'' => {
+                            self.pos = index + found + 1;
+                            break;
+                        }
+                        Some(found) => index += found + 2,
+                    }
+                }
+                WordPartKind::AnsiC
+            }
+            Some(b'"') if quotes => {
+                self.pos += 2;
+                WordPartKind::Locale(self.double_quoted(start)?)
+            }
+            Some(b'(') => self.dollar_paren()?,
+            Some(b'[') => {
+                self.pos += 2;
+                let expression = self.word(Mode::Arith(ArithEnd::Bracket))?;
+                if self.cur() != Some(b']') {
+                    return self.unterminated(start, "arithmetic expansion");
+                }
+                self.pos += 1;
+                WordPartKind::Arith(expression)
+            }
+            Some(b'{') => {
+                let (heredocs, pending) = (self.heredocs.len(), self.pending.len());
+                let last_end = self.last_end;
+                // Like bash, find the closing brace first and read the content only up to
+                // it, so that nothing behind the brace decides how the expansion is read.
+                let close = self.bad_substitution_end(start + 2, inside_quotes);
+                let outer_end = self.end;
+                self.end = close.unwrap_or(outer_end);
+                let result = self.braced_param(inside_quotes);
+                self.end = outer_end;
+                match (result, close) {
+                    (Ok(param), _) => WordPartKind::Param(Box::new(param)),
+                    // bash objects to the content only when it expands it.
+                    (Err(error), Some(close)) if error.kind != ParseErrorKind::NestingTooDeep => {
+                        // Drop what the attempt left behind.
+                        self.heredocs.truncate(heredocs);
+                        self.pending.truncate(pending);
+                        self.peeked = None;
+                        self.last_end = last_end;
+                        self.pos = close;
+                        WordPartKind::BadSubstitution
+                    }
+                    (Err(error), None) if matches!(error.kind, ParseErrorKind::Unexpected(_)) => {
+                        return self.unterminated(start, "parameter expansion");
+                    }
+                    (Err(error), _) => return Err(error),
+                }
+            }
+            Some(byte) if is_name_start(byte) => {
+                self.pos += 1 + self.name_len(start + 1);
+                WordPartKind::Param(Box::new(Param {
+                    name: Span::new(start + 1, self.pos),
+                    indirect: false,
+                    subscript: None,
+                    op: None,
+                }))
+            }
+            Some(byte) if byte.is_ascii_digit() || is_special_param(byte) => {
+                self.pos += 2;
+                WordPartKind::Param(Box::new(Param {
+                    name: Span::new(start + 1, self.pos),
+                    indirect: false,
+                    subscript: None,
+                    op: None,
+                }))
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// Finds the end of a `${...}` whose content starts at `from` without interpreting it.
+    ///
+    /// Returns the offset after the closing brace.
+    fn bad_substitution_end(&self, from: usize, quoted: bool) -> Option<usize> {
+        let mut depth = 0_u32;
+        let mut index = from;
+        loop {
+            match self.byte(index)? {
+                b'}' if depth == 0 => return Some(index + 1),
+                b'}' => depth -= 1,
+                b'$' if self.byte(index + 1) == Some(b'{') => {
+                    depth += 1;
+                    index += 1;
+                }
+                b'\\' => index += 1,
+                b'$' if self.byte(index + 1) == Some(b'(') => {
+                    index = self.skip_parens(index + 2)?;
+                }
+                b'$' if self.byte(index + 1) == Some(b'$') => index += 1,
+                b'$' if !quoted && self.byte(index + 1) == Some(b'\'') => {
+                    index = self.skip_ansi_c(index + 2)?;
+                }
+                b'\'' if !quoted => index = self.skip_quoted(index + 1, b'\'')?,
+                quote @ (b'"' | b'`') => index = self.skip_quoted(index + 1, quote)?,
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+
+    /// Parses the commands of a substitution whose opening parenthesis has been consumed, up to
+    /// and including the closing one.
+    fn nested_list(&mut self, open: usize, construct: &'static str) -> Result<List> {
+        debug_assert!(
+            self.peeked.is_none(),
+            "a substitution starts in the middle of a token"
+        );
+        let flags = (
+            mem::take(&mut self.cond),
+            mem::take(&mut self.regex),
+            mem::take(&mut self.array),
+        );
+        let pending = mem::take(&mut self.pending);
+        let position = (
+            mem::replace(&mut self.position, Position::CommandStart),
+            mem::take(&mut self.redirect_target),
+        );
+        let result = self.nested(|parser| {
+            let list = parser.parse_list()?;
+            let token = parser.next()?;
+            match token.kind {
+                TokenKind::Op(Op::RParen) if parser.pending.is_empty() => Ok(list),
+                TokenKind::Op(Op::RParen) => parser.unterminated(open, "here-document"),
+                TokenKind::Eof => parser.unterminated(open, construct),
+                _ => parser.fail(token.span, ParseErrorKind::Unexpected("`)`")),
+            }
+        });
+        (self.cond, self.regex, self.array) = flags;
+        (self.position, self.redirect_target) = position;
+        self.pending = pending;
+        result
+    }
+
+    /// Parses `${...}` at the current position.
+    fn braced_param(&mut self, quoted: bool) -> Result<Param> {
+        let open = self.pos;
+        self.pos += 2;
+
+        let mut length = false;
+        let mut indirect = false;
+        match self.cur() {
+            Some(b'#') if self.at(1) != Some(b'}') => {
+                let name = self.param_len(self.pos + 1);
+                length = name > 0 && matches!(self.byte(self.pos + 1 + name), Some(b'}' | b'['));
+            }
+            Some(b'!') => indirect = self.param_len(self.pos + 1) > 0,
+            _ => {}
+        }
+        self.pos += usize::from(length || indirect);
+
+        let name_len = self.param_len(self.pos);
+        if name_len == 0 {
+            return self.fail_here("a parameter name");
+        }
+        let name = Span::new(self.pos, self.pos + name_len);
+        self.pos += name_len;
+
+        let subscript = if self.cur() == Some(b'[') {
+            self.pos += 1;
+            let subscript = match (self.cur(), self.at(1)) {
+                (Some(b'@'), Some(b']')) => {
+                    self.pos += 1;
+                    Subscript::At
+                }
+                (Some(b'*'), Some(b']')) => {
+                    self.pos += 1;
+                    Subscript::Star
+                }
+                _ => Subscript::Index(self.word(Mode::Arith(ArithEnd::Subscript))?),
+            };
+            match self.cur() {
+                Some(b']') => {}
+                Some(_) => return self.fail_here("`]`"),
+                None => return self.unterminated(open, "subscript"),
+            }
+            self.pos += 1;
+            Some(subscript)
+        } else {
+            None
+        };
+
+        let op = if length {
+            Some(ParamOp::Length)
+        } else if indirect
+            && subscript.is_none()
+            && matches!(self.cur(), Some(b'*' | b'@'))
+            && self.at(1) == Some(b'}')
+        {
+            let at = self.cur() == Some(b'@');
+            self.pos += 1;
+            indirect = false;
+            Some(ParamOp::PrefixNames { at })
+        } else {
+            self.param_op(quoted)?
+        };
+
+        match self.cur() {
+            Some(b'}') => self.pos += 1,
+            None => return self.unterminated(open, "parameter expansion"),
+            Some(_) => return self.fail_here("`}`"),
+        }
+        Ok(Param {
+            name,
+            indirect,
+            subscript,
+            op,
+        })
+    }
+
+    fn param_op(&mut self, quoted: bool) -> Result<Option<ParamOp>> {
+        // Patterns and offsets keep their own quoting even inside double quotes.
+        let pattern = Mode::Param {
+            quoted: false,
+            stop: None,
+        };
+        let Some(byte) = self.cur() else {
+            return Ok(None);
+        };
+        Ok(Some(match byte {
+            b'}' => return Ok(None),
+            b':' => {
+                if let Some(kind) = test_kind(self.at(1)) {
+                    self.pos += 2;
+                    ParamOp::Test {
+                        kind,
+                        colon: true,
+                        word: self.word(Mode::Param { quoted, stop: None })?,
+                    }
+                } else {
+                    self.pos += 1;
+                    let offset = self.word(Mode::Param {
+                        quoted: false,
+                        stop: Some(b':'),
+                    })?;
+                    let length = if self.cur() == Some(b':') {
+                        self.pos += 1;
+                        Some(self.word(pattern)?)
+                    } else {
+                        None
+                    };
+                    ParamOp::Substring { offset, length }
+                }
+            }
+            b'-' | b'=' | b'?' | b'+' => {
+                let kind =
+                    test_kind(Some(byte)).expect("the byte is one of the four test operators");
+                self.pos += 1;
+                ParamOp::Test {
+                    kind,
+                    colon: false,
+                    word: self.word(Mode::Param { quoted, stop: None })?,
+                }
+            }
+            b'#' | b'%' => {
+                let longest = self.at(1) == Some(byte);
+                self.pos += 1 + usize::from(longest);
+                let side = if byte == b'#' {
+                    TrimSide::Prefix
+                } else {
+                    TrimSide::Suffix
+                };
+                ParamOp::Trim {
+                    side,
+                    longest,
+                    pattern: self.word(pattern)?,
+                }
+            }
+            b'/' => {
+                let scope = match self.at(1) {
+                    Some(b'/') => ReplaceScope::All,
+                    Some(b'#') => ReplaceScope::Prefix,
+                    Some(b'%') => ReplaceScope::Suffix,
+                    _ => ReplaceScope::First,
+                };
+                self.pos += if scope == ReplaceScope::First { 1 } else { 2 };
+                let pattern_word = self.word(Mode::Param {
+                    quoted: false,
+                    stop: Some(b'/'),
+                })?;
+                let replacement = if self.cur() == Some(b'/') {
+                    self.pos += 1;
+                    Some(self.word(Mode::Param { quoted, stop: None })?)
+                } else {
+                    None
+                };
+                ParamOp::Replace {
+                    scope,
+                    pattern: pattern_word,
+                    replacement,
+                }
+            }
+            b'^' | b',' => {
+                let all = self.at(1) == Some(byte);
+                self.pos += 1 + usize::from(all);
+                let word = self.word(pattern)?;
+                ParamOp::Case {
+                    upper: byte == b'^',
+                    all,
+                    pattern: (!word.parts.is_empty()).then_some(word),
+                }
+            }
+            b'@' if self.at(1).is_some_and(|byte| byte.is_ascii_alphabetic()) => {
+                self.pos += 2;
+                ParamOp::Transform(Span::new(self.pos - 1, self.pos))
+            }
+            _ => return self.fail_here("a parameter expansion operator"),
+        }))
+    }
+
+    /// Reads the bodies of the here-documents whose operators were on the line just ended.
+    fn read_heredoc_bodies(&mut self) -> Result<()> {
+        for pending in mem::take(&mut self.pending) {
+            let body_start = self.pos;
+            let mut line_start = self.pos;
+            let (body_end, terminator, next) = loop {
+                if line_start >= self.end {
+                    let delimiter = self.heredocs[pending.index].delimiter.span;
+                    return self.fail(
+                        Span::new(delimiter.start as usize, self.end),
+                        ParseErrorKind::Unterminated("here-document"),
+                    );
+                }
+                let rest = &self.bytes[line_start..self.end];
+                let line_end = line_start + memchr(b'\n', rest).unwrap_or(rest.len());
+                let line = &self.src[line_start..line_end];
+                let text = if pending.strip_tabs {
+                    line.trim_start_matches('\t')
+                } else {
+                    line
+                };
+                if text == pending.delimiter {
+                    let terminator = Span::new(line_end - text.len(), line_end);
+                    break (line_start, terminator, (line_end + 1).min(self.end));
+                }
+                line_start = line_end + 1;
+            };
+
+            let body = if self.heredocs[pending.index].quoted {
+                let span = Span::new(body_start, body_end);
+                let parts = if span.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![WordPart {
+                        span,
+                        kind: WordPartKind::Literal,
+                    }]
+                };
+                Word { span, parts }
+            } else {
+                self.within(body_start, body_end, |parser| parser.word(Mode::HereDoc))?
+            };
+            let heredoc = &mut self.heredocs[pending.index];
+            heredoc.body = body;
+            heredoc.terminator = terminator;
+            self.pos = next;
+        }
+        Ok(())
+    }
+
+    /// Registers a here-document whose body follows the current line.
+    pub(crate) fn add_heredoc(&mut self, delimiter: Word, strip_tabs: bool) -> usize {
+        let mut text = String::new();
+        let mut quoted = false;
+        unquote(&delimiter.parts, self.src, &mut text, &mut quoted);
+        let index = self.heredocs.len();
+        self.heredocs.push(HereDoc {
+            delimiter,
+            quoted,
+            body: Word::default(),
+            terminator: Span::default(),
+        });
+        self.pending.push(PendingHereDoc {
+            index,
+            strip_tabs,
+            delimiter: text,
+        });
+        index
+    }
+}
+
+/// Removes the quoting of a here-document delimiter. Expansions in it are not performed, so
+/// they contribute their source text.
+fn unquote(parts: &[WordPart], source: &str, text: &mut String, quoted: &mut bool) {
+    for part in parts {
+        let raw = part.span.text(source);
+        match &part.kind {
+            WordPartKind::Escaped => {
+                *quoted = true;
+                text.push_str(&raw[1..]);
+            }
+            WordPartKind::SingleQuoted => {
+                *quoted = true;
+                text.push_str(&raw[1..raw.len() - 1]);
+            }
+            WordPartKind::DoubleQuoted(inner) => {
+                *quoted = true;
+                unquote(inner, source, text, &mut false);
+            }
+            _ => text.push_str(raw),
+        }
+    }
+}

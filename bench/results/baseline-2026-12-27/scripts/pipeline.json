@@ -1,0 +1,196 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "hyperfine_version": "2.0.0",
+    "start_time": "2026-12-26T17:21:27Z",
+    "platform": {
+      "os": "Linux",
+      "architecture": "x86_64"
+    }
+  },
+  "primary_metric": "time_wall_clock",
+  "results": [
+    {
+      "command": "zsh -f /home/joker/ghq/github.com/joker1007/ponsh/bench/scripts/pipeline.sh",
+      "name": "zsh",
+      "summary": {
+        "branch_misses": {
+          "count": 10,
+          "mean": 2534222.8,
+          "stddev": 15374.454005120166,
+          "median": 2538148.0,
+          "min": 2492931.0,
+          "max": 2547525.0
+        },
+        "cache_misses": {
+          "count": 10,
+          "mean": 7595869.2,
+          "stddev": 52023.3912086135,
+          "median": 7614033.5,
+          "min": 7465266.0,
+          "max": 7646431.0
+        },
+        "cache_references": {
+          "count": 10,
+          "mean": 19649438.1,
+          "stddev": 136463.2678850898,
+          "median": 19677773.0,
+          "min": 19416639.0,
+          "max": 19814661.0
+        },
+        "cpu_cycles": {
+          "count": 10,
+          "mean": 225131104.3,
+          "stddev": 1817865.5583534741,
+          "median": 225096559.5,
+          "min": 222870269.0,
+          "max": 227876551.0
+        },
+        "instructions": {
+          "count": 10,
+          "mean": 147427417.7,
+          "stddev": 26479.091340779298,
+          "median": 147438759.0,
+          "min": 147389549.0,
+          "max": 147462598.0
+        },
+        "memory_peak_resident": {
+          "unit": "byte",
+          "count": 10,
+          "mean": 3514368.0,
+          "stddev": 194405.4403628321,
+          "median": 3577856.0,
+          "min": 3215360.0,
+          "max": 3706880.0
+        },
+        "time_cpu": {
+          "unit": "second",
+          "count": 10,
+          "mean": 0.5510590000000001,
+          "stddev": 0.01008873501595825,
+          "median": 0.5510554999999999,
+          "min": 0.528858,
+          "max": 0.5635870000000001
+        },
+        "time_system": {
+          "unit": "second",
+          "count": 10,
+          "mean": 0.30927099999999996,
+          "stddev": 0.010007595004684077,
+          "median": 0.3101345,
+          "min": 0.296441,
+          "max": 0.325273
+        },
+        "time_user": {
+          "unit": "second",
+          "count": 10,
+          "mean": 0.24178800000000003,
+          "stddev": 0.010711383819718782,
+          "median": 0.24090649999999997,
+          "min": 0.231173,
+          "max": 0.266223
+        },
+        "time_wall_clock": {
+          "unit": "second",
+          "count": 10,
+          "mean": 0.4755796149,
+          "stddev": 0.0059256755032043125,
+          "median": 0.4766509855,
+          "min": 0.465209323,
+          "max": 0.48464556000000003
+        }
+      }
+    },
+    {
+      "command": "bash --norc --noprofile /home/joker/ghq/github.com/joker1007/ponsh/bench/scripts/pipeline.sh",
+      "name": "bash",
+      "summary": {
+        "branch_misses": {
+          "count": 10,
+          "mean": 2722987.7,
+          "stddev": 18285.982379042878,
+          "median": 2718050.0,
+          "min": 2697245.0,
+          "max": 2754647.0
+        },
+        "cache_misses": {
+          "count": 10,
+          "mean": 8175382.0,
+          "stddev": 40879.89240581622,
+          "median": 8182921.5,
+          "min": 8091668.0,
+          "max": 8235498.0
+        },
+        "cache_references": {
+          "count": 10,
+          "mean": 21873789.5,
+          "stddev": 120303.96379472382,
+          "median": 21886749.5,
+          "min": 21718299.0,
+          "max": 22094752.0
+        },
+        "cpu_cycles": {
+          "count": 10,
+          "mean": 249133258.3,
+          "stddev": 1972720.7249318867,
+          "median": 249266596.5,
+          "min": 246325686.0,
+          "max": 251774860.0
+        },
+        "instructions": {
+          "count": 10,
+          "mean": 170522459.5,
+          "stddev": 167758.95442121712,
+          "median": 170554588.0,
+          "min": 170240525.0,
+          "max": 170789497.0
+        },
+        "memory_peak_resident": {
+          "unit": "byte",
+          "count": 10,
+          "mean": 3748659.2,
+          "stddev": 116906.34277327395,
+          "median": 3735552.0,
+          "min": 3592192.0,
+          "max": 3919872.0
+        },
+        "time_cpu": {
+          "unit": "second",
+          "count": 10,
+          "mean": 0.5826023,
+          "stddev": 0.0057179860100485935,
+          "median": 0.5833329999999999,
+          "min": 0.5722259999999999,
+          "max": 0.591503
+        },
+        "time_system": {
+          "unit": "second",
+          "count": 10,
+          "mean": 0.32044969999999995,
+          "stddev": 0.00803440532335779,
+          "median": 0.3218795,
+          "min": 0.304301,
+          "max": 0.332846
+        },
+        "time_user": {
+          "unit": "second",
+          "count": 10,
+          "mean": 0.26215259999999996,
+          "stddev": 0.009537460996862136,
+          "median": 0.2611655,
+          "min": 0.249021,
+          "max": 0.27985299999999996
+        },
+        "time_wall_clock": {
+          "unit": "second",
+          "count": 10,
+          "mean": 0.4439675074,
+          "stddev": 0.004057523723471948,
+          "median": 0.444579247,
+          "min": 0.435888514,
+          "max": 0.44893517600000005
+        }
+      }
+    }
+  ]
+}
