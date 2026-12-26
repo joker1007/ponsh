@@ -48,6 +48,8 @@ pub enum WaitStatus {
     Signaled(i32),
     /// The process was stopped by this signal.
     Stopped(i32),
+    /// The process, which was stopped, goes on. Only [`wait_change`] reports this.
+    Continued,
 }
 
 impl WaitStatus {
@@ -57,6 +59,7 @@ impl WaitStatus {
         match self {
             WaitStatus::Exited(status) => status,
             WaitStatus::Signaled(signal) | WaitStatus::Stopped(signal) => 128 + signal,
+            WaitStatus::Continued => 0,
         }
     }
 }
@@ -173,14 +176,19 @@ fn wait_with(pid: Pid, options: c_int) -> io::Result<Option<(Pid, WaitStatus)>> 
     if found == 0 {
         return Ok(None);
     }
-    let change = if libc::WIFEXITED(status) {
+    Ok(Some((found, wait_status(status))))
+}
+
+fn wait_status(status: c_int) -> WaitStatus {
+    if libc::WIFCONTINUED(status) {
+        WaitStatus::Continued
+    } else if libc::WIFEXITED(status) {
         WaitStatus::Exited(libc::WEXITSTATUS(status))
     } else if libc::WIFSIGNALED(status) {
         WaitStatus::Signaled(libc::WTERMSIG(status))
     } else {
         WaitStatus::Stopped(libc::WSTOPSIG(status))
-    };
-    Ok(Some((found, change)))
+    }
 }
 
 /// Creates a pipe and returns its read end and its write end.
@@ -686,35 +694,99 @@ pub fn catch_signal(signal: i32) -> io::Result<()> {
         }
     }
     let handler: extern "C" fn(c_int) = record;
-    // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
-    if unsafe { libc::signal(signal, handler as libc::sighandler_t) } == libc::SIG_ERR {
-        return Err(io::Error::last_os_error());
+    // SAFETY: an all-zero sigaction is a valid value to fill in; the handler only stores to
+    // an atomic, which is async-signal-safe; the pointers are valid for the call. Without
+    // SA_RESTART a blocking call that the signal interrupts fails with EINTR, which is how
+    // the shell gets to run a trap while it waits.
+    let installed = unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handler as libc::sighandler_t;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        libc::sigaction(signal, &raw const action, std::ptr::null_mut())
+    };
+    check(installed).map(|_| ())
+}
+
+/// The signals a thread has blocked.
+#[derive(Clone, Copy)]
+pub struct SignalMask(libc::sigset_t);
+
+impl std::fmt::Debug for SignalMask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignalMask")
     }
-    Ok(())
 }
 
-/// Blocks every signal in the calling thread, so that the process's other threads get them.
-pub fn block_signals() {
-    set_signal_mask(libc::SIG_BLOCK);
-}
-
-/// Lets every signal reach the calling thread again.
-pub fn unblock_signals() {
-    set_signal_mask(libc::SIG_UNBLOCK);
-}
-
-fn set_signal_mask(how: c_int) {
-    // SAFETY: an all-zero sigset_t is a valid value for sigfillset to overwrite, the set is
-    // valid for both calls, and a null pointer for the old mask is allowed.
+/// Blocks every signal in the calling thread, so that the process's other threads get them,
+/// and returns what was blocked before.
+#[must_use]
+pub fn block_signals() -> SignalMask {
+    // SAFETY: an all-zero sigset_t is a valid value for sigfillset and pthread_sigmask to
+    // overwrite, and both sets are valid for the calls.
     unsafe {
         let mut all: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
         libc::sigfillset(&raw mut all);
-        libc::pthread_sigmask(how, &raw const all, std::ptr::null_mut());
+        libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut old);
+        SignalMask(old)
+    }
+}
+
+/// Makes `mask` the signals that the calling thread has blocked.
+pub fn restore_signals(mask: &SignalMask) {
+    // SAFETY: the set is valid, and a null pointer for the old mask is allowed.
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_SETMASK, &raw const mask.0, std::ptr::null_mut());
     }
 }
 
 /// One flag for each signal number that [`catch_signal`] can record.
 static PENDING: [AtomicBool; 65] = [const { AtomicBool::new(false) }; 65];
+
+/// The lowest caught signal that has arrived and has not been taken yet.
+#[must_use]
+pub fn pending_signal() -> Option<i32> {
+    let at = PENDING
+        .iter()
+        .position(|flag| flag.load(Ordering::Relaxed))?;
+    i32::try_from(at).ok()
+}
+
+/// The number of the signal a terminal sends for its interrupt key.
+pub const SIGINT: i32 = libc::SIGINT;
+/// The number of the signal a terminal sends for its quit key.
+pub const SIGQUIT: i32 = libc::SIGQUIT;
+/// The number of the signal that tells a process its terminal is gone.
+pub const SIGHUP: i32 = libc::SIGHUP;
+/// The number of the signal for writing to a pipe nobody reads.
+pub const SIGPIPE: i32 = libc::SIGPIPE;
+/// The number of the signal that asks a process to end.
+pub const SIGTERM: i32 = libc::SIGTERM;
+/// The number of the signal that lets a stopped process go on.
+pub const SIGCONT: i32 = libc::SIGCONT;
+/// The number of the signal a terminal sends for its suspend key.
+pub const SIGTSTP: i32 = libc::SIGTSTP;
+/// The number of the signal for a background process that reads the terminal.
+pub const SIGTTIN: i32 = libc::SIGTTIN;
+/// The number of the signal for a background process that writes to the terminal.
+pub const SIGTTOU: i32 = libc::SIGTTOU;
+/// The number of the signal for a terminal that changed size.
+pub const SIGWINCH: i32 = libc::SIGWINCH;
+
+/// What the system calls `signal`, such as "Terminated".
+#[must_use]
+pub fn signal_description(signal: i32) -> String {
+    // SAFETY: strsignal takes any integer. The string it returns stays valid until the next
+    // call on this thread, and it is copied before this function returns.
+    let text = unsafe {
+        let text = libc::strsignal(signal);
+        if text.is_null() {
+            return format!("Signal {signal}");
+        }
+        CStr::from_ptr(text)
+    };
+    text.to_string_lossy().into_owned()
+}
 
 /// The caught signals that arrived since the last call, in numeric order.
 pub fn take_pending_signals() -> impl Iterator<Item = i32> {
@@ -738,6 +810,162 @@ pub fn unread(fd: Fd, count: usize) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Puts the process `pid`, or the calling process if it is zero, into the process group
+/// `group`, or into a new group of its own if that is zero.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ESRCH` or, for a child that has already executed a
+/// program, `EACCES`.
+pub fn set_process_group(pid: Pid, group: Pid) -> io::Result<()> {
+    // SAFETY: setpgid has no memory-safety preconditions.
+    check(unsafe { libc::setpgid(pid, group) }).map(|_| ())
+}
+
+/// The process group of the calling process.
+#[must_use]
+pub fn process_group() -> Pid {
+    // SAFETY: getpgrp has no preconditions and cannot fail.
+    unsafe { libc::getpgrp() }
+}
+
+/// The process group in the foreground of the terminal `fd`.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ENOTTY`.
+pub fn foreground_group(fd: Fd) -> io::Result<Pid> {
+    // SAFETY: tcgetpgrp has no memory-safety preconditions.
+    check(unsafe { libc::tcgetpgrp(fd) })
+}
+
+/// Puts the process group `group` in the foreground of the terminal `fd`.
+///
+/// A caller in a background group must ignore or block `SIGTTOU`, or it is stopped.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ENOTTY` or `EPERM`.
+pub fn set_foreground_group(fd: Fd, group: Pid) -> io::Result<()> {
+    // SAFETY: tcsetpgrp has no memory-safety preconditions.
+    retry(|| check(unsafe { libc::tcsetpgrp(fd, group) })).map(|_| ())
+}
+
+/// Sends `signal` to every process of the group `group`.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ESRCH` when the group has no process.
+pub fn kill_group(group: Pid, signal: i32) -> io::Result<()> {
+    // SAFETY: killpg has no memory-safety preconditions.
+    check(unsafe { libc::killpg(group, signal) }).map(|_| ())
+}
+
+/// Whether [`wait_change`] waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// Waits until a child changes state.
+    Block,
+    /// Returns at once when no child has changed state.
+    Poll,
+}
+
+/// Collects one change of state, an exit, a kill, a stop or a continuation, of the child `pid`, or of any
+/// child for `None`. Returns `None` when polling finds no change.
+///
+/// Unlike [`wait`], this reports children that stop and does not go on waiting when a
+/// signal handler runs.
+///
+/// # Errors
+///
+/// Returns the system's error: `ECHILD` when there is no such child, and an error of the
+/// kind [`io::ErrorKind::Interrupted`] when a signal was caught while waiting.
+pub fn wait_change(pid: Option<Pid>, wait: Wait) -> io::Result<Option<(Pid, WaitStatus)>> {
+    let options = match wait {
+        Wait::Block => libc::WUNTRACED | libc::WCONTINUED,
+        Wait::Poll => libc::WUNTRACED | libc::WCONTINUED | libc::WNOHANG,
+    };
+    let mut status: c_int = 0;
+    // SAFETY: `status` is a valid place for waitpid to write to.
+    let found = check(unsafe { libc::waitpid(pid.unwrap_or(-1), &raw mut status, options) })?;
+    if found == 0 {
+        return Ok(None);
+    }
+    Ok(Some((found, wait_status(status))))
+}
+
+/// Reads from `fd` into `buffer` once and returns how many bytes arrived; zero is the end.
+///
+/// Unlike [`read`], this does not go on reading when a signal handler runs.
+///
+/// # Errors
+///
+/// Returns the system's error; its kind is [`io::ErrorKind::Interrupted`] when a signal was
+/// caught before any byte arrived.
+pub fn read_once(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: the pointer and the length describe `buffer`, which is valid for writes.
+    let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+    usize::try_from(count).map_err(|_| io::Error::last_os_error())
+}
+
+/// How a terminal treats what is typed and what is written.
+#[derive(Clone, Copy)]
+pub struct TerminalModes(libc::termios);
+
+impl std::fmt::Debug for TerminalModes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TerminalModes")
+    }
+}
+
+impl TerminalModes {
+    /// These modes changed for a line editor: every key arrives at once and unechoed, and
+    /// the keys that send signals or stop the output arrive as bytes. Output is still
+    /// processed, so a line feed returns the carriage too.
+    #[must_use]
+    pub fn for_editing(&self) -> Self {
+        let mut modes = self.0;
+        modes.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
+        modes.c_iflag &= !(libc::IXON | libc::ICRNL | libc::INLCR | libc::IGNCR | libc::ISTRIP);
+        modes.c_cc[libc::VMIN] = 1;
+        modes.c_cc[libc::VTIME] = 0;
+        TerminalModes(modes)
+    }
+}
+
+/// The modes of the terminal `fd`.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ENOTTY`.
+pub fn terminal_modes(fd: Fd) -> io::Result<TerminalModes> {
+    // SAFETY: an all-zero termios is a valid value for tcgetattr to overwrite.
+    let mut modes: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `modes` is a valid place for tcgetattr to write to.
+    check(unsafe { libc::tcgetattr(fd, &raw mut modes) })?;
+    Ok(TerminalModes(modes))
+}
+
+/// Sets the modes of the terminal `fd`, once the output written so far has been sent.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ENOTTY`.
+pub fn set_terminal_modes(fd: Fd, modes: &TerminalModes) -> io::Result<()> {
+    // SAFETY: the pointer is to a valid termios.
+    retry(|| check(unsafe { libc::tcsetattr(fd, libc::TCSADRAIN, &raw const modes.0) })).map(|_| ())
+}
+
+/// The size of the terminal `fd` in columns and rows, if it has one.
+#[must_use]
+pub fn terminal_size(fd: Fd) -> Option<(u16, u16)> {
+    // SAFETY: an all-zero winsize is a valid value for the request to overwrite.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: TIOCGWINSZ writes a winsize through the pointer, which is valid.
+    let done = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut size) };
+    (done == 0 && size.ws_col > 0 && size.ws_row > 0).then_some((size.ws_col, size.ws_row))
 }
 
 #[cfg(test)]

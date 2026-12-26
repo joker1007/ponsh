@@ -7,12 +7,17 @@ use std::{env, fs, io, thread};
 
 use ponsh_interp::Shell;
 
+mod interactive;
+
+use interactive::Startup;
+
 /// The stack of the thread that runs the shell. A shell function that calls itself uses
 /// stack for every call, and scripts go thousands of calls deep; the memory is only
 /// reserved, not used, until they do.
 const STACK_SIZE: usize = 1 << 30;
 
-const USAGE: &str = "usage: ponsh [-c command [name [argument ...]]] [script [argument ...]]";
+const USAGE: &str =
+    "usage: ponsh [-i] [--norc] [-c command [name [argument ...]]] [script [argument ...]]";
 
 /// What the command line asks the shell to run.
 struct Invocation {
@@ -22,6 +27,8 @@ struct Invocation {
     /// Whether the source is the argument of `-c`.
     command_string: bool,
     args: Vec<Vec<u8>>,
+    /// Whether commands are read from the terminal, and with which startup.
+    interactive: Option<Startup>,
 }
 
 fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
@@ -29,7 +36,31 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
         .next()
         .map_or_else(|| b"ponsh".to_vec(), OsString::into_vec);
     let mut args = args.map(OsString::into_vec).peekable();
+    let mut asked = false;
+    let mut startup = Startup::File;
+    loop {
+        match args.peek().map(Vec::as_slice) {
+            Some(b"-i") => asked = true,
+            Some(b"--norc") => startup = Startup::Bare,
+            _ => break,
+        }
+        args.next();
+    }
+    let at_terminal =
+        ponsh_sys::is_terminal(ponsh_sys::STDIN) && ponsh_sys::is_terminal(ponsh_sys::STDERR);
     match args.peek().map(Vec::as_slice) {
+        // Without a terminal there is nobody to prompt: the commands are read as a script.
+        None if at_terminal => Ok(Invocation {
+            name: shell_name,
+            source: String::new(),
+            command_string: false,
+            args: Vec::new(),
+            interactive: Some(startup),
+        }),
+        Some(option) if asked && option != b"-c" => Err(format!(
+            "{}: -i takes no script\n{USAGE}",
+            String::from_utf8_lossy(option)
+        )),
         Some(b"-c") => {
             args.next();
             let command = args.next().ok_or("-c: option requires an argument")?;
@@ -40,6 +71,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
                 source,
                 command_string: true,
                 args: args.collect(),
+                interactive: None,
             })
         }
         Some(option) if option.starts_with(b"-") && option != b"-" => Err(format!(
@@ -56,6 +88,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
                 source,
                 command_string: false,
                 args: args.collect(),
+                interactive: None,
             })
         }
         None => {
@@ -66,21 +99,25 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
                 source,
                 command_string: false,
                 args: Vec::new(),
+                interactive: None,
             })
         }
     }
 }
 
-fn run(invocation: Invocation) -> u8 {
-    // The main thread keeps every signal blocked, so that they all arrive here.
-    ponsh_sys::unblock_signals();
+fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
+    // The main thread keeps every signal blocked, so that they all arrive here. What the
+    // shell's parent had blocked stays blocked, for the shell and for what it starts.
+    ponsh_sys::restore_signals(inherited);
     // Rust starts every program with SIGPIPE ignored, and what is ignored stays so in the
     // programs the shell starts. A writer whose reader is gone must die of it instead.
     if let Some(pipe) = ponsh_sys::signal_number("PIPE") {
         let _ = ponsh_sys::set_disposition(pipe, ponsh_sys::Disposition::Default);
     }
     let mut shell = Shell::new(invocation.name, invocation.args);
-    if invocation.command_string {
+    if let Some(startup) = invocation.interactive {
+        interactive::run(&mut shell, startup);
+    } else if invocation.command_string {
         shell.run_command_string(&invocation.source);
     } else {
         shell.run(&invocation.source);
@@ -96,10 +133,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    ponsh_sys::block_signals();
+    let inherited = ponsh_sys::block_signals();
     let shell = thread::Builder::new()
         .stack_size(STACK_SIZE)
-        .spawn(move || run(invocation));
+        .spawn(move || run(invocation, &inherited));
     match shell.map(thread::JoinHandle::join) {
         Ok(Ok(status)) => ExitCode::from(status),
         Ok(Err(_)) => ExitCode::from(134),

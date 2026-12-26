@@ -11,9 +11,10 @@ use ponsh_syntax::ast::{
     Pipe, Pipeline, ProcessDirection, RedirectOp, RedirectTarget, SimpleCommand, TimeFormat,
 };
 use ponsh_syntax::{ParseOptions, Script};
-use ponsh_sys::{Fd, Fork, Pid, Who};
+use ponsh_sys::{Fd, Fork, Who};
 
 use crate::builtins;
+use crate::jobs::{Ground, wait_for};
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Chunk, Exec, Flow, Function, Shell};
 use crate::util::{Bytes, c_string, describe, lossy};
@@ -22,9 +23,6 @@ use crate::vars::{Value, Var};
 /// How deep function calls may nest. The interpreter recurses for each call, so this bounds
 /// its stack use.
 const MAX_CALL_DEPTH: usize = 5000;
-
-/// How many background commands that ended unwaited keep their status for a later `wait`.
-const MAX_FINISHED: usize = 1024;
 
 /// How much here-document text is written straight into a pipe. A pipe holds at least this
 /// much, so the write cannot block.
@@ -76,7 +74,7 @@ impl Shell {
     /// the next is looked at, so a command can change how what follows it is read.
     ///
     /// At the top level, an error that abandons a command line goes on with the next line.
-    fn run_lines(&mut self, source: &str, top_level: bool) -> Exec {
+    pub(crate) fn run_lines(&mut self, source: &str, top_level: bool) -> Exec {
         let source: Rc<str> = Rc::from(source);
         let saved = self.position.replace((Rc::clone(&source), 0));
         let mut offset = 0;
@@ -167,10 +165,15 @@ impl Shell {
     }
 
     /// Runs the traps of the signals that have arrived.
-    fn run_pending_traps(&mut self) -> Exec {
+    pub(crate) fn run_pending_traps(&mut self) -> Exec {
         for signal in ponsh_sys::take_pending_signals() {
             let command = ponsh_sys::signal_name(signal).and_then(|name| self.traps.get(name));
             let Some(command) = command.map(|command| lossy(command).into_owned()) else {
+                // The interrupt key ends the command line an interactive shell is running.
+                if signal == ponsh_sys::SIGINT && self.interactive {
+                    self.status = 128 + signal;
+                    return Err(Flow::Abort);
+                }
                 continue;
             };
             let status = self.status;
@@ -180,13 +183,6 @@ impl Shell {
         Ok(())
     }
 
-    pub(crate) fn fork(&mut self) -> Exec<Fork> {
-        match ponsh_sys::fork() {
-            Ok(fork) => Ok(fork),
-            Err(error) => self.fail(format_args!("fork: {}", describe(&error))),
-        }
-    }
-
     fn pipe(&mut self) -> Exec<(Fd, Fd)> {
         match ponsh_sys::pipe() {
             Ok(ends) => Ok(ends),
@@ -194,47 +190,10 @@ impl Shell {
         }
     }
 
-    /// Waits for the child `pid` and returns its exit status.
-    pub(crate) fn wait_for(&mut self, pid: Pid) -> i32 {
-        if let Some(at) = self.finished.iter().position(|&(other, _)| other == pid) {
-            return self.finished.remove(at).1;
-        }
-        if let Some(at) = self.background.iter().position(|&other| other == pid) {
-            self.background.swap_remove(at);
-            self.unreaped = self.unreaped.saturating_sub(1);
-        }
-        ponsh_sys::wait(pid).map_or(127, ponsh_sys::WaitStatus::code)
-    }
-
-    /// Collects the children that ended with nobody waiting for them: background commands,
-    /// whose status `wait` may still ask for, and the writers behind process substitutions
-    /// and long here-documents. Without this they would stay around as zombies.
-    fn reap(&mut self) {
-        while self.unreaped > 0 {
-            match ponsh_sys::poll_any() {
-                Ok(Some((pid, status))) => {
-                    self.unreaped -= 1;
-                    let Some(at) = self.background.iter().position(|&other| other == pid) else {
-                        continue;
-                    };
-                    self.background.swap_remove(at);
-                    if self.finished.len() >= MAX_FINISHED {
-                        self.finished.remove(0);
-                    }
-                    self.finished.push((pid, status.code()));
-                }
-                // The rest are still running.
-                Ok(None) => break,
-                // There is no child left.
-                Err(_) => self.unreaped = 0,
-            }
-        }
-    }
-
     /// Makes this process, a fresh copy of the shell, a subshell.
     pub(crate) fn enter_subshell(&mut self) {
         self.subshell = true;
-        self.background.clear();
+        // The jobs can still be listed and signalled, though no longer waited for.
         self.finished.clear();
         self.unreaped = 0;
         // Traps are not inherited, except that ignored signals stay ignored.
@@ -275,21 +234,25 @@ impl Shell {
     }
 
     fn run_background(&mut self, chunk: &Chunk, list: &AndOrList) -> Exec {
-        match self.fork()? {
+        let mut launch = self.launch(Ground::Back);
+        match self.fork_in(&mut launch)? {
             Fork::Child => {
                 self.enter_subshell();
-                // A background command does not read the terminal the shell reads.
-                if let Ok(null) = ponsh_sys::open(c"/dev/null", ponsh_sys::OpenMode::Read) {
+                // A background command does not read the terminal the shell reads, unless
+                // job control is there to stop it when it tries.
+                if launch.group().is_none()
+                    && let Ok(null) = ponsh_sys::open(c"/dev/null", ponsh_sys::OpenMode::Read)
+                {
                     let _ = ponsh_sys::dup2(null, ponsh_sys::STDIN);
                     ponsh_sys::close(null);
                 }
+                let lone = list.rest.is_empty() && is_plain(&list.first);
+                self.replace_next = lone;
                 let result = self.run_and_or(chunk, list);
                 self.leave_subshell(result)
             }
-            Fork::Parent(pid) => {
-                self.last_background = Some(pid);
-                self.background.push(pid);
-                self.unreaped += 1;
+            Fork::Parent(_) => {
+                self.add_background(&launch, list_text(chunk, list));
                 self.status = 0;
                 Ok(())
             }
@@ -396,15 +359,39 @@ impl Shell {
     fn run_pipes(&mut self, chunk: &Chunk, pipeline: &Pipeline) -> Exec {
         let commands = std::iter::once(&pipeline.first)
             .chain(pipeline.rest.iter().map(|(_, command)| command));
-        let mut pids = Vec::with_capacity(pipeline.rest.len() + 1);
+        let mut launch = self.launch(Ground::Fore);
         let mut input: Option<Fd> = None;
         for (index, command) in commands.enumerate() {
             let pipe_kind = pipeline.rest.get(index).map(|(kind, _)| *kind);
-            let output = match pipe_kind {
-                Some(kind) => Some((kind, self.pipe()?)),
+            let output = match pipe_kind.map(|kind| self.pipe().map(|ends| (kind, ends))) {
+                Some(Ok(output)) => Some(output),
+                Some(Err(flow)) => {
+                    if let Some(input) = input {
+                        ponsh_sys::close(input);
+                    }
+                    launch.abandon();
+                    self.reclaim_terminal();
+                    return Err(flow);
+                }
                 None => None,
             };
-            match self.fork()? {
+            let fork = match self.fork_in(&mut launch) {
+                Ok(fork) => fork,
+                Err(flow) => {
+                    // The commands that run already would wait for input that never comes.
+                    if let Some(input) = input {
+                        ponsh_sys::close(input);
+                    }
+                    if let Some((_, (read, write))) = output {
+                        ponsh_sys::close(read);
+                        ponsh_sys::close(write);
+                    }
+                    launch.abandon();
+                    self.reclaim_terminal();
+                    return Err(flow);
+                }
+            };
+            match fork {
                 Fork::Child => {
                     if let Some(input) = input {
                         let _ = ponsh_sys::dup2(input, ponsh_sys::STDIN);
@@ -419,11 +406,11 @@ impl Shell {
                         ponsh_sys::close(write);
                     }
                     self.enter_subshell();
+                    self.replace_next = matches!(command.kind, CommandKind::Simple(_));
                     let result = self.run_command(chunk, command);
                     self.leave_subshell(result)
                 }
-                Fork::Parent(pid) => {
-                    pids.push(pid);
+                Fork::Parent(_) => {
                     if let Some(input) = input.take() {
                         ponsh_sys::close(input);
                     }
@@ -434,7 +421,7 @@ impl Shell {
                 }
             }
         }
-        let statuses: Vec<i32> = pids.into_iter().map(|pid| self.wait_for(pid)).collect();
+        let statuses = self.wait_launch(launch, || pipeline_text(chunk, pipeline))?;
         let last = statuses.last().copied().unwrap_or(0);
         self.status = if self.options.pipefail {
             statuses
@@ -511,17 +498,22 @@ impl Shell {
         match &command.kind {
             CommandKind::Simple(simple) => self.run_simple(chunk, command, simple),
             CommandKind::BraceGroup(list) => self.run_list(chunk, list),
-            CommandKind::Subshell(list) => match self.fork()? {
-                Fork::Child => {
-                    self.enter_subshell();
-                    let result = self.run_list(chunk, list);
-                    self.leave_subshell(result)
+            CommandKind::Subshell(list) => {
+                let mut launch = self.launch(Ground::Fore);
+                match self.fork_in(&mut launch)? {
+                    Fork::Child => {
+                        self.enter_subshell();
+                        let result = self.run_list(chunk, list);
+                        self.leave_subshell(result)
+                    }
+                    Fork::Parent(_) => {
+                        let text = || command.span.text(&chunk.source).to_owned();
+                        let statuses = self.wait_launch(launch, text)?;
+                        self.status = statuses.last().copied().unwrap_or(0);
+                        Ok(())
+                    }
                 }
-                Fork::Parent(pid) => {
-                    self.status = self.wait_for(pid);
-                    Ok(())
-                }
-            },
+            }
             CommandKind::If(command) => {
                 for branch in &command.branches {
                     self.tested(|shell| shell.run_list(chunk, &branch.condition))?;
@@ -758,7 +750,13 @@ impl Shell {
             position.1 = command.span.start;
         }
         self.substitution_status = None;
-        self.run_simple_inner(chunk, command, simple)
+        // Only this command may take the place of the process, not one that it runs.
+        let spawn = if std::mem::take(&mut self.replace_next) {
+            Spawn::Replace
+        } else {
+            Spawn::Fork
+        };
+        self.run_simple_inner(chunk, command, simple, spawn)
     }
 
     fn run_simple_inner(
@@ -766,6 +764,7 @@ impl Shell {
         chunk: &Chunk,
         command: &Command,
         simple: &SimpleCommand,
+        spawn: Spawn,
     ) -> Exec {
         let mut args = Vec::with_capacity(simple.args.len());
         let mut declared = Vec::new();
@@ -831,7 +830,7 @@ impl Shell {
             self.pop_temporary(hidden);
             return result;
         }
-        self.run_external(chunk, command, simple, &args)
+        self.run_external(chunk, command, simple, &args, spawn)
     }
 
     /// Runs a command that has no words: its assignments and redirections.
@@ -868,6 +867,7 @@ impl Shell {
         command: &Command,
         simple: &SimpleCommand,
         args: &[Bytes],
+        spawn: Spawn,
     ) -> Exec {
         let Some(path) = self.find_command(&args[0]) else {
             let mut saved = Vec::new();
@@ -879,7 +879,12 @@ impl Shell {
             self.restore(saved);
             return redirected.map(|_| ());
         };
-        match self.fork()? {
+        let mut launch = self.launch(Ground::Fore);
+        let fork = match spawn {
+            Spawn::Replace => Fork::Child,
+            Spawn::Fork => self.fork_in(&mut launch)?,
+        };
+        match fork {
             Fork::Child => {
                 let ready = self
                     .redirect(chunk, &command.redirects, None)
@@ -893,8 +898,10 @@ impl Shell {
                 let status = self.exec_program(&path, args);
                 ponsh_sys::exit(status)
             }
-            Fork::Parent(pid) => {
-                self.status = self.wait_for(pid);
+            Fork::Parent(_) => {
+                let text = || command.span.text(&chunk.source).to_owned();
+                let statuses = self.wait_launch(launch, text)?;
+                self.status = statuses.last().copied().unwrap_or(0);
                 Ok(())
             }
         }
@@ -1011,7 +1018,7 @@ impl Shell {
                 ponsh_sys::close(write);
                 let mut output = read_to_end(read);
                 ponsh_sys::close(read);
-                let status = self.wait_for(pid);
+                let status = wait_for(pid);
                 self.status = status;
                 self.substitution_status = Some(status);
                 finish_substitution(&mut output);
@@ -1209,6 +1216,46 @@ impl Shell {
 }
 
 /// Reads `fd` to its end.
+/// Whether a program is started in a new process or takes the place of this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spawn {
+    Fork,
+    Replace,
+}
+
+/// Whether `pipeline` is one simple command and nothing else, so that a subshell made to
+/// run it has nothing to do once the command has started.
+fn is_plain(pipeline: &Pipeline) -> bool {
+    pipeline.rest.is_empty()
+        && !pipeline.negated
+        && pipeline.timed.is_none()
+        && matches!(pipeline.first.kind, CommandKind::Simple(_))
+}
+
+/// The source text of `pipeline`.
+fn pipeline_text(chunk: &Chunk, pipeline: &Pipeline) -> String {
+    let last = pipeline
+        .rest
+        .last()
+        .map_or(&pipeline.first, |(_, command)| command);
+    let range = pipeline.first.span.start as usize..last.span.end as usize;
+    chunk.source.get(range).unwrap_or_default().to_owned()
+}
+
+/// The source text of `list`.
+fn list_text(chunk: &Chunk, and_or: &AndOrList) -> String {
+    let pipeline = and_or
+        .rest
+        .last()
+        .map_or(&and_or.first, |(_, pipeline)| pipeline);
+    let end = pipeline
+        .rest
+        .last()
+        .map_or(&pipeline.first, |(_, command)| command);
+    let range = and_or.first.first.span.start as usize..end.span.end as usize;
+    chunk.source.get(range).unwrap_or_default().to_owned()
+}
+
 pub(crate) fn read_to_end(fd: Fd) -> Bytes {
     let mut output = Bytes::new();
     let mut buffer = [0_u8; 8192];

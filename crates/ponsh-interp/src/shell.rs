@@ -13,6 +13,7 @@ use ponsh_expand::split::Ifs;
 use ponsh_syntax::ast::{Command, HereDoc};
 use ponsh_sys::Pid;
 
+use crate::jobs::Jobs;
 use crate::util::{Bytes, FastMap, int_bytes, is_name, lossy, parse_int};
 use crate::vars::{Value, Var, Vars};
 
@@ -63,6 +64,8 @@ pub(crate) struct Options {
     pub(crate) noclobber: bool,
     pub(crate) noglob: bool,
     pub(crate) nounset: bool,
+    /// Job control: every command gets a process group of its own.
+    pub(crate) monitor: bool,
     pub(crate) pipefail: bool,
     pub(crate) verbose: bool,
     pub(crate) xtrace: bool,
@@ -131,9 +134,24 @@ pub struct Shell {
     pub(crate) source_depth: u32,
     /// The directories of `pushd`, most recent last. The current directory is not in it.
     pub(crate) dir_stack: Vec<Bytes>,
-    /// Background processes that have not been waited for.
-    pub(crate) background: Vec<Pid>,
-    /// Background processes that ended before anything waited for them, with their status.
+    /// The commands that were typed, once something has asked for them.
+    pub(crate) history: Option<ponsh_history::History>,
+    /// The commands that run in the background or are stopped.
+    pub(crate) jobs: Jobs,
+    /// Whether a person types the commands; see [`Shell::set_interactive`].
+    pub(crate) interactive: bool,
+    /// The terminal of an interactive shell.
+    pub(crate) terminal: Option<ponsh_sys::Fd>,
+    /// The process group of an interactive shell, which has the terminal while no job does.
+    pub(crate) group: Pid,
+    /// The process group the shell was in before it made its own, to go back to.
+    pub(crate) original_group: Option<Pid>,
+    /// The modes the terminal was in when the shell became interactive.
+    pub(crate) modes: Option<ponsh_sys::TerminalModes>,
+    /// Whether the next simple command, if it is a program, takes the place of this
+    /// process, which is a subshell made to run nothing else.
+    pub(crate) replace_next: bool,
+    /// The last processes of jobs that are gone from the table, with their status.
     pub(crate) finished: Vec<(Pid, i32)>,
     /// How many children run with nothing waiting for them; see `reap`.
     pub(crate) unreaped: usize,
@@ -196,7 +214,14 @@ impl Shell {
             loop_depth: 0,
             source_depth: 0,
             dir_stack: Vec::new(),
-            background: Vec::new(),
+            history: None,
+            jobs: Jobs::default(),
+            interactive: false,
+            terminal: None,
+            group: 0,
+            original_group: None,
+            modes: None,
+            replace_next: false,
             finished: Vec::new(),
             unreaped: 0,
             command_paths: FastMap::default(),
@@ -654,6 +679,8 @@ impl Shell {
             (options.errexit, b'e'),
             (options.noglob, b'f'),
             (true, b'h'),
+            (self.interactive, b'i'),
+            (options.monitor, b'm'),
             (options.nounset, b'u'),
             (options.verbose, b'v'),
             (options.xtrace, b'x'),

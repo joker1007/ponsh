@@ -69,3 +69,10 @@ declare x=1 y=2; echo $x $y; declare -r ro=1; ro=2 2>/dev/null; echo $ro; declar
 1 2
 ## END
 ## status: 1
+
+#### a killed job is listed by jobs when the commands share a line
+sleep 5 & sleep 0.1; kill -9 %1; sleep 0.1; jobs; echo end
+## STDOUT:
+[1]+  Killed                     sleep 5
+end
+## END

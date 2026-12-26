@@ -13,6 +13,8 @@ use crate::vars::{Value, Var};
 use std::fmt::Write as _;
 
 mod dirs;
+mod history;
+mod jobs;
 mod printf;
 mod read;
 
@@ -45,7 +47,12 @@ pub(crate) fn find(name: &[u8]) -> Option<Builtin> {
         b"." | b"source" => source,
         b"trap" => trap,
         b"getopts" => getopts,
-        b"wait" => wait,
+        b"wait" => jobs::wait,
+        b"jobs" => jobs::jobs,
+        b"history" => history::history,
+        b"fg" => jobs::fg,
+        b"bg" => jobs::bg,
+        b"disown" => jobs::disown,
         b"command" => command,
         b"builtin" => builtin,
         b"type" => type_,
@@ -251,6 +258,7 @@ impl Shell {
             "allexport" => &mut options.allexport,
             "errexit" => &mut options.errexit,
             "noclobber" => &mut options.noclobber,
+            "monitor" => &mut options.monitor,
             "noglob" => &mut options.noglob,
             "nounset" => &mut options.nounset,
             "pipefail" => &mut options.pipefail,
@@ -283,6 +291,7 @@ impl Shell {
 const SET_OPTIONS: &[(&str, Option<u8>)] = &[
     ("allexport", Some(b'a')),
     ("errexit", Some(b'e')),
+    ("monitor", Some(b'm')),
     ("noclobber", Some(b'C')),
     ("noglob", Some(b'f')),
     ("nounset", Some(b'u')),
@@ -301,7 +310,6 @@ const IGNORED_SET_OPTIONS: &[&str] = &[
     "history",
     "ignoreeof",
     "interactive-comments",
-    "monitor",
     "notify",
     "posix",
     "physical",
@@ -675,7 +683,7 @@ fn trap(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             None => {
                 shell.traps.remove(&name);
                 if let Some(signal) = signal {
-                    let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Default);
+                    shell.reset_signal(signal);
                 }
             }
             Some(command) => {
@@ -789,31 +797,6 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     shell.getopts_state = (index, offset);
     shell.set(&name, result);
     Ok(0)
-}
-
-fn wait(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
-    let operands = operands(args);
-    if operands.is_empty() {
-        for pid in shell.background.clone() {
-            shell.wait_for(pid);
-        }
-        shell.finished.clear();
-        return Ok(0);
-    }
-    let mut status = 0;
-    for operand in operands {
-        let pid = parse_int(operand).and_then(|pid| ponsh_sys::Pid::try_from(pid).ok());
-        status = match pid {
-            Some(pid)
-                if shell.background.contains(&pid)
-                    || shell.finished.iter().any(|&(ended, _)| ended == pid) =>
-            {
-                shell.wait_for(pid)
-            }
-            _ => 127,
-        };
-    }
-    Ok(status)
 }
 
 /// What a command name stands for.
@@ -1011,6 +994,10 @@ fn exec(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         shell.status = 127;
         return Err(Flow::Exit);
     };
+    // The program is no shell: the keys that the shell holds out against are its own.
+    if shell.interactive {
+        shell.release_signals(crate::jobs::Group::Own);
+    }
     shell.status = match zeroth {
         Some(zeroth) => {
             let mut renamed = words.to_vec();
@@ -1221,8 +1208,9 @@ fn kill(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     for operand in operands {
         let pid = parse_int(operand).and_then(|pid| ponsh_sys::Pid::try_from(pid).ok());
         let sent = match pid {
+            _ if operand.starts_with(b"%") => shell.signal_job(&lossy(operand), signal),
             Some(pid) => ponsh_sys::kill(pid, signal).map_err(|error| describe(&error)),
-            None => Err("arguments must be process IDs".to_owned()),
+            None => Err("arguments must be process or job IDs".to_owned()),
         };
         if let Err(message) = sent {
             shell.report(format_args!("kill: ({}) - {message}", lossy(operand)));
@@ -1579,7 +1567,7 @@ impl Shell {
                 ponsh_sys::exit(status)
             }
             ponsh_sys::Fork::Parent(pid) => {
-                self.status = self.wait_for(pid);
+                self.status = crate::jobs::wait_for(pid);
                 Ok(())
             }
         }

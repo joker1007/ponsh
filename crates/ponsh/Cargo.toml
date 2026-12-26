@@ -9,5 +9,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ponsh-history = { path = "../ponsh-history" }
 ponsh-interp = { path = "../ponsh-interp" }
+ponsh-line = { path = "../ponsh-line" }
+ponsh-syntax = { path = "../ponsh-syntax" }
 ponsh-sys = { path = "../ponsh-sys" }
+
+[dev-dependencies]
+ponsh-testkit = { path = "../ponsh-testkit" }
+tempfile = "3.27.0"

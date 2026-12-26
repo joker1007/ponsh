@@ -140,9 +140,18 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             complete = true;
             break;
         }
-        match ponsh_sys::read(options.fd, &mut byte) {
-            Ok(1) => {}
-            _ => break,
+        // A signal may end the wait for input: its trap runs, or the interrupt key of an
+        // interactive shell abandons the command.
+        let got = loop {
+            match ponsh_sys::read_once(options.fd, &mut byte) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    shell.run_pending_traps()?;
+                }
+                got => break got,
+            }
+        };
+        if !matches!(got, Ok(1)) {
+            break;
         }
         let byte = byte[0];
         let exact = options.limit.is_some_and(|(_, exact)| exact);

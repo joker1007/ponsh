@@ -8,6 +8,8 @@ mod escape;
 mod exec;
 mod expand;
 mod fields;
+mod interactive;
+mod jobs;
 mod redirect;
 mod shell;
 mod test;

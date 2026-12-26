@@ -1,0 +1,134 @@
+//! The `history` builtin.
+
+use std::fmt::Write as _;
+use std::io::Write as _;
+
+use ponsh_history::Entry;
+
+use super::{print, usage};
+use crate::shell::{Exec, Shell};
+use crate::util::{Bytes, describe, lossy, os_str, parse_int};
+
+const USAGE: &str = "usage: history [-c] [n] | history -p arg ... | history -s arg ... | \
+                     history import --zsh file | history export --bash [file]";
+
+pub(super) fn history(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let operands = &args[1..];
+    if let Err(error) = shell.history() {
+        shell.report(format_args!("history: {}", describe(&error)));
+        return Ok(1);
+    }
+    let words = |operands: &[Bytes]| -> Vec<String> {
+        operands
+            .iter()
+            .map(|word| lossy(word).into_owned())
+            .collect()
+    };
+    match operands.first().map(Vec::as_slice) {
+        None => list(shell, usize::MAX),
+        Some(b"-c") => {
+            if let Some(history) = &mut shell.history {
+                history.clear();
+            }
+            Ok(0)
+        }
+        // The file is appended to as commands run: there is nothing to read or write.
+        Some(b"-a" | b"-n" | b"-r" | b"-w") => Ok(0),
+        Some(b"-s") => {
+            let command = words(&operands[1..]).join(" ");
+            let added = shell
+                .history()
+                .and_then(|history| history.add(Entry::new(command)));
+            Ok(i32::from(added.is_err()))
+        }
+        Some(b"-p") => {
+            let mut text = String::new();
+            for line in words(&operands[1..]) {
+                let expanded = shell.history.as_ref().map(|history| history.expand(&line));
+                match expanded {
+                    Some(Ok(Some(expansion))) => {
+                        let _ = writeln!(text, "{}", expansion.line);
+                    }
+                    Some(Err(error)) => {
+                        shell.report(format_args!("history: {error}"));
+                        return Ok(1);
+                    }
+                    _ => {
+                        let _ = writeln!(text, "{line}");
+                    }
+                }
+            }
+            Ok(print(shell, text.as_bytes()))
+        }
+        Some(b"import") => match &operands[1..] {
+            [flag, path] if flag == b"--zsh" => import_zsh(shell, path),
+            _ => usage(shell, args, USAGE),
+        },
+        Some(b"export") => match &operands[1..] {
+            [flag, rest @ ..] if flag == b"--bash" && rest.len() <= 1 => {
+                export_bash(shell, rest.first().map(Vec::as_slice))
+            }
+            _ => usage(shell, args, USAGE),
+        },
+        Some(count) => match parse_int(count).and_then(|count| usize::try_from(count).ok()) {
+            Some(count) if operands.len() == 1 => list(shell, count),
+            _ => usage(shell, args, USAGE),
+        },
+    }
+}
+
+/// Prints the last `count` commands with their numbers.
+fn list(shell: &Shell, count: usize) -> Exec<i32> {
+    let Some(history) = &shell.history else {
+        return Ok(0);
+    };
+    let mut text = String::new();
+    let skipped = history.len().saturating_sub(count);
+    for (index, entry) in history.entries().iter().enumerate().skip(skipped) {
+        let _ = writeln!(text, "{:>5}  {}", index + 1, entry.command);
+    }
+    Ok(print(shell, text.as_bytes()))
+}
+
+fn import_zsh(shell: &mut Shell, path: &[u8]) -> Exec<i32> {
+    let imported = std::fs::read(os_str(path)).and_then(|bytes| {
+        let entries = ponsh_history::zsh::parse(&bytes);
+        let added = shell.history()?.import(&entries)?;
+        Ok((entries.len(), added))
+    });
+    match imported {
+        Ok((read, added)) => {
+            let text = format!("{read} commands read, {added} added\n");
+            Ok(print(shell, text.as_bytes()))
+        }
+        Err(error) => {
+            shell.report(format_args!(
+                "history: {}: {}",
+                lossy(path),
+                describe(&error)
+            ));
+            Ok(1)
+        }
+    }
+}
+
+fn export_bash(shell: &mut Shell, path: Option<&[u8]>) -> Exec<i32> {
+    let mut text = Vec::new();
+    if let Some(history) = &shell.history {
+        // Writing to memory does not fail.
+        let _ = history.write_bash(&mut text);
+    }
+    let Some(path) = path else {
+        return Ok(print(shell, &text));
+    };
+    let written = std::fs::File::create(os_str(path)).and_then(|mut file| file.write_all(&text));
+    if let Err(error) = written {
+        shell.report(format_args!(
+            "history: {}: {}",
+            lossy(path),
+            describe(&error)
+        ));
+        return Ok(1);
+    }
+    Ok(0)
+}

@@ -320,8 +320,13 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 name = "ponsh"
 version = "0.0.0"
 dependencies = [
+ "ponsh-history",
  "ponsh-interp",
+ "ponsh-line",
+ "ponsh-syntax",
  "ponsh-sys",
+ "ponsh-testkit",
+ "tempfile",
 ]
 
 [[package]]
@@ -332,13 +337,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "ponsh-history"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "tempfile",
+]
+
+[[package]]
 name = "ponsh-interp"
 version = "0.0.0"
 dependencies = [
  "ponsh-expand",
+ "ponsh-history",
  "ponsh-pattern",
  "ponsh-syntax",
  "ponsh-sys",
+]
+
+[[package]]
+name = "ponsh-line"
+version = "0.0.0"
+dependencies = [
+ "ponsh-sys",
+ "proptest",
+ "unicode-width",
 ]
 
 [[package]]
@@ -608,6 +631,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "utf8parse"

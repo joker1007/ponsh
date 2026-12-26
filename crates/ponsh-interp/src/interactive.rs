@@ -1,0 +1,254 @@
+//! What a shell that a person types to needs beyond running commands: a prompt, the
+//! history of what was typed, and command lines that end without ending the shell.
+
+use std::io;
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ponsh_history::{Entry, History};
+use ponsh_syntax::ast::{Arg, CommandKind};
+
+use crate::shell::{Flow, Shell};
+use crate::util::{lossy, os_str};
+
+/// The prompt of a shell whose `PS1` is not set.
+const DEFAULT_PROMPT: &str = "\\s\\$ ";
+
+impl Shell {
+    /// Runs one command line that was typed. Returns whether the shell goes on.
+    pub fn run_line(&mut self, source: &str) -> ControlFlow<()> {
+        // A signal that arrived while the line was typed is not about this command.
+        let _ = self.run_pending_traps();
+        match self.run_lines(source, true) {
+            Err(Flow::Exit) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    /// Sets the exit status of the last command, as for a line that was abandoned.
+    pub fn set_status(&mut self, status: i32) {
+        self.status = status;
+    }
+
+    /// The value of the variable `name`.
+    #[must_use]
+    pub fn variable(&self, name: &str) -> Option<Vec<u8>> {
+        self.lookup(name).map(std::borrow::Cow::into_owned)
+    }
+
+    /// Whether a job is stopped, which a shell warns of before it exits.
+    #[must_use]
+    pub fn has_stopped_jobs(&self) -> bool {
+        let stopped =
+            |job: &crate::jobs::Job| matches!(job.state(), crate::jobs::State::Stopped(_));
+        self.jobs.iter().any(stopped)
+    }
+
+    /// The text of the prompt in the variable `name`, such as `PS1`: the escapes of bash
+    /// are replaced, and then parameters and command substitutions are expanded. Text
+    /// between `\[` and `\]` comes out between the bytes 1 and 2.
+    pub fn prompt(&mut self, name: &str) -> String {
+        let raw = self.variable(name);
+        let raw = raw.map_or_else(|| DEFAULT_PROMPT.to_owned(), |raw| lossy(&raw).into_owned());
+        let decoded = self.decode_prompt(&raw);
+        if !decoded.contains(['$', '`', '\\']) {
+            return decoded;
+        }
+        // The text is expanded as if it stood between double quotes.
+        let mut source = String::from(": \"");
+        let mut characters = decoded.chars().peekable();
+        while let Some(character) = characters.next() {
+            match character {
+                '\\' if characters.peek() == Some(&'"') => source.push_str("\\\\"),
+                '"' => source.push_str("\\\""),
+                _ => source.push(character),
+            }
+        }
+        source.push('"');
+        let status = self.status;
+        let expanded = self.expand_argument(&source);
+        self.status = status;
+        expanded.unwrap_or(decoded)
+    }
+
+    /// The expansion of the one argument of the command `source`.
+    fn expand_argument(&mut self, source: &str) -> Option<String> {
+        let (chunk, script) = self.parse(source)?;
+        let CommandKind::Simple(simple) = &script.items.first()?.list.first.first.kind else {
+            return None;
+        };
+        let Some(Arg::Word(word)) = simple.args.get(1) else {
+            return None;
+        };
+        let expanded = self.expand_string(&chunk, word).ok()?;
+        Some(lossy(&expanded).into_owned())
+    }
+
+    fn decode_prompt(&self, raw: &str) -> String {
+        let text = |name: &str| self.variable(name).map(|value| lossy(&value).into_owned());
+        let directory = || {
+            let pwd = text("PWD").unwrap_or_default();
+            match text("HOME").filter(|home| !home.is_empty() && home != "/") {
+                Some(home) if pwd == home => "~".to_owned(),
+                Some(home) => match pwd.strip_prefix(&home).filter(|rest| rest.starts_with('/')) {
+                    Some(rest) => format!("~{rest}"),
+                    None => pwd,
+                },
+                None => pwd,
+            }
+        };
+        // What a variable or a directory name holds is text, not something to expand.
+        let protect = |value: &str| {
+            let mut protected = String::with_capacity(value.len());
+            for character in value.chars() {
+                if matches!(character, '\\' | '$' | '`') {
+                    protected.push('\\');
+                }
+                protected.push(character);
+            }
+            protected
+        };
+        let mut out = String::with_capacity(raw.len());
+        let mut characters = raw.chars().peekable();
+        while let Some(character) = characters.next() {
+            if character != '\\' {
+                out.push(character);
+                continue;
+            }
+            let Some(escape) = characters.next() else {
+                out.push('\\');
+                break;
+            };
+            match escape {
+                'a' => out.push('\u{7}'),
+                'e' => out.push('\u{1b}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                '[' => out.push('\u{1}'),
+                ']' => out.push('\u{2}'),
+                's' => {
+                    let name = lossy(&self.name).into_owned();
+                    let name = name.rsplit('/').next().unwrap_or("ponsh");
+                    out.push_str(&protect(name.trim_start_matches('-')));
+                }
+                'u' => out.push_str(&protect(&text("USER").unwrap_or_else(|| "?".to_owned()))),
+                'h' | 'H' => {
+                    let host = std::fs::read_to_string("/proc/sys/kernel/hostname");
+                    let host = host.unwrap_or_else(|_| "localhost".to_owned());
+                    let host = host.trim();
+                    let short = host.split('.').next().unwrap_or(host);
+                    out.push_str(&protect(if escape == 'h' { short } else { host }));
+                }
+                'w' => out.push_str(&protect(&directory())),
+                'W' => {
+                    let directory = directory();
+                    let last = directory.rsplit('/').next().filter(|last| !last.is_empty());
+                    out.push_str(&protect(last.unwrap_or(&directory)));
+                }
+                '$' => out.push(if ponsh_sys::user_ids().1 == 0 {
+                    '#'
+                } else {
+                    '$'
+                }),
+                'j' => out.push_str(&self.jobs.iter().count().to_string()),
+                '!' | '#' => {
+                    let number = self.history.as_ref().map_or(0, History::len) + 1;
+                    out.push_str(&number.to_string());
+                }
+                '0'..='7' => {
+                    let mut value = escape.to_digit(8).unwrap_or(0);
+                    for _ in 0..2 {
+                        let Some(digit) = characters.peek().and_then(|next| next.to_digit(8))
+                        else {
+                            break;
+                        };
+                        value = value * 8 + digit;
+                        characters.next();
+                    }
+                    out.extend(char::from_u32(value));
+                }
+                // The expansion that follows takes the backslash for a quote.
+                '\\' => out.push_str("\\\\"),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        }
+        out
+    }
+
+    /// The file the history is kept in: `PONSH_HISTFILE`, or a file in the user's data
+    /// directory.
+    fn history_path(&self) -> Option<PathBuf> {
+        let path = |name: &str| {
+            let value = self.variable(name).filter(|value| !value.is_empty())?;
+            Some(PathBuf::from(os_str(&value)))
+        };
+        path("PONSH_HISTFILE").or_else(|| {
+            let data =
+                path("XDG_DATA_HOME").or_else(|| Some(path("HOME")?.join(".local/share")))?;
+            Some(data.join("ponsh/history"))
+        })
+    }
+
+    /// The history of the commands that were typed, read from its file the first time.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading the file.
+    pub fn history(&mut self) -> io::Result<&mut History> {
+        if self.history.is_none() {
+            let since_epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            // Two shells started in the same second still differ by their process.
+            let session = (since_epoch.as_secs() << 22) ^ u64::from(self.pid.unsigned_abs());
+            let opened = match self.history_path() {
+                Some(path) => History::open(path, session),
+                None => Ok(History::in_memory()),
+            };
+            match opened {
+                Ok(history) => self.history = Some(history),
+                Err(error) => {
+                    // The shell goes on with a history that lasts as long as it does, and
+                    // says so once.
+                    self.history = Some(History::in_memory());
+                    return Err(error);
+                }
+            }
+        }
+        Ok(self.history.get_or_insert_with(History::in_memory))
+    }
+
+    /// The history, if it has been read.
+    #[must_use]
+    pub fn loaded_history(&self) -> Option<&History> {
+        self.history.as_ref()
+    }
+
+    /// Adds the command line `command`, which started at `started` and has just ended, to
+    /// the history. A line that starts with a blank is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading or writing the history file.
+    pub fn remember(&mut self, command: &str, started: SystemTime) -> io::Result<()> {
+        let command = command.trim_end();
+        if command.is_empty() || command.starts_with([' ', '\t']) {
+            return Ok(());
+        }
+        let seconds = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let entry = Entry {
+            command: command.to_owned(),
+            started: i64::try_from(seconds(started).as_secs()).unwrap_or(i64::MAX),
+            duration_ms: u64::try_from(started.elapsed().unwrap_or_default().as_millis())
+                .unwrap_or(u64::MAX),
+            status: self.status,
+            cwd: self.variable("PWD").unwrap_or_default(),
+            session: 0,
+        };
+        self.history()?.add(entry)
+    }
+}
