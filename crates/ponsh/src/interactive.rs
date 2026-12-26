@@ -11,6 +11,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
+use ponsh_complete::Completion;
 use ponsh_history::History;
 use ponsh_interp::Shell;
 use ponsh_line::buffer::Buffer;
@@ -18,6 +19,7 @@ use ponsh_line::keymap::Keymap;
 use ponsh_line::{Context, Custom, Editor, Outcome, Span};
 use ponsh_prompt::Pending;
 
+use crate::complete::Completer;
 use crate::highlight;
 use crate::prompt::Prompter;
 
@@ -28,6 +30,7 @@ const MAX_HIGHLIGHTED: usize = 4096;
 struct Typing<'a> {
     shell: &'a mut Shell,
     prompter: &'a mut Prompter,
+    completer: &'a mut Completer,
     /// A prompt that is still being made.
     pending: Option<Pending>,
     /// Whether the words seen so far name commands and files: the same word is asked
@@ -188,6 +191,10 @@ impl Context for Typing<'_> {
     fn has_widget(&self, name: &str) -> bool {
         self.shell.has_widget(name)
     }
+
+    fn complete(&mut self, before: &str) -> Option<Completion> {
+        self.completer.complete(self.shell, before)
+    }
 }
 
 fn warn(what: &str, error: &std::io::Error) {
@@ -256,6 +263,7 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
     }
     let mut editor = Editor::new(ponsh_sys::STDIN, ponsh_sys::STDERR);
     let mut prompter = Prompter::default();
+    let mut completer = Completer::default();
     let mut warned_of_jobs = false;
     loop {
         shell.report_jobs();
@@ -269,6 +277,7 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
         let mut typing = Typing {
             shell: &mut *shell,
             prompter: &mut prompter,
+            completer: &mut completer,
             pending,
             commands: HashMap::new(),
             files: HashMap::new(),

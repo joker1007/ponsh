@@ -1,0 +1,330 @@
+//! Tests of the parts of completion.
+
+use ponsh_complete::bash::{dequote, split};
+use ponsh_complete::carapace;
+use ponsh_complete::colors::{FileKind, LsColors};
+use ponsh_complete::json::{self, Value};
+use ponsh_complete::matcher::{self, Fit};
+use ponsh_complete::menu::{Menu, drawn_width};
+use ponsh_complete::parse::{Role, Tilde, parse, quote};
+use ponsh_complete::{Candidate, End, common_prefix};
+use proptest::prelude::*;
+
+const BREAKS: &str = " \t\n\"'><=;|&(:";
+
+#[test]
+fn the_word_and_its_command_are_found() {
+    let line = parse("git checkout ma");
+    assert_eq!(line.role, Role::Argument);
+    assert_eq!(line.words, ["git", "checkout"]);
+    assert_eq!(line.current, "ma");
+    assert_eq!(line.start, 13);
+    assert_eq!(line.words_start, 0);
+
+    let line = parse("echo hi; FOO=1 gi");
+    assert_eq!(line.role, Role::Command);
+    assert_eq!(line.current, "gi");
+    assert_eq!(line.words, Vec::<String>::new());
+
+    let line = parse("if true; then ls ");
+    assert_eq!(line.role, Role::Argument);
+    assert_eq!(line.words, ["ls"]);
+    assert_eq!(line.current, "");
+    assert_eq!(line.words_start, 14);
+
+    let line = parse("ls | sort > out");
+    assert_eq!((line.role, line.current.as_str()), (Role::Redirect, "out"));
+    assert_eq!(line.words, ["sort"]);
+
+    let line = parse("cat 2>");
+    assert_eq!(line.role, Role::Redirect);
+}
+
+#[test]
+fn quoting_is_taken_off_the_words() {
+    let line = parse("cp 'my file' \"other $HOME\" a\\ b");
+    assert_eq!(line.words, ["cp", "my file", "other $HOME"]);
+    assert_eq!(line.current, "a b");
+    let line = parse("cat \"half open");
+    assert_eq!((line.current.as_str(), line.start), ("half open", 4));
+}
+
+#[test]
+fn variables_and_substitutions_are_seen() {
+    let line = parse("echo $HO");
+    assert_eq!(
+        (line.role, line.current.as_str(), line.start),
+        (Role::Variable, "HO", 6)
+    );
+    let line = parse("echo \"x${PA");
+    assert_eq!((line.role, line.current.as_str()), (Role::Variable, "PA"));
+    let line = parse("echo $(git sta");
+    assert_eq!((line.role, line.current.as_str()), (Role::Argument, "sta"));
+    assert_eq!(line.words, ["git"]);
+    let line = parse("echo $(date) x");
+    assert_eq!(line.words, ["echo", "$(date)"]);
+    let line = parse("FOO=ba");
+    assert_eq!(
+        (line.role, line.current.as_str(), line.start),
+        (Role::Redirect, "ba", 4)
+    );
+}
+
+#[test]
+fn words_are_cut_as_bash_cuts_them() {
+    let cut = |line: &str| split(line, BREAKS);
+    assert_eq!(cut("cmd a::b=c").words, ["cmd", "a", "::", "b", "=", "c"]);
+    let words = cut("cmd --opt=");
+    assert_eq!(words.words, ["cmd", "--opt", "="]);
+    assert_eq!(words.start, 10);
+    assert_eq!(cut("cmd a >> b").words, ["cmd", "a", ">>", "b"]);
+    assert_eq!(cut("cmd \"a b\" c\\ d").words, ["cmd", "\"a b\"", "c\\ d"]);
+    let words = cut("cmd host:pa");
+    assert_eq!(
+        (words.words.last().map(String::as_str), words.start),
+        (Some("pa"), 9)
+    );
+    assert_eq!(cut("cmd a ").words, ["cmd", "a", ""]);
+    assert_eq!(cut("cmd 'x y").words, ["cmd", "'x y"]);
+    assert_eq!(cut("cmd $(echo hi) x").words, ["cmd", "$(echo hi)", "x"]);
+    assert_eq!(cut("").words, [""]);
+    assert_eq!(dequote("'x y"), "x y");
+    assert_eq!(dequote("a\\ b\"c\\\"d\""), "a bc\"d");
+}
+
+#[test]
+fn candidates_fit_in_order_of_closeness() {
+    assert_eq!(matcher::fit("Makefile", "Mak"), Some(Fit::Prefix));
+    assert_eq!(matcher::fit("Makefile", "mak"), Some(Fit::PrefixAnyCase));
+    assert_eq!(matcher::fit("Makefile", "file"), Some(Fit::Within));
+    assert_eq!(matcher::fit("Makefile", "mfl"), Some(Fit::Scattered));
+    assert_eq!(matcher::fit("Makefile", "x"), None);
+    let names = ["main.rs", "Makefile", "domain", "mxa"];
+    assert_eq!(matcher::best(names.iter().copied(), "ma"), [0, 1]);
+    assert_eq!(matcher::best(names.iter().copied(), "omai"), [2]);
+    assert_eq!(matcher::ranked(names.iter().copied(), "ma"), [0, 1, 2, 3]);
+    assert_eq!(
+        common_prefix(["checkout", "cherry", "check-attr"].into_iter()),
+        "che"
+    );
+    assert_eq!(
+        common_prefix(["\u{3042}\u{3044}", "\u{3042}\u{3046}"].into_iter()),
+        "\u{3042}"
+    );
+}
+
+#[test]
+fn words_are_quoted_for_the_shell() {
+    assert_eq!(
+        quote("my file (1).txt", Tilde::Literal),
+        "my\\ file\\ \\(1\\).txt"
+    );
+    assert_eq!(quote("~/x", Tilde::Home), "~/x");
+    assert_eq!(quote("~x", Tilde::Literal), "\\~x");
+    assert_eq!(quote("#a#", Tilde::Literal), "\\#a#");
+}
+
+#[test]
+fn json_is_read() {
+    let value = json::parse(
+        r#" {"a": [1, -2.5e1, "x\ny\u00e9\ud83d\ude00"], "b": {"c": null, "d": true}} "#,
+    );
+    let value = value.expect("valid JSON");
+    let list = value.get("a").and_then(Value::as_array).expect("an array");
+    assert_eq!(list[1], Value::Number(-25.0));
+    assert_eq!(list[2].as_str(), Some("x\ny\u{e9}\u{1f600}"));
+    assert_eq!(
+        value.get("b").and_then(|b| b.get("d")),
+        Some(&Value::Bool(true))
+    );
+    assert!(json::parse("{\"a\": }").is_err());
+    assert!(json::parse("[1, 2").is_err());
+    assert!(json::parse(&"[".repeat(1000)).is_err());
+}
+
+#[test]
+fn the_lines_of_the_menu_are_the_ones_that_were_drawn() {
+    // Eight columns each: a terminal forty wide has room for four, since its last column
+    // stays free.
+    let mut menu = Menu::new(names(12));
+    assert_eq!(menu.render(40, 10).len(), 3);
+    menu.move_lines(1);
+    assert_eq!(chosen(&menu), Some("item04"));
+    menu.move_lines(-1);
+    assert_eq!(chosen(&menu), Some("item00"));
+}
+
+#[test]
+fn a_style_that_is_no_color_is_left_out() {
+    assert_eq!(carapace::style("#a2fé9 bold"), "1");
+    assert_eq!(carapace::style("#zzzzzz #12"), "");
+    assert_eq!(carapace::style("#102030"), "38;2;16;32;48");
+}
+
+#[test]
+fn the_commands_of_carapace_are_read_from_either_listing() {
+    let lines = "git  the stupid content tracker\ntar  an archiver\n";
+    assert_eq!(carapace::commands(lines), ["git", "tar"]);
+    let object = r#"{"git": [{"name": "git", "group": "common"}], "tar": []}"#;
+    assert_eq!(carapace::commands(object), ["git", "tar"]);
+    assert_eq!(carapace::commands("{ not json"), Vec::<String>::new());
+    assert_eq!(carapace::commands(""), Vec::<String>::new());
+}
+
+#[test]
+fn the_answers_of_carapace_are_read() {
+    let answer = r##"{"version":"v1","nospace":"/","values":[
+        {"value":"src/","display":"src/","style":"#89b4fa","tag":"files"},
+        {"value":"--color","description":"colorize","style":"bold blue","tag":"flags"}]}"##;
+    let candidates = carapace::candidates(answer).expect("an answer");
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0].end, End::Open);
+    assert_eq!(candidates[0].style, "38;2;137;180;250");
+    assert_eq!(candidates[1].display, "--color");
+    assert_eq!(candidates[1].end, End::Space);
+    assert_eq!(candidates[1].style, "1;34");
+    assert_eq!(
+        carapace::style("dim bg-bright-red color208 nonsense"),
+        "2;101;38;5;208"
+    );
+    assert!(carapace::candidates("").is_err());
+}
+
+#[test]
+fn files_get_the_colors_of_ls() {
+    let colors = LsColors::parse("di=01;34:ln=36:*.rs=33:*.tar.gz=31:ex=32:bad=\u{1b}[0m");
+    assert_eq!(colors.style("src", FileKind::Directory), "01;34");
+    assert_eq!(colors.style("main.rs", FileKind::Plain), "33");
+    assert_eq!(colors.style("a.tar.gz", FileKind::Plain), "31");
+    assert_eq!(colors.style("run", FileKind::Executable), "32");
+    assert_eq!(colors.style("notes", FileKind::Plain), "");
+    assert_eq!(colors.style("x", FileKind::Link), "36");
+}
+
+fn names(count: usize) -> Vec<Candidate> {
+    (0..count)
+        .map(|index| Candidate::new(format!("item{index:02}")))
+        .collect()
+}
+
+fn chosen(menu: &Menu) -> Option<&str> {
+    menu.chosen().map(|chosen| chosen.value.as_str())
+}
+
+#[test]
+fn a_menu_is_a_grid_that_one_moves_in() {
+    let mut menu = Menu::new(names(10));
+    let lines = menu.render(41, 10);
+    // Eight columns each: five in a line.
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("\u{1b}[7mitem00\u{1b}[0m"), "{lines:?}");
+    menu.next();
+    assert_eq!(chosen(&menu), Some("item01"));
+    menu.move_lines(1);
+    assert_eq!(chosen(&menu), Some("item06"));
+    menu.move_lines(1);
+    assert_eq!(chosen(&menu), Some("item01"));
+    menu.previous();
+    menu.previous();
+    assert_eq!(chosen(&menu), Some("item09"));
+}
+
+#[test]
+fn a_menu_is_narrowed_grouped_and_scrolled() {
+    let mut candidates = vec![
+        Candidate::new("checkout")
+            .described("Switch branches")
+            .tagged("main"),
+        Candidate::new("cherry")
+            .described("Find commits")
+            .tagged("other"),
+        Candidate::new("commit")
+            .described("Record changes")
+            .tagged("main"),
+    ];
+    candidates.extend(names(30).into_iter().map(|name| name.tagged("other")));
+    let mut menu = Menu::new(candidates);
+    let lines = menu.render(60, 6);
+    assert_eq!(lines.len(), 6);
+    assert!(lines[0].contains("main"), "{lines:?}");
+    assert!(lines[1].contains("checkout") && lines[1].contains("Switch branches"));
+    assert!(
+        lines[2].contains("commit"),
+        "groups stay together: {lines:?}"
+    );
+    assert!(lines[5].contains("1/33"));
+    for _ in 0..20 {
+        menu.next();
+    }
+    let lines = menu.render(60, 6);
+    assert!(
+        lines.iter().any(|line| line.contains("\u{1b}[7mitem17")),
+        "{lines:?}"
+    );
+    menu.set_filter("chr");
+    assert_eq!(menu.len(), 1);
+    assert_eq!(chosen(&menu), Some("cherry"));
+    menu.set_filter("zzz");
+    assert!(menu.is_empty());
+    assert_eq!(menu.chosen(), None);
+    menu.next();
+    menu.move_lines(1);
+}
+
+proptest! {
+    #[test]
+    fn any_line_is_taken_apart(line in "[ a-z$'\"\\\\;|&(){}<>=:~`\u{3042}-]{0,30}") {
+        let parsed = parse(&line);
+        prop_assert!(parsed.start <= line.len());
+        prop_assert!(line.is_char_boundary(parsed.start));
+        prop_assert!(parsed.words_start <= line.len());
+        let words = split(&line, BREAKS);
+        prop_assert!(!words.words.is_empty());
+        prop_assert!(line.is_char_boundary(words.start));
+        let _ = dequote(&line);
+    }
+
+    #[test]
+    fn a_quoted_word_reads_as_itself(word in "[ -~\u{3042}]{1,12}") {
+        let quoted = quote(&word, Tilde::Literal);
+        let line = format!("echo {quoted}");
+        let parsed = parse(&line);
+        prop_assert_eq!(parsed.current, word.clone());
+        prop_assert_eq!(dequote(&quoted), word);
+    }
+
+    #[test]
+    fn a_menu_never_draws_wider_than_the_terminal(
+        displays in prop::collection::vec("[a-z\u{3042}\u{1b}]{0,30}", 0..40),
+        described in any::<bool>(),
+        columns in 1_usize..100,
+        height in 0_usize..12,
+        moves in prop::collection::vec(0_u8..4, 0..20),
+        filter in "[a-z]{0,2}",
+    ) {
+        let candidates = displays.iter().enumerate().map(|(index, display)| {
+            let candidate = Candidate::new(display.clone()).tagged(if index % 3 == 0 { "a" } else { "" });
+            if described { candidate.described("what it is, at some length") } else { candidate }
+        });
+        let mut menu = Menu::new(candidates.collect());
+        menu.set_filter(&filter);
+        for step in moves {
+            match step {
+                0 => menu.next(),
+                1 => menu.previous(),
+                2 => menu.move_lines(1),
+                _ => menu.move_lines(-1),
+            }
+            let lines = menu.render(columns, height);
+            prop_assert!(lines.len() <= height.max(2) + 1);
+            for line in &lines {
+                prop_assert!(drawn_width(line) < columns.max(2), "{line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn any_text_is_json_or_an_error(text in "[\\[\\]{}\",:0-9a-z\\\\ u.-]{0,40}") {
+        let _ = json::parse(&text);
+    }
+}

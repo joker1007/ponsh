@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ponsh-complete = { path = "../ponsh-complete" }
 ponsh-expand = { path = "../ponsh-expand" }
 ponsh-history = { path = "../ponsh-history" }
 ponsh-line = { path = "../ponsh-line" }

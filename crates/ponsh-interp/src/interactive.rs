@@ -117,7 +117,7 @@ impl Shell {
     }
 
     /// The expansion of the one argument of the command `source`.
-    fn expand_argument(&mut self, source: &str) -> Option<String> {
+    pub(crate) fn expand_argument(&mut self, source: &str) -> Option<String> {
         let (chunk, script) = self.parse(source)?;
         let CommandKind::Simple(simple) = &script.items.first()?.list.first.first.kind else {
             return None;

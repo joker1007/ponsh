@@ -7,6 +7,7 @@ use std::{env, fs, io, thread};
 
 use ponsh_interp::Shell;
 
+mod complete;
 mod highlight;
 mod interactive;
 mod prompt;
@@ -28,6 +29,8 @@ struct Invocation {
     source: String,
     /// Whether the source is the argument of `-c`.
     command_string: bool,
+    /// Whether the source is the file that `name` names.
+    script: bool,
     args: Vec<Vec<u8>>,
     /// Whether commands are read from the terminal, and with which startup.
     interactive: Option<Startup>,
@@ -56,6 +59,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
             name: shell_name,
             source: String::new(),
             command_string: false,
+            script: false,
             args: Vec::new(),
             interactive: Some(startup),
         }),
@@ -72,6 +76,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
                 name: args.next().unwrap_or(shell_name),
                 source,
                 command_string: true,
+                script: false,
                 args: args.collect(),
                 interactive: None,
             })
@@ -89,6 +94,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
                 name: script,
                 source,
                 command_string: false,
+                script: true,
                 args: args.collect(),
                 interactive: None,
             })
@@ -100,6 +106,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
                 name: shell_name,
                 source,
                 command_string: false,
+                script: false,
                 args: Vec::new(),
                 interactive: None,
             })
@@ -116,11 +123,14 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
     if let Some(pipe) = ponsh_sys::signal_number("PIPE") {
         let _ = ponsh_sys::set_disposition(pipe, ponsh_sys::Disposition::Default);
     }
+    let script = invocation.script.then(|| invocation.name.clone());
     let mut shell = Shell::new(invocation.name, invocation.args);
     if let Some(startup) = invocation.interactive {
         interactive::run(&mut shell, startup);
     } else if invocation.command_string {
         shell.run_command_string(&invocation.source);
+    } else if let Some(script) = script {
+        shell.run_file(script, &invocation.source);
     } else {
         shell.run(&invocation.source);
     }

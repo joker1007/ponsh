@@ -4,6 +4,7 @@
 //! commands and builtins, and applies redirections.
 
 mod builtins;
+mod complete;
 mod escape;
 mod exec;
 mod expand;
@@ -17,5 +18,6 @@ mod test;
 mod util;
 mod vars;
 
+pub use complete::{Behavior, Origin, Programmed, Source};
 pub use interactive::CommandWord;
 pub use shell::Shell;

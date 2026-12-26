@@ -320,6 +320,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 name = "ponsh"
 version = "0.0.0"
 dependencies = [
+ "ponsh-complete",
  "ponsh-history",
  "ponsh-interp",
  "ponsh-line",
@@ -328,6 +329,14 @@ dependencies = [
  "ponsh-sys",
  "ponsh-testkit",
  "tempfile",
+]
+
+[[package]]
+name = "ponsh-complete"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "unicode-width",
 ]
 
 [[package]]
@@ -349,6 +358,7 @@ dependencies = [
 name = "ponsh-interp"
 version = "0.0.0"
 dependencies = [
+ "ponsh-complete",
  "ponsh-expand",
  "ponsh-history",
  "ponsh-line",
@@ -361,6 +371,7 @@ dependencies = [
 name = "ponsh-line"
 version = "0.0.0"
 dependencies = [
+ "ponsh-complete",
  "ponsh-sys",
  "proptest",
  "unicode-width",

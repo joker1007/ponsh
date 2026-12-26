@@ -898,7 +898,9 @@ impl Shell {
                     }
                     None => vec![Bytes::new()],
                 };
-                if pattern.is_empty() {
+                // An empty pattern matches where the text starts or ends, and nowhere else.
+                let anchored = matches!(scope, ReplaceScope::Prefix | ReplaceScope::Suffix);
+                if pattern.is_empty() && !anchored {
                     value
                 } else {
                     let pattern = Pattern::new(&pattern, self.match_options());

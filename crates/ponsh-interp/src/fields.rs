@@ -38,20 +38,57 @@ impl Field {
 
 impl Field {
     /// The field as an extended regular expression: quoted characters match themselves.
+    /// Outside a bracket expression they get a backslash; inside one, where a backslash
+    /// is a character like any other, they stand as they are.
     pub(crate) fn regex(&self) -> Bytes {
         let mut regex = Bytes::with_capacity(self.text.len() + 8);
-        let mut done = 0;
-        for &(start, end) in &self.quoted {
-            regex.extend_from_slice(&self.text[done..start]);
-            for &byte in &self.text[start..end] {
-                if b".[]{}()*+?^$|\\".contains(&byte) {
-                    regex.push(b'\\');
-                }
-                regex.push(byte);
+        let mut quoted = self.quoted.iter().copied().peekable();
+        // Where the bracket expression being read started its members, if one is open.
+        let mut bracket: Option<usize> = None;
+        let mut index = 0;
+        while index < self.text.len() {
+            while quoted.peek().is_some_and(|&(_, end)| end <= index) {
+                quoted.next();
             }
-            done = end;
+            let is_quoted = quoted.peek().is_some_and(|&(start, _)| start <= index);
+            let byte = self.text[index];
+            match bracket {
+                None if is_quoted => {
+                    if b".[]{}()*+?^$|\\".contains(&byte) {
+                        regex.push(b'\\');
+                    }
+                }
+                None if byte == b'\\' && index + 1 < self.text.len() => {
+                    regex.push(byte);
+                    index += 1;
+                    regex.push(self.text[index]);
+                    index += 1;
+                    continue;
+                }
+                None if byte == b'[' => {
+                    let negated = self.text.get(index + 1) == Some(&b'^');
+                    bracket = Some(index + 1 + usize::from(negated));
+                }
+                // A class such as [:alpha:] is passed over whole.
+                Some(_) if !is_quoted && byte == b'[' => {
+                    let rest = &self.text[index + 1..];
+                    let class = rest.first().filter(|kind| b":.=".contains(kind));
+                    let end = class.and_then(|&kind| {
+                        rest[1..].windows(2).position(|pair| pair == [kind, b']'])
+                    });
+                    if let Some(end) = end {
+                        regex.extend_from_slice(&self.text[index..index + end + 4]);
+                        index += end + 4;
+                        continue;
+                    }
+                }
+                // The first member may be the closing bracket itself.
+                Some(first) if !is_quoted && byte == b']' && index > first => bracket = None,
+                None | Some(_) => {}
+            }
+            regex.push(byte);
+            index += 1;
         }
-        regex.extend_from_slice(&self.text[done..]);
         regex
     }
 }

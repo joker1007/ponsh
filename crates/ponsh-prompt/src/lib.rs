@@ -78,7 +78,7 @@ pub fn request(program: &OsStr, part: Part, facts: &Facts<'_>) -> io::Result<Pen
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = command.spawn()?;
+    let mut child = ponsh_sys::with_default_signals(&mut command).spawn()?;
     let output = child
         .stdout
         .take()

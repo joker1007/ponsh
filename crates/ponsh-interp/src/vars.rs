@@ -89,6 +89,26 @@ impl Vars {
         self.table.remove(name).is_some()
     }
 
+    /// Unsets `name` the way the builtin does. A variable that a calling function made
+    /// local stops being local to it: the variable it hid is there again, and stays when
+    /// that function returns. One that the running function made local stays local.
+    pub(crate) fn unset(&mut self, name: &str) -> bool {
+        let existed = self.remove(name);
+        if self.is_local(name) {
+            // It is still declared, so that a new value does not leave the function.
+            self.table.insert(name.to_owned(), Var::default());
+        } else {
+            let hidden = self.scopes.iter_mut().rev().find_map(|hidden| {
+                let at = hidden.iter().rposition(|(hidden, _)| hidden == name)?;
+                Some(hidden.remove(at).1)
+            });
+            if let Some(Some(var)) = hidden {
+                self.table.insert(name.to_owned(), var);
+            }
+        }
+        existed
+    }
+
     /// A number that changes when `IFS` or `PATH` may have changed.
     pub(crate) fn watched_changes(&self) -> u64 {
         self.watched_changes

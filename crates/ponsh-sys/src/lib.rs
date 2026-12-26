@@ -478,6 +478,8 @@ const SIGNALS: &[(&str, c_int)] = &[
     ("PIPE", libc::SIGPIPE),
     ("ALRM", libc::SIGALRM),
     ("TERM", libc::SIGTERM),
+    #[cfg(target_os = "linux")]
+    ("STKFLT", libc::SIGSTKFLT),
     ("CHLD", libc::SIGCHLD),
     ("CONT", libc::SIGCONT),
     ("STOP", libc::SIGSTOP),
@@ -495,25 +497,38 @@ const SIGNALS: &[(&str, c_int)] = &[
     ("SYS", libc::SIGSYS),
 ];
 
+/// The realtime signals, named the way bash names them, from the first one a program may
+/// use on.
+const REALTIME: [&str; 31] = [
+    "RTMIN", "RTMIN+1", "RTMIN+2", "RTMIN+3", "RTMIN+4", "RTMIN+5", "RTMIN+6", "RTMIN+7",
+    "RTMIN+8", "RTMIN+9", "RTMIN+10", "RTMIN+11", "RTMIN+12", "RTMIN+13", "RTMIN+14", "RTMIN+15",
+    "RTMAX-14", "RTMAX-13", "RTMAX-12", "RTMAX-11", "RTMAX-10", "RTMAX-9", "RTMAX-8", "RTMAX-7",
+    "RTMAX-6", "RTMAX-5", "RTMAX-4", "RTMAX-3", "RTMAX-2", "RTMAX-1", "RTMAX",
+];
+
 /// The number of the signal named `name`, with or without the `SIG` prefix, in any case.
 #[must_use]
 pub fn signal_number(name: &str) -> Option<i32> {
     let name = name.to_ascii_uppercase();
     let name = name.strip_prefix("SIG").unwrap_or(&name);
-    let found = SIGNALS.iter().find(|(known, _)| *known == name);
-    found.map(|&(_, number)| number)
+    signals()
+        .find(|(known, _)| *known == name)
+        .map(|(_, number)| number)
 }
 
 /// The name of the signal `number`, without the `SIG` prefix.
 #[must_use]
 pub fn signal_name(number: i32) -> Option<&'static str> {
-    let found = SIGNALS.iter().find(|&&(_, known)| known == number);
-    found.map(|&(name, _)| name)
+    signals()
+        .find(|&(_, known)| known == number)
+        .map(|(name, _)| name)
 }
 
 /// The names and numbers of the signals a shell knows, in numeric order.
 pub fn signals() -> impl Iterator<Item = (&'static str, i32)> {
-    SIGNALS.iter().copied()
+    // The C library keeps the first realtime signals of the kernel for itself.
+    let realtime = REALTIME.iter().copied().zip(libc::SIGRTMIN()..);
+    SIGNALS.iter().copied().chain(realtime)
 }
 
 /// Processor time used, in user mode and in the kernel.
@@ -715,6 +730,40 @@ impl std::fmt::Debug for SignalMask {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SignalMask")
     }
+}
+
+/// Makes `command` start its program with no signal blocked and none ignored, whatever
+/// the shell itself does with them: a program that is started inherits both otherwise.
+pub fn with_default_signals(command: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::unix::process::CommandExt as _;
+
+    /// The signals a shell ignores or blocks for itself.
+    const SHELL_SIGNALS: [c_int; 8] = [
+        libc::SIGINT,
+        libc::SIGQUIT,
+        libc::SIGTERM,
+        libc::SIGTSTP,
+        libc::SIGTTIN,
+        libc::SIGTTOU,
+        libc::SIGCHLD,
+        libc::SIGPIPE,
+    ];
+    let reset = || {
+        // SAFETY: only functions that may be called between fork and exec are used. An
+        // all-zero sigset_t is a valid value for sigemptyset to overwrite.
+        unsafe {
+            for signal in SHELL_SIGNALS {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut());
+        }
+        Ok(())
+    };
+    // SAFETY: the closure runs in the child between fork and exec, and calls nothing but
+    // signal, sigemptyset and sigprocmask, which are safe to call there.
+    unsafe { command.pre_exec(reset) }
 }
 
 /// Blocks every signal in the calling thread, so that the process's other threads get them,

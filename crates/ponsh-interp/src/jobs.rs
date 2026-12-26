@@ -478,6 +478,11 @@ impl Shell {
     pub fn set_interactive(&mut self) {
         self.interactive = true;
         self.traps_armed = true;
+        // A person uses aliases; a script has to ask for them.
+        self.shopts.expand_aliases = true;
+        if self.lookup("COMP_WORDBREAKS").is_none() {
+            self.set("COMP_WORDBREAKS", b" \t\n\"'><=;|&(:".to_vec());
+        }
         self.terminal = open_terminal();
         if let Some(terminal) = self.terminal {
             // A shell that was started in the background waits here until it is brought to

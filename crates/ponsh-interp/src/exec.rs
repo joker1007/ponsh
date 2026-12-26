@@ -9,6 +9,7 @@ use ponsh_pattern::Pattern;
 use ponsh_syntax::ast::{
     AndOr, AndOrList, Arg, AssignValue, Assignment, CaseTerminator, Command, CommandKind, ListItem,
     Pipe, Pipeline, ProcessDirection, RedirectOp, RedirectTarget, SimpleCommand, TimeFormat,
+    WordPartKind,
 };
 use ponsh_syntax::{ParseOptions, Script};
 use ponsh_sys::{Fd, Fork, Who};
@@ -43,6 +44,30 @@ pub(crate) enum Rhs {
     Scalar(Bytes),
     /// The elements of an array literal, each with its key if it was written `[key]=value`.
     Array(Vec<(Option<Bytes>, Bytes)>),
+}
+
+/// A command in which aliases were replaced by what they stand for.
+#[derive(Debug, Default)]
+pub(crate) struct AliasExpansion {
+    /// The source of the command after the replacement.
+    text: String,
+    /// Where in it the replacements are.
+    ranges: Vec<std::ops::Range<usize>>,
+    /// The aliases that were replaced, with those that led to them.
+    names: Vec<String>,
+    /// The line the command is on.
+    line: i64,
+}
+
+impl AliasExpansion {
+    /// How many lines come before the first line of `source`, if it is this command.
+    pub(crate) fn lines_before(&self, source: &str) -> i64 {
+        if self.text == source {
+            self.line - 1
+        } else {
+            0
+        }
+    }
 }
 
 impl Shell {
@@ -119,6 +144,12 @@ impl Shell {
         // Whatever stopped the script, its status is the shell's.
         let _ = self.run_lines(source, true);
         self.status
+    }
+
+    /// Runs `source`, the contents of the script `path`, and returns the exit status.
+    pub fn run_file(&mut self, path: Vec<u8>, source: &str) -> i32 {
+        self.sources.push(path);
+        self.run(source)
     }
 
     /// Runs `source` as the argument of `-c` and returns the exit status.
@@ -631,6 +662,7 @@ impl Shell {
                     name: name.clone(),
                     chunk: chunk.clone(),
                     body: (*definition.body).clone(),
+                    file: self.sources.last().cloned().unwrap_or_default(),
                 };
                 self.functions.insert(name, Rc::new(function));
                 self.status = 0;
@@ -756,7 +788,100 @@ impl Shell {
         } else {
             Spawn::Fork
         };
+        if self.shopts.expand_aliases
+            && !self.aliases.is_empty()
+            && let Some(mut expansion) = self.aliased(chunk, command, simple)
+        {
+            expansion.line = self.line_number();
+            // The commands of an alias are read in its place.
+            let source = expansion.text.clone();
+            self.expanding.push(expansion);
+            let result = self.run_text(&source);
+            self.expanding.pop();
+            return result;
+        }
         self.run_simple_inner(chunk, command, simple, spawn)
+    }
+
+    /// The source of `command` with what its aliases stand for in their place; `None` if
+    /// its first word is no alias. After an alias that ends in a blank, the next word is
+    /// looked at too.
+    fn aliased(
+        &self,
+        chunk: &Chunk,
+        command: &Command,
+        simple: &SimpleCommand,
+    ) -> Option<AliasExpansion> {
+        let source: &str = &chunk.source;
+        // In what an alias stands for, its name is the command of that name.
+        let around = self
+            .expanding
+            .iter()
+            .rev()
+            .find(|around| around.text == source);
+        let mut expansion = AliasExpansion::default();
+        let mut copied = command.span.start as usize;
+        for arg in &simple.args {
+            let Arg::Word(word) = arg else {
+                break;
+            };
+            let [part] = word.parts.as_slice() else {
+                break;
+            };
+            let name = &source[word.span.range()];
+            let inside = around.filter(|around| {
+                let start = word.span.start as usize;
+                around.ranges.iter().any(|range| range.contains(&start))
+            });
+            let known = |seen: &String| seen == name;
+            let barred = inside.is_some_and(|around| around.names.iter().any(known));
+            if !matches!(part.kind, WordPartKind::Literal) || barred {
+                break;
+            }
+            if expansion.names.iter().any(known) {
+                break;
+            }
+            let Some(value) = self.aliases.get(name) else {
+                break;
+            };
+            let value = lossy(value);
+            expansion
+                .text
+                .push_str(&source[copied..word.span.start as usize]);
+            let start = expansion.text.len();
+            expansion.text.push_str(&value);
+            expansion.ranges.push(start..expansion.text.len());
+            copied = word.span.end as usize;
+            expansion.names.push(name.to_owned());
+            if let Some(around) = inside {
+                expansion.names.extend(around.names.iter().cloned());
+            }
+            if !value.ends_with([' ', '\t']) {
+                break;
+            }
+        }
+        if expansion.names.is_empty() {
+            return None;
+        }
+        expansion
+            .text
+            .push_str(&source[copied..command.span.end as usize]);
+        // The text of a here-document is not part of the command's own text.
+        for redirect in &command.redirects {
+            let RedirectTarget::HereDoc(index) = redirect.target else {
+                continue;
+            };
+            let Some(document) = chunk.heredocs.get(index) else {
+                continue;
+            };
+            let body = document.body.span.start as usize..document.terminator.end as usize;
+            expansion.text.push('\n');
+            expansion
+                .text
+                .push_str(source.get(body).unwrap_or_default());
+            expansion.text.push('\n');
+        }
+        Some(expansion)
     }
 
     fn run_simple_inner(
@@ -1025,6 +1150,15 @@ impl Shell {
                 Ok(output)
             }
         }
+    }
+
+    /// What the commands of `source` write to standard output, without the line breaks at
+    /// its end.
+    pub(crate) fn capture(&mut self, source: &str) -> Exec<Bytes> {
+        let Some((chunk, script)) = self.parse(source) else {
+            return Ok(Bytes::new());
+        };
+        self.command_subst(&chunk, &script.items)
     }
 
     /// The contents of the file for `$(< file)`, if `list` has that form.

@@ -50,6 +50,8 @@ pub(crate) struct Function {
     pub(crate) name: Bytes,
     pub(crate) chunk: Chunk,
     pub(crate) body: Command,
+    /// The file it was defined in, if it was read from one.
+    pub(crate) file: Bytes,
 }
 
 /// The options of `set`.
@@ -107,6 +109,8 @@ pub struct Shell {
     pub(crate) vars: Vars,
     pub(crate) functions: FastMap<Bytes, Rc<Function>>,
     pub(crate) aliases: BTreeMap<String, Bytes>,
+    /// The commands of aliases that are being run.
+    pub(crate) expanding: Vec<crate::exec::AliasExpansion>,
     /// `$1` and up.
     pub(crate) positional: Vec<Bytes>,
     /// `$0`.
@@ -138,6 +142,14 @@ pub struct Shell {
     pub(crate) history: Option<ponsh_history::History>,
     /// What the line editor is set up with.
     pub(crate) line: crate::line::Line,
+    /// What `complete` has set up.
+    pub(crate) completions: crate::complete::Completions,
+    /// The files being read by `.`, innermost last.
+    pub(crate) sources: Vec<Bytes>,
+    /// The options of `set -o` that are kept and have no effect.
+    pub(crate) other_options: BTreeMap<&'static str, bool>,
+    /// The options of `shopt` that are kept and have no effect.
+    pub(crate) other_shopts: BTreeMap<&'static str, bool>,
     /// The commands that run in the background or are stopped.
     pub(crate) jobs: Jobs,
     /// Whether a person types the commands; see [`Shell::set_interactive`].
@@ -201,6 +213,7 @@ impl Shell {
             vars,
             functions: FastMap::default(),
             aliases: BTreeMap::new(),
+            expanding: Vec::new(),
             positional: args,
             name,
             status: 0,
@@ -223,6 +236,10 @@ impl Shell {
             group: 0,
             original_group: None,
             line: crate::line::Line::default(),
+            completions: crate::complete::Completions::default(),
+            sources: Vec::new(),
+            other_options: crate::builtins::OTHER_SET_OPTIONS.iter().copied().collect(),
+            other_shopts: crate::builtins::OTHER_SHOPTS.iter().copied().collect(),
             modes: None,
             replace_next: false,
             finished: Vec::new(),
@@ -252,6 +269,14 @@ impl Shell {
         };
         set(self, "IFS", b" \t\n".to_vec());
         set(self, "OPTIND", b"1".to_vec());
+        let arch = std::env::consts::ARCH;
+        let system = match std::env::consts::OS {
+            "linux" => "linux-gnu",
+            other => other,
+        };
+        set(self, "HOSTTYPE", arch.as_bytes().to_vec());
+        set(self, "OSTYPE", system.as_bytes().to_vec());
+        set(self, "MACHTYPE", format!("{arch}-pc-{system}").into_bytes());
         set(self, "PPID", int_bytes(i64::from(ponsh_sys::parent_pid())));
         let (uid, euid) = ponsh_sys::user_ids();
         set(self, "UID", int_bytes(i64::from(uid)));
@@ -377,6 +402,11 @@ impl Shell {
                     .map(|function| Cow::Borrowed(function.name.as_slice()));
             }
             "PIPESTATUS" => i64::from(self.pipestatus.first().copied().unwrap_or(self.status)),
+            "SHELLOPTS" => return Some(Cow::Owned(self.shell_options().into_bytes())),
+            "BASH_SOURCE" => {
+                let files = self.dynamic_array(name)?;
+                return files.into_iter().next().map(Cow::Owned);
+            }
             _ => {
                 let name = self.resolve(name);
                 let var = self.vars.get(&name)?;
@@ -386,14 +416,19 @@ impl Shell {
         Some(Cow::Owned(int_bytes(dynamic)))
     }
 
-    fn line_number(&self) -> i64 {
+    pub(crate) fn line_number(&self) -> i64 {
         let Some((source, offset)) = &self.position else {
             return 0;
         };
         let before = &source.as_bytes()[..(*offset as usize).min(source.len())];
         // One line more than there are line breaks before the position.
         let lines = before.split(|&byte| byte == b'\n').count();
-        i64::try_from(lines).unwrap_or(i64::MAX)
+        // What an alias stands for is read on the line the alias is on.
+        let alias = self.expanding.last();
+        let before = alias.map_or(0, |alias| alias.lines_before(source));
+        i64::try_from(lines)
+            .unwrap_or(i64::MAX)
+            .saturating_add(before)
     }
 
     /// The elements of `name` in order: the values of an array, or the one value of a scalar.
@@ -422,6 +457,15 @@ impl Shell {
                     names.push(b"main".to_vec());
                 }
                 Some(names)
+            }
+            "BASH_SOURCE" => {
+                // The files the running functions were defined in, then the files being
+                // read.
+                let functions = self.call_stack.iter().rev();
+                let mut files: Vec<Bytes> =
+                    functions.map(|function| function.file.clone()).collect();
+                files.extend(self.sources.iter().rev().cloned());
+                Some(files)
             }
             "PIPESTATUS" if self.pipestatus.is_empty() => {
                 Some(vec![int_bytes(i64::from(self.status))])
@@ -641,11 +685,11 @@ impl Shell {
             return Err(format!("{name}: cannot unset: readonly variable"));
         }
         let Some(subscript) = subscript else {
-            self.vars.remove(name);
+            self.vars.unset(name);
             return Ok(());
         };
         if matches!(subscript, b"@" | b"*") {
-            self.vars.remove(name);
+            self.vars.unset(name);
             return Ok(());
         }
         let key = self.key(name, subscript)?;
@@ -657,7 +701,7 @@ impl Shell {
                 elements.remove(&key);
             }
             (Some(Value::Scalar(_)), Key::Index(0)) => {
-                self.vars.remove(name);
+                self.vars.unset(name);
             }
             _ => {}
         }

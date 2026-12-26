@@ -1,0 +1,15 @@
+[package]
+name = "ponsh-complete"
+version = "0.0.0"
+description = "Completion for the ponsh shell: candidates, matching, the words of a line, and the menu"
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+unicode-width = { version = "0.2.3", default-features = false }
+
+[dev-dependencies]
+proptest = "1.11.0"

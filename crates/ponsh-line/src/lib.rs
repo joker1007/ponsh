@@ -17,6 +17,8 @@ use std::fmt::Write as _;
 use std::io;
 use std::time::Duration;
 
+use ponsh_complete::menu::{Menu, drawn_width};
+use ponsh_complete::{Candidate, Completion, End, common_prefix};
 use ponsh_sys::{Fd, TerminalModes};
 
 use buffer::Buffer;
@@ -105,6 +107,14 @@ pub trait Context {
     fn has_widget(&self, name: &str) -> bool {
         let _ = name;
         false
+    }
+
+    /// What the word that ends `before`, the text before the cursor, can become. The
+    /// terminal is in the modes that programs expect while this runs, so that a key can
+    /// interrupt it.
+    fn complete(&mut self, before: &str) -> Option<Completion> {
+        let _ = before;
+        None
     }
 
     /// Runs the widget `name`, which the editor does not have itself, on `buffer`. The
@@ -218,7 +228,27 @@ pub struct Editor {
     hops: usize,
     /// How many widgets of the shell are running inside each other.
     depth: usize,
+    /// The lines of the menu of a completion, while one is open.
+    menu: Vec<String>,
 }
+
+/// How a menu was left.
+enum Chosen {
+    /// With a candidate or without one; the line goes on.
+    Closed,
+    /// With a directory, whose files are to be completed next.
+    Into,
+    /// By a key that does something else.
+    Widget(String),
+    /// The input has ended.
+    End,
+}
+
+/// How many directories a menu can be followed into before it is opened by a key again.
+const MAX_FOLLOWS: usize = 64;
+
+/// The most lines a menu takes, and the least.
+const MENU_LINES: (usize, usize) = (3, 16);
 
 /// How many texts bound to keys may lead to each other before they are taken for a circle.
 const MAX_HOPS: usize = 20;
@@ -303,6 +333,7 @@ impl Editor {
             prompt_drawn: false,
             hops: 0,
             depth: 0,
+            menu: Vec::new(),
         }
     }
 
@@ -718,6 +749,12 @@ impl Editor {
                     .insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
             }
             "insert-last-word" => self.insert_last_word(context),
+            "expand-or-complete"
+            | "complete-word"
+            | "menu-complete"
+            | "menu-expand-or-complete"
+            | "reverse-menu-complete"
+            | "list-choices" => return self.complete(context, modes),
             _ => {
                 if !widgets::edit(&mut self.buffer, name) {
                     return self.custom(name, context, modes);
@@ -725,6 +762,132 @@ impl Editor {
             }
         }
         Ok(Step::Continue)
+    }
+
+    /// Puts `candidate` in the place of the word that `completion` is for.
+    fn put(&mut self, completion: &Completion, candidate: &Candidate) {
+        let written = completion.written(&candidate.value);
+        self.buffer
+            .replace_before_cursor(completion.start, &written);
+        let cursor = self.buffer.cursor();
+        let spaced = self.buffer.text()[cursor..].starts_with([' ', '\t']);
+        if candidate.end == End::Space && !spaced {
+            self.buffer.insert(" ");
+        }
+    }
+
+    /// Completes the word before the cursor: with the one candidate if there is just one,
+    /// else as far as all candidates agree, and with the one chosen from a menu.
+    fn complete(
+        &mut self,
+        context: &mut dyn Context,
+        (cooked, editing): (&TerminalModes, &TerminalModes),
+    ) -> io::Result<Step> {
+        for _ in 0..MAX_FOLLOWS {
+            let before = self.buffer.text()[..self.buffer.cursor()].to_owned();
+            ponsh_sys::set_terminal_modes(self.input, cooked)?;
+            let completion = context.complete(&before);
+            ponsh_sys::set_terminal_modes(self.input, editing)?;
+            let Some(completion) = completion else {
+                break;
+            };
+            if completion.start > before.len() || !before.is_char_boundary(completion.start) {
+                break;
+            }
+            match completion.candidates.as_slice() {
+                [] => break,
+                [only] => {
+                    self.put(&completion, only);
+                    break;
+                }
+                _ => {}
+            }
+            let typed = &before[completion.start..];
+            let values = completion
+                .candidates
+                .iter()
+                .map(|candidate| candidate.value.as_str());
+            let common = completion.written(common_prefix(values));
+            // What was typed is only made longer, never into something else.
+            let grows = common.len() > typed.len()
+                && common.is_char_boundary(typed.len())
+                && common[..typed.len()].eq_ignore_ascii_case(typed);
+            if grows {
+                self.buffer.replace_before_cursor(completion.start, &common);
+            }
+            let chosen = self.choose(&completion, context)?;
+            self.menu.clear();
+            match chosen {
+                Chosen::Closed => break,
+                Chosen::Into => {}
+                Chosen::Widget(name) => return self.widget(&name, context, (cooked, editing)),
+                Chosen::End => return Ok(Step::Done(Outcome::Eof)),
+            }
+        }
+        Ok(Step::Continue)
+    }
+
+    /// Shows the candidates of `completion` in a menu until one is taken or the menu is
+    /// left. What is typed narrows the menu.
+    fn choose(&mut self, completion: &Completion, context: &mut dyn Context) -> io::Result<Chosen> {
+        let mut menu = Menu::new(completion.candidates.clone());
+        let mut filter = String::new();
+        loop {
+            let (columns, rows) = ponsh_sys::terminal_size(self.output)
+                .map_or((DEFAULT_COLUMNS, 24), |(columns, rows)| {
+                    (usize::from(columns), usize::from(rows))
+                });
+            self.menu = menu.render(columns, (rows / 2).clamp(MENU_LINES.0, MENU_LINES.1));
+            self.suggestion.clear();
+            self.draw(context)?;
+            let name = match self.next_input(context)? {
+                Input::Insert('/')
+                    if menu
+                        .chosen()
+                        .is_some_and(|chosen| chosen.value.ends_with('/')) =>
+                {
+                    if let Some(chosen) = menu.chosen() {
+                        self.put(completion, chosen);
+                    }
+                    return Ok(Chosen::Into);
+                }
+                Input::Insert(character) => {
+                    filter.push(character);
+                    menu.set_filter(&filter);
+                    continue;
+                }
+                Input::Widget(name) => name,
+                Input::Signal => {
+                    self.prompt_drawn = false;
+                    continue;
+                }
+                Input::End => return Ok(Chosen::End),
+            };
+            match name.as_str() {
+                "expand-or-complete" | "complete-word" | "menu-complete" | "forward-char" => {
+                    menu.next();
+                }
+                "reverse-menu-complete" | "backward-char" => menu.previous(),
+                "down-line-or-beginning-search" | "down-line-or-history" | "down-history" => {
+                    menu.move_lines(1);
+                }
+                "up-line-or-beginning-search" | "up-line-or-history" | "up-history" => {
+                    menu.move_lines(-1);
+                }
+                "backward-delete-char" if !filter.is_empty() => {
+                    filter.pop();
+                    menu.set_filter(&filter);
+                }
+                "accept-line" | "magic-space" => {
+                    if let Some(chosen) = menu.chosen() {
+                        self.put(completion, chosen);
+                    }
+                    return Ok(Chosen::Closed);
+                }
+                "send-break" | "backward-delete-char" => return Ok(Chosen::Closed),
+                _ => return Ok(Chosen::Widget(name)),
+            }
+        }
     }
 
     /// Runs a widget of the shell, with the terminal as programs expect it.
@@ -1056,6 +1219,12 @@ impl Editor {
             for character in message.chars() {
                 put(&mut out, &mut position, character);
             }
+        }
+        for line in &self.menu {
+            // Each line is narrower than the screen and carries its own colors.
+            put(&mut out, &mut position, '\n');
+            out.push_str(line);
+            position.col = drawn_width(line).min(columns.saturating_sub(1));
         }
         if position.col >= columns {
             // The terminal has not moved on from the full row yet.

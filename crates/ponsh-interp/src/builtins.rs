@@ -12,7 +12,9 @@ use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int}
 use crate::vars::{Value, Var};
 use std::fmt::Write as _;
 
+mod complete;
 mod dirs;
+mod help;
 mod history;
 mod jobs;
 mod line;
@@ -51,6 +53,10 @@ pub(crate) fn find(name: &[u8]) -> Option<Builtin> {
         b"wait" => jobs::wait,
         b"jobs" => jobs::jobs,
         b"history" => history::history,
+        b"complete" => complete::complete,
+        b"compgen" => complete::compgen,
+        b"compopt" => complete::compopt,
+        b"completer" => complete::completer,
         b"bindkey" => line::bindkey,
         b"zle" => line::zle,
         b"bind" => line::bind,
@@ -70,10 +76,153 @@ pub(crate) fn find(name: &[u8]) -> Option<Builtin> {
         b"alias" => alias,
         b"unalias" => unalias,
         b"hash" => hash,
+        b"help" => help::help,
         b"kill" => kill,
         b"times" => times,
         _ => return None,
     })
+}
+
+/// The names of the builtins, in order.
+pub(crate) const NAMES: &[&str] = &[
+    ".",
+    ":",
+    "[",
+    "abbr",
+    "add-zsh-hook",
+    "alias",
+    "bg",
+    "bind",
+    "bindkey",
+    "break",
+    "builtin",
+    "cd",
+    "command",
+    "compgen",
+    "complete",
+    "completer",
+    "compopt",
+    "continue",
+    "dirs",
+    "disown",
+    "echo",
+    "eval",
+    "exec",
+    "exit",
+    "false",
+    "fg",
+    "getopts",
+    "hash",
+    "help",
+    "history",
+    "hook",
+    "jobs",
+    "kill",
+    "let",
+    "mapfile",
+    "popd",
+    "printf",
+    "pushd",
+    "pwd",
+    "read",
+    "readarray",
+    "return",
+    "set",
+    "shift",
+    "shopt",
+    "source",
+    "test",
+    "times",
+    "trap",
+    "true",
+    "type",
+    "umask",
+    "unalias",
+    "unset",
+    "wait",
+    "zle",
+    "declare",
+    "export",
+    "local",
+    "readonly",
+    "typeset",
+];
+
+/// The reserved words.
+pub(crate) const KEYWORDS: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do",
+    "done", "in", "function", "time", "{", "}", "!", "[[", "]]", "coproc",
+];
+
+/// The options of `shopt` that bash has and that are kept without effect, with what they
+/// start as.
+pub(crate) const OTHER_SHOPTS: &[(&str, bool)] = &[
+    ("array_expand_once", false),
+    ("assoc_expand_once", false),
+    ("bash_source_fullpath", false),
+    ("compat31", false),
+    ("compat32", false),
+    ("compat40", false),
+    ("compat41", false),
+    ("compat42", false),
+    ("compat43", false),
+    ("compat44", false),
+    ("noexpand_translation", false),
+    ("autocd", false),
+    ("cdable_vars", false),
+    ("cdspell", false),
+    ("checkhash", false),
+    ("checkjobs", false),
+    ("checkwinsize", true),
+    ("cmdhist", true),
+    ("complete_fullquote", true),
+    ("direxpand", false),
+    ("dirspell", false),
+    ("execfail", false),
+    ("extdebug", false),
+    ("extquote", true),
+    ("force_fignore", true),
+    ("globasciiranges", true),
+    ("globskipdots", true),
+    ("gnu_errfmt", false),
+    ("histappend", false),
+    ("histreedit", false),
+    ("histverify", false),
+    ("hostcomplete", true),
+    ("huponexit", false),
+    ("interactive_comments", true),
+    ("lithist", false),
+    ("localvar_inherit", false),
+    ("localvar_unset", false),
+    ("login_shell", false),
+    ("mailwarn", false),
+    ("no_empty_cmd_completion", false),
+    ("patsub_replacement", true),
+    ("progcomp", true),
+    ("progcomp_alias", false),
+    ("promptvars", true),
+    ("restricted_shell", false),
+    ("shift_verbose", false),
+    ("sourcepath", true),
+    ("varredir_close", false),
+    ("xpg_echo", false),
+];
+
+/// The names of the options of `set -o`.
+pub(crate) fn set_option_names() -> Vec<&'static str> {
+    let acting = SET_OPTIONS.iter().map(|(name, _)| *name);
+    let others = OTHER_SET_OPTIONS.iter().map(|(name, _)| *name);
+    let mut names: Vec<&str> = acting.chain(others).collect();
+    names.sort_unstable();
+    names
+}
+
+/// The names of the options of `shopt`.
+pub(crate) fn shopt_names() -> Vec<&'static str> {
+    let others = OTHER_SHOPTS.iter().map(|(name, _)| *name);
+    let mut names: Vec<&str> = SHOPT_OPTIONS.iter().copied().chain(others).collect();
+    names.sort_unstable();
+    names
 }
 
 /// Returns whether `name` is a builtin whose arguments may be assignments.
@@ -86,31 +235,7 @@ pub(crate) fn is_declaration(name: &[u8]) -> bool {
 
 /// Returns whether `name` is a reserved word.
 fn is_keyword(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"if"
-            | b"then"
-            | b"else"
-            | b"elif"
-            | b"fi"
-            | b"case"
-            | b"esac"
-            | b"for"
-            | b"select"
-            | b"while"
-            | b"until"
-            | b"do"
-            | b"done"
-            | b"in"
-            | b"function"
-            | b"time"
-            | b"{"
-            | b"}"
-            | b"!"
-            | b"[["
-            | b"]]"
-            | b"coproc"
-    )
+    KEYWORDS.iter().any(|keyword| keyword.as_bytes() == name)
 }
 
 /// Writes `text` to standard output and returns the exit status of the builtin.
@@ -271,8 +396,29 @@ impl Shell {
             "pipefail" => &mut options.pipefail,
             "verbose" => &mut options.verbose,
             "xtrace" => &mut options.xtrace,
-            _ => return None,
+            _ => return self.other_options.get_mut(name),
         })
+    }
+
+    /// The value of `SHELLOPTS`: the options of `set -o` that are on, in order.
+    pub(crate) fn shell_options(&self) -> String {
+        let options = &self.options;
+        let acting = [
+            ("allexport", options.allexport),
+            ("errexit", options.errexit),
+            ("noclobber", options.noclobber),
+            ("monitor", options.monitor),
+            ("noglob", options.noglob),
+            ("nounset", options.nounset),
+            ("pipefail", options.pipefail),
+            ("verbose", options.verbose),
+            ("xtrace", options.xtrace),
+        ];
+        let others = self.other_options.iter().map(|(name, on)| (*name, *on));
+        let on = acting.into_iter().chain(others).filter(|(_, on)| *on);
+        let mut names: Vec<&str> = on.map(|(name, _)| name).collect();
+        names.sort_unstable();
+        names.join(":")
     }
 
     /// The option of `shopt` spelled `name`.
@@ -289,7 +435,7 @@ impl Shell {
             "expand_aliases" => &mut options.expand_aliases,
             "lastpipe" => &mut options.lastpipe,
             "inherit_errexit" => &mut options.inherit_errexit,
-            _ => return None,
+            _ => return self.other_shopts.get_mut(name),
         })
     }
 }
@@ -307,25 +453,26 @@ const SET_OPTIONS: &[(&str, Option<u8>)] = &[
     ("xtrace", Some(b'x')),
 ];
 
-/// Options of `set` that bash has and that are accepted without effect.
-const IGNORED_SET_OPTIONS: &[&str] = &[
-    "braceexpand",
-    "emacs",
-    "vi",
-    "hashall",
-    "histexpand",
-    "history",
-    "ignoreeof",
-    "interactive-comments",
-    "notify",
-    "posix",
-    "physical",
-    "privileged",
-    "keyword",
-    "onecmd",
-    "noexec",
-    "errtrace",
-    "functrace",
+/// Options of `set` that bash has and that are kept without effect, with how they start.
+pub(crate) const OTHER_SET_OPTIONS: &[(&str, bool)] = &[
+    ("braceexpand", true),
+    ("emacs", false),
+    ("errtrace", false),
+    ("functrace", false),
+    ("hashall", true),
+    ("histexpand", false),
+    ("history", false),
+    ("ignoreeof", false),
+    ("interactive-comments", true),
+    ("keyword", false),
+    ("noexec", false),
+    ("nolog", false),
+    ("notify", false),
+    ("onecmd", false),
+    ("physical", false),
+    ("posix", false),
+    ("privileged", false),
+    ("vi", false),
 ];
 
 const SHOPT_OPTIONS: &[&str] = &[
@@ -402,7 +549,7 @@ fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             if flag == b'o' {
                 let Some(name) = args.get(index) else {
                     let mut listing = String::new();
-                    for (name, _) in SET_OPTIONS {
+                    for name in set_option_names() {
                         let on = shell.option_by_name(name).is_some_and(|option| *option);
                         if enable {
                             let _ =
@@ -417,7 +564,6 @@ fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 let name = lossy(name).into_owned();
                 match shell.option_by_name(&name) {
                     Some(option) => *option = enable,
-                    None if IGNORED_SET_OPTIONS.contains(&name.as_str()) => {}
                     None => return usage(shell, args, &format!("{name}: invalid option name")),
                 }
                 continue;
@@ -466,15 +612,9 @@ fn shopt(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         .map(|name| lossy(name).into_owned())
         .collect();
     let all: Vec<String> = if set_options {
-        SET_OPTIONS
-            .iter()
-            .map(|(name, _)| (*name).to_owned())
-            .collect()
+        set_option_names().into_iter().map(str::to_owned).collect()
     } else {
-        SHOPT_OPTIONS
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect()
+        shopt_names().into_iter().map(str::to_owned).collect()
     };
     let listed = names.is_empty();
     let mut status = 0;
@@ -501,7 +641,10 @@ fn shopt(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 }
                 let _ = match (reusable, set_options, *option) {
                     (false, _, on) => {
-                        writeln!(listing, "{name:<20}\t{}", if on { "on" } else { "off" })
+                        // bash lists all of the options of `set -o` the way `set -o` does.
+                        let width = if set_options && listed { 15 } else { 20 };
+                        let state = if on { "on" } else { "off" };
+                        writeln!(listing, "{name:<width$}\t{state}")
                     }
                     (true, false, on) => {
                         writeln!(listing, "shopt -{} {name}", if on { 's' } else { 'u' })
@@ -613,8 +756,10 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let saved = (operands.len() > 1)
         .then(|| std::mem::replace(&mut shell.positional, operands[1..].to_vec()));
     shell.source_depth += 1;
+    shell.sources.push(path.unwrap_or_default());
     shell.status = 0;
     let result = shell.run_text(&lossy(&text));
+    shell.sources.pop();
     shell.source_depth -= 1;
     if let Some(saved) = saved {
         shell.positional = saved;
@@ -1189,6 +1334,52 @@ fn hash(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     Ok(status)
 }
 
+/// `kill -l`: every signal with its number, or the names of the numbers and the numbers
+/// of the names in `wanted`. A number above 128 is read as the exit status of a command
+/// that a signal ended.
+fn list_signals(shell: &Shell, wanted: &[Bytes]) -> i32 {
+    use std::fmt::Write as _;
+
+    /// How many signals `kill -l` puts on a line.
+    const PER_LINE: usize = 5;
+    let mut out = String::new();
+    let mut status = 0;
+    if wanted.is_empty() {
+        for (index, (name, number)) in ponsh_sys::signals().enumerate() {
+            let end = if (index + 1) % PER_LINE == 0 {
+                '\n'
+            } else {
+                '\t'
+            };
+            let _ = write!(out, "{number:2}) SIG{name}{end}");
+        }
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    for spec in wanted {
+        let spec = lossy(spec);
+        let found = match spec.parse::<i32>() {
+            Ok(0) => Some("EXIT".to_owned()),
+            Ok(number) => {
+                let number = if number > 128 { number - 128 } else { number };
+                ponsh_sys::signal_name(number).map(str::to_owned)
+            }
+            Err(_) if spec.eq_ignore_ascii_case("EXIT") => Some("0".to_owned()),
+            Err(_) => ponsh_sys::signal_number(&spec).map(|number| number.to_string()),
+        };
+        if let Some(found) = found {
+            out.push_str(&found);
+            out.push('\n');
+        } else {
+            shell.report(format_args!("kill: {spec}: invalid signal specification"));
+            status = 1;
+        }
+    }
+    let printed = print(shell, out.as_bytes());
+    if printed == 0 { status } else { printed }
+}
+
 fn kill(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut operands = &args[1..];
     let mut signal = 15;
@@ -1200,8 +1391,7 @@ fn kill(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 .or_else(|| ponsh_sys::signal_number(name))
         };
         if text == "-l" || text == "-L" {
-            let names: Vec<&str> = ponsh_sys::signals().map(|(name, _)| name).collect();
-            return Ok(print(shell, format!("{}\n", names.join(" ")).as_bytes()));
+            return Ok(list_signals(shell, rest));
         }
         if text == "-s" || text == "-n" {
             let Some(found) = rest.first().and_then(|name| spelled(&lossy(name))) else {

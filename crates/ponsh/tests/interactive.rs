@@ -560,3 +560,207 @@ fn a_prompt_program_that_fails_leaves_the_prompt_of_the_shell() {
     let mut terminal = Terminal::start_with(home.path(), &[("PONSH_PROMPT", "/bin/false")], PROMPT);
     terminal.run("echo works", "works");
 }
+
+const TAB: &str = "\t";
+
+/// A stand-in for carapace that knows the command `mytool` and nothing else.
+const CARAPACE: &str = r#"#!/bin/sh
+if [ "$1" = --list ]; then
+    echo "mytool a tool for the tests"
+    exit 0
+fi
+[ "$1" = mytool ] || exit 0
+echo "$*" >> "$HOME/asked"
+while read -r line; do case $line in SigBlk*|SigIgn*) echo "$line";; esac; done < "/proc/$$/status" > "$HOME/signals" 2>/dev/null
+cat <<'ANSWER'
+{"version":"v1","nospace":"=","values":[
+ {"value":"build","display":"build","description":"Build the thing","tag":"commands"},
+ {"value":"bundle","display":"bundle","description":"Bundle the thing","tag":"commands"},
+ {"value":"--level=","display":"--level","description":"How much","tag":"flags"}]}
+ANSWER
+"#;
+
+/// Starts a shell in `home` whose carapace is the stand-in in `tools`.
+fn completing(home: &Path, tools: &Path) -> Terminal {
+    script(tools, "carapace", CARAPACE);
+    let path = format!("{}:/usr/bin:/bin", tools.display());
+    Terminal::start_with(home, &[("PATH", &path)], PROMPT)
+}
+
+#[test]
+fn tab_completes_files_and_opens_a_menu_for_several() {
+    let (home, tools) = (home(), home());
+    for name in ["alpha.txt", "beta", "my file.txt"] {
+        std::fs::write(home.path().join(name), "").expect("the scratch directory can be written");
+    }
+    std::fs::create_dir_all(home.path().join("alpine/inner")).expect("a directory");
+    std::fs::write(home.path().join("alpine/inner/leaf"), "").expect("a file");
+    std::fs::create_dir(home.path().join("alpine/other")).expect("a directory");
+    let mut terminal = completing(home.path(), tools.path());
+    // One candidate is taken at once, and quoted.
+    terminal.send("echo be");
+    terminal.send(TAB);
+    terminal.run("", "beta");
+    terminal.run("echo my\t", "my file.txt");
+    // Several: the word grows as far as they agree, and a menu shows them.
+    terminal.send("echo al\t");
+    terminal.expect("alpha.txt");
+    terminal.expect("alpine/");
+    terminal.send("\t\r");
+    terminal.run("", "alpine/");
+    // What is typed narrows the menu.
+    terminal.send("echo al\t");
+    terminal.expect("alpine/");
+    terminal.send("x");
+    terminal.expect("filter: x");
+    terminal.send("\r");
+    terminal.run("", "alpha.txt");
+    // A slash takes the directory and goes on inside it.
+    terminal.send("echo alpine/\t");
+    terminal.expect("other/");
+    terminal.send("/");
+    terminal.run("", "alpine/inner/leaf");
+    // Only directories follow cd.
+    terminal.send("cd al\t\r");
+    terminal.expect(PROMPT);
+    terminal.run("pwd", &home.path().join("alpine").display().to_string());
+}
+
+#[test]
+fn tab_completes_commands_variables_and_redirections() {
+    let (home, tools) = (home(), home());
+    std::fs::write(home.path().join("target-file"), "").expect("a file");
+    let mut terminal = completing(home.path(), tools.path());
+    terminal.send("zz_tool_one() { echo ran; }\r");
+    terminal.expect(PROMPT);
+    terminal.run("zz_to\t", "ran");
+    terminal.send("PONSH_TEST_VALUE=seen\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo $PONSH_TEST_V\t", "seen");
+    terminal.run("echo text > targ\t; ls targ*", "target-file");
+    // A command of a pipeline, and one that is spelled without regard to case.
+    terminal.run("echo x | ZZ_TOOL\t", "ran");
+}
+
+#[test]
+fn tab_asks_what_complete_has_set_up() {
+    let (home, tools) = (home(), home());
+    std::fs::write(home.path().join("beta"), "").expect("a file");
+    let mut terminal = completing(home.path(), tools.path());
+    let setup = [
+        "svc() { echo \"got $*\"; }",
+        "_svc() { COMPREPLY=($(compgen -W 'start stop status --mode=' -- \"$2\")); [[ $3 == = || $3 == --mode ]] && COMPREPLY=($(compgen -W 'fast slow' -- \"$2\")); echo \"$COMP_CWORD:${COMP_WORDS[*]}\" > words; }",
+        "complete -F _svc svc",
+        "complete -W 'red green' paint; paint() { echo \"p=$*\"; }",
+        "alias p='paint -x'",
+        "_none() { :; }; complete -o default -F _none tool; tool() { echo \"t=$*\"; }",
+        "_load() { complete -W 'lazy loaded' \"$1\"; return 124; }; complete -D -F _load",
+        "late() { echo \"l=$*\"; }",
+    ];
+    for line in setup {
+        terminal.send(line);
+        terminal.send("\r");
+        terminal.expect(PROMPT);
+    }
+    terminal.run("svc sto\t", "got stop");
+    terminal.run("cat words", "1:svc sto");
+    // The word after an equals sign is completed by itself.
+    terminal.run("svc --mode=sl\t", "got --mode=slow");
+    terminal.run("cat words", "3:svc --mode = sl");
+    terminal.run("paint gr\t", "p=green");
+    // An alias is completed as what it stands for, and so is what follows command.
+    terminal.run("p gr\t", "p=-x green");
+    terminal.send("command paint re\t");
+    terminal.send(CTRL_A);
+    terminal.run("echo ", "command paint red");
+    // Without words, the names of files, when the completion asks for that.
+    terminal.run("tool be\t", "t=beta");
+    // A function that sets up another completion and asks to be called again.
+    terminal.run("late la\t", "l=lazy");
+    // Several words open the menu, and the chosen one is taken.
+    terminal.send("svc st\t");
+    terminal.expect("status");
+    terminal.send("\t\t\r");
+    terminal.run("", "got stop");
+}
+
+/// Where the bash-completion package puts the script that sets it up.
+const BASH_COMPLETION: &str = "/usr/share/bash-completion/bash_completion";
+
+#[test]
+fn the_completions_of_the_bash_completion_package_work_unchanged() {
+    if !Path::new(BASH_COMPLETION).exists() {
+        return;
+    }
+    let (home, tools) = (home(), home());
+    let mut terminal = completing(home.path(), tools.path());
+    terminal.send(&format!("source {BASH_COMPLETION}\r"));
+    terminal.expect(PROMPT);
+    // The options are read out of what the command says about itself.
+    terminal.send("ls --colo\t");
+    terminal.send(CTRL_A);
+    terminal.run("echo ", "ls --color");
+    // The functions of the package find the words of the line in the variables of
+    // their callers.
+    terminal.send("_words() { local cur prev words cword; _comp_initialize -- \"$@\" || return; echo \"$cword:$prev:$cur\" > seen; COMPREPLY=(done); }; complete -F _words probe\r");
+    terminal.expect(PROMPT);
+    terminal.send("probe first sec\t");
+    terminal.send(CTRL_A);
+    terminal.run("echo ", "probe first done");
+    terminal.run("cat seen", "2:first:sec");
+}
+
+#[test]
+fn tab_asks_carapace_for_the_commands_it_knows() {
+    let (home, tools) = (home(), home());
+    let mut terminal = completing(home.path(), tools.path());
+    terminal.send("mytool() { echo \"got $*\"; }\r");
+    terminal.expect(PROMPT);
+    terminal.send("mytool sub b\t");
+    terminal.expect("Build the thing");
+    terminal.expect("Bundle the thing");
+    terminal.send("\t\r");
+    terminal.run("", "got sub bundle");
+    terminal.run("cat ~/asked", "mytool export mytool sub b");
+    // What the shell blocks and ignores for itself is not handed on.
+    let signals = std::fs::read_to_string(home.path().join("signals")).unwrap_or_default();
+    // SIGTERM and the signals of job control; the sh of the stand-in may ignore others.
+    let of_the_shell: u64 = (1 << 14) | (1 << 19) | (1 << 20) | (1 << 21);
+    for line in signals.lines() {
+        let mut fields = line.split_whitespace();
+        let (name, set) = (fields.next(), fields.next().unwrap_or_default());
+        let set = u64::from_str_radix(set, 16).expect("a set of signals");
+        let wanted = if name == Some("SigBlk:") {
+            0
+        } else {
+            set & !of_the_shell
+        };
+        assert_eq!(set, wanted, "{signals}");
+    }
+    // No blank after a word that carapace says goes on.
+    terminal.send("mytool --le\t");
+    terminal.run("3", "got --level=3");
+    // What the user sets up comes before carapace, and completer can turn that around.
+    terminal.send("complete -W 'mine' mytool\r");
+    terminal.expect(PROMPT);
+    terminal.run("mytool mi\t", "got mine");
+    terminal.send("completer carapace mytool\r");
+    terminal.expect(PROMPT);
+    terminal.run("mytool bui\t", "got build");
+    terminal.run("completer", "completer carapace mytool");
+}
+
+#[test]
+fn a_completion_that_does_not_end_can_be_interrupted() {
+    let (home, tools) = (home(), home());
+    let mut terminal = completing(home.path(), tools.path());
+    terminal.send("_hang() { while :; do :; done; }; complete -F _hang hang\r");
+    terminal.expect(PROMPT);
+    terminal.send("hang x\t");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    terminal.send(CTRL_C);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    terminal.run("echo alive", "alive");
+}

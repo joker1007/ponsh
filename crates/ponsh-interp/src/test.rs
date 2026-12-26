@@ -113,12 +113,7 @@ impl Shell {
                         .is_ok_and(|value| value.is_some())
                 }
             }
-            _ => {
-                let name = self.resolve(&text);
-                self.vars
-                    .get(&name)
-                    .is_some_and(|var| var.scalar().is_some())
-            }
+            _ => self.lookup(&text).is_some(),
         }
     }
 
