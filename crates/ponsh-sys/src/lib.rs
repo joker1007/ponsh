@@ -968,6 +968,35 @@ pub fn terminal_size(fd: Fd) -> Option<(u16, u16)> {
     (done == 0 && size.ws_col > 0 && size.ws_row > 0).then_some((size.ws_col, size.ws_row))
 }
 
+/// Waits until one of `fds` has something to read, or until `timeout` has passed. Returns,
+/// for each descriptor, whether it is ready; a descriptor that was closed at its other end
+/// counts as ready, since reading it then returns at once.
+///
+/// # Errors
+///
+/// Returns the system's error. One of the kind `Interrupted` means a signal arrived first.
+///
+/// # Panics
+///
+/// Panics if `fds` has more descriptors than the system can count, which no caller has.
+pub fn wait_readable(fds: &[Fd], timeout: Option<std::time::Duration>) -> io::Result<Vec<bool>> {
+    let mut polled: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let wait = timeout.map_or(-1, |timeout| {
+        c_int::try_from(timeout.as_millis()).unwrap_or(c_int::MAX)
+    });
+    let count = libc::nfds_t::try_from(polled.len()).expect("a handful of descriptors");
+    // SAFETY: the pointer and the count describe `polled`, which poll fills in place.
+    check(unsafe { libc::poll(polled.as_mut_ptr(), count, wait) })?;
+    Ok(polled.iter().map(|entry| entry.revents != 0).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

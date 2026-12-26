@@ -1,22 +1,58 @@
-//! The line editor of ponsh: it reads one command from a terminal, with the keys of emacs
-//! for moving and changing the text, and with the history of earlier commands.
+//! The line editor of ponsh: it reads one command from a terminal. Keys run widgets, which
+//! move in the text, change it, or walk through the history of earlier commands; the text
+//! is drawn with colors and with a suggestion from the history after it.
 //!
 //! [`Editor::read_line`] does the reading. What it has to ask of the shell, it asks through
 //! a [`Context`].
 
 pub mod buffer;
-pub mod keys;
+pub mod keymap;
 pub mod layout;
+pub mod widgets;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::error::Error;
 use std::fmt::Write as _;
 use std::io;
+use std::time::Duration;
 
 use ponsh_sys::{Fd, TerminalModes};
 
 use buffer::Buffer;
-use keys::{Decoder, Key};
+use keymap::{Binding, Keymap, Lookup};
 use layout::{Position, Prompt};
+
+/// A stretch of the text that is drawn in a style of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    /// The byte offset it starts at.
+    pub start: usize,
+    /// The byte offset it ends before.
+    pub end: usize,
+    /// The parameters of the control sequence that selects the style, such as `1;32`.
+    pub style: Cow<'static, str>,
+}
+
+/// Something a widget of the shell asks the editor to do when it has run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// Run a widget of the editor.
+    Widget(String),
+    /// Show a message below the text.
+    Message(String),
+    /// End the line and the shell: the widget ran `exit`.
+    Exit,
+}
+
+/// What became of a widget that the editor does not have itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Custom {
+    /// The shell has no such widget either.
+    Unknown,
+    /// It ran, and asks for these.
+    Done(Vec<Request>),
+}
 
 /// What the editor asks of the shell it reads for.
 pub trait Context {
@@ -25,6 +61,14 @@ pub trait Context {
 
     /// The command at `index` of the history, oldest first.
     fn history(&self, index: usize) -> Option<&str>;
+
+    /// The keys and what they do.
+    fn keymap(&self) -> &Keymap;
+
+    /// The characters that are part of a word besides letters and digits.
+    fn word_chars(&self) -> String {
+        "*?_-.[]~=/&;!#$%^(){}<>".to_owned()
+    }
 
     /// Whether `text` is a whole command. Return makes a new line in one that is not.
     fn is_complete(&self, text: &str) -> bool {
@@ -37,10 +81,54 @@ pub trait Context {
     ///
     /// # Errors
     ///
-    /// Returns the message to show for a reference that names nothing.
-    fn expand(&self, text: &str) -> Result<Option<String>, String> {
+    /// Returns what to show for a reference that names nothing.
+    fn expand(&self, text: &str) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
         let _ = text;
         Ok(None)
+    }
+
+    /// The styles to draw `text` in, in the order of the text and without overlap.
+    fn highlight(&mut self, text: &str) -> Vec<Span> {
+        let _ = text;
+        Vec::new()
+    }
+
+    /// The abbreviation that `before`, the text before the cursor, ends with: the offset
+    /// it starts at and what it stands for.
+    fn abbreviation(&mut self, before: &str) -> Option<(usize, String)> {
+        let _ = before;
+        None
+    }
+
+    /// Whether the shell has a widget `name`, which then is run in the place of one of the
+    /// editor with that name.
+    fn has_widget(&self, name: &str) -> bool {
+        let _ = name;
+        false
+    }
+
+    /// Runs the widget `name`, which the editor does not have itself, on `buffer`. The
+    /// terminal is in the modes that programs expect while it runs.
+    fn widget(&mut self, name: &str, buffer: &mut Buffer) -> Custom {
+        let _ = (name, buffer);
+        Custom::Unknown
+    }
+
+    /// The prompt, made anew, for a widget that asks for that.
+    fn prompt(&mut self) -> Option<String> {
+        None
+    }
+
+    /// A descriptor to wait on besides the keys: when it can be read,
+    /// [`Context::ready`] is called.
+    fn watch(&self) -> Option<Fd> {
+        None
+    }
+
+    /// Reads what [`Context::watch`] waited for. Returns the prompt to show from now on, if
+    /// it has arrived.
+    fn ready(&mut self) -> Option<String> {
+        None
     }
 }
 
@@ -56,20 +144,20 @@ pub enum Outcome {
 }
 
 /// Puts the terminal back into the modes it was in, whichever way reading ends.
-struct Restore<'a> {
+struct Restore {
     input: Fd,
     output: Fd,
-    modes: &'a TerminalModes,
+    modes: TerminalModes,
     /// Whether the terminal still marks pasted text, which it does until the line is left.
     paste_marked: bool,
 }
 
-impl Drop for Restore<'_> {
+impl Drop for Restore {
     fn drop(&mut self) {
         if self.paste_marked {
             let _ = ponsh_sys::write_all(self.output, PASTE_OFF);
         }
-        let _ = ponsh_sys::set_terminal_modes(self.input, self.modes);
+        let _ = ponsh_sys::set_terminal_modes(self.input, &self.modes);
     }
 }
 
@@ -77,17 +165,29 @@ impl Drop for Restore<'_> {
 const PASTE_ON: &[u8] = b"\x1b[?2004h";
 const PASTE_OFF: &[u8] = b"\x1b[?2004l";
 
+/// What the terminal sends after pasted text.
+const PASTE_END: &[u8] = b"\x1b[201~";
+
 /// The width assumed for a terminal that does not tell its size.
 const DEFAULT_COLUMNS: usize = 80;
+
+/// How long a key that is also the start of a longer sequence waits for the rest.
+const KEY_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// The style of the suggestion after the text.
+const SUGGESTION_STYLE: &str = "90";
 
 /// A line editor on a terminal.
 #[derive(Debug)]
 pub struct Editor {
     input: Fd,
     output: Fd,
-    decoder: Decoder,
-    keys: VecDeque<Key>,
+    /// The bytes of a key sequence that is not whole yet.
+    pending: Vec<u8>,
+    /// Bytes to read before those of the terminal.
+    pushed: VecDeque<u8>,
     buffer: Buffer,
+    prompt: Prompt,
     /// The place in the history that is shown; its length while the new line is.
     index: usize,
     /// The new line, kept while the history is shown.
@@ -96,20 +196,85 @@ pub struct Editor {
     cursor_row: usize,
     /// The row the text ends in.
     end_row: usize,
+    /// Earlier states of the text, to go back to.
+    undo: Vec<(String, usize)>,
+    /// States that were gone back from.
+    redo: Vec<(String, usize)>,
+    /// The widget that ran last.
+    last: String,
+    /// What the commands of a search through the history start with, while one goes on.
+    prefix: Option<String>,
+    /// A line shown below the text.
+    message: Option<String>,
+    /// How an earlier command goes on after the text.
+    suggestion: String,
+    /// How many commands back the last word was taken from, and how long it was.
+    last_word: (usize, usize),
+    /// Whether the prompt is on the screen as it is to be, so that only the text after it
+    /// is drawn again.
+    prompt_drawn: bool,
+    /// How many texts bound to keys were read without a key from the terminal between
+    /// them.
+    hops: usize,
+    /// How many widgets of the shell are running inside each other.
+    depth: usize,
 }
 
+/// How many texts bound to keys may lead to each other before they are taken for a circle.
+const MAX_HOPS: usize = 20;
+
+/// How deep widgets of the shell may ask for each other.
+const MAX_DEPTH: usize = 16;
+
 /// What the editor waits for.
-enum Event {
-    Key(Key),
+enum Input {
+    /// A key sequence that runs a widget.
+    Widget(String),
+    /// A character to insert.
+    Insert(char),
     /// A signal arrived before a key.
     Signal,
     /// The input has ended.
     End,
 }
 
+/// One byte of input, or why there is none.
+enum Byte {
+    Read(u8),
+    /// The time to wait passed.
+    Late,
+    Signal,
+    End,
+}
+
 enum Step {
     Continue,
     Done(Outcome),
+}
+
+/// Which way a walk through the history goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Toward {
+    Older,
+    Newer,
+}
+
+/// Where the cursor is left in a command found by what it starts with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    /// After what was typed.
+    AfterPrefix,
+    AtEnd,
+}
+
+/// How many bytes the character that starts with `first` has in UTF-8.
+fn utf8_len(first: u8) -> usize {
+    match first {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => 1,
+    }
 }
 
 impl Editor {
@@ -120,13 +285,24 @@ impl Editor {
         Editor {
             input,
             output,
-            decoder: Decoder::default(),
-            keys: VecDeque::new(),
+            pending: Vec::new(),
+            pushed: VecDeque::new(),
             buffer: Buffer::default(),
+            prompt: Prompt::default(),
             index: 0,
             stash: String::new(),
             cursor_row: 0,
             end_row: 0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            last: String::new(),
+            prefix: None,
+            message: None,
+            suggestion: String::new(),
+            last_word: (0, 0),
+            prompt_drawn: false,
+            hops: 0,
+            depth: 0,
         }
     }
 
@@ -135,13 +311,14 @@ impl Editor {
     /// # Errors
     ///
     /// Returns the system's error if the input is not a terminal or cannot be read.
-    pub fn read_line(&mut self, prompt: &str, context: &dyn Context) -> io::Result<Outcome> {
+    pub fn read_line(&mut self, prompt: &str, context: &mut dyn Context) -> io::Result<Outcome> {
         let modes = ponsh_sys::terminal_modes(self.input)?;
-        ponsh_sys::set_terminal_modes(self.input, &modes.for_editing())?;
+        let editing = modes.for_editing();
+        ponsh_sys::set_terminal_modes(self.input, &editing)?;
         let mut restore = Restore {
             input: self.input,
             output: self.output,
-            modes: &modes,
+            modes,
             paste_marked: true,
         };
         // If what ran before left the cursor in the middle of a row, the mark stays at the
@@ -151,26 +328,53 @@ impl Editor {
         let start = format!("\x1b[7m%\x1b[27m{blanks}\r");
         ponsh_sys::write_all(self.output, start.as_bytes())?;
         ponsh_sys::write_all(self.output, PASTE_ON)?;
-        let prompt = Prompt::new(prompt);
+        self.prompt = Prompt::new(prompt);
         self.buffer.set("");
+        self.buffer.set_word_chars(&context.word_chars());
         self.index = context.history_len();
         self.stash.clear();
         self.cursor_row = 0;
         self.end_row = 0;
+        self.undo.clear();
+        self.redo.clear();
+        self.last.clear();
+        self.prefix = None;
+        self.message = None;
+        self.prompt_drawn = false;
         let outcome = loop {
-            self.draw(&prompt)?;
-            let key = match self.next_event()? {
-                Event::Key(key) => key,
-                // The terminal may have changed size: the line is drawn again.
-                Event::Signal => continue,
-                Event::End => break Outcome::Eof,
+            self.suggest(context);
+            self.draw(context)?;
+            let step = match self.next_input(context)? {
+                Input::Widget(name) => {
+                    self.message = None;
+                    self.run(&name, None, context, (&restore.modes, &editing))?
+                }
+                Input::Insert(character) => {
+                    self.message = None;
+                    self.run(
+                        "self-insert",
+                        Some(character),
+                        context,
+                        (&restore.modes, &editing),
+                    )?
+                }
+                // The terminal may have changed size, or the prompt: the line is drawn
+                // again.
+                Input::Signal => {
+                    self.prompt_drawn = false;
+                    Step::Continue
+                }
+                Input::End => Step::Done(Outcome::Eof),
             };
-            if let Step::Done(outcome) = self.apply(key, context)? {
+            if let Step::Done(outcome) = step {
                 break outcome;
             }
         };
-        // The line is left with the terminal as programs expect it, before the line break
-        // that their output follows.
+        // The line is left as it is to stay on the screen, with the terminal as programs
+        // expect it, before the line break that their output follows.
+        self.suggestion.clear();
+        self.message = None;
+        self.draw(context)?;
         let mark: &[u8] = if outcome == Outcome::Interrupted {
             b"^C"
         } else {
@@ -181,124 +385,591 @@ impl Editor {
         Ok(outcome)
     }
 
-    /// Waits for the next thing to act on.
-    fn next_event(&mut self) -> io::Result<Event> {
+    /// Reads one byte, from what was pushed back or from the terminal, for which it waits
+    /// no longer than `wait`.
+    fn next_byte(&mut self, context: &mut dyn Context, wait: Option<Duration>) -> io::Result<Byte> {
+        if let Some(byte) = self.pushed.pop_front() {
+            return Ok(Byte::Read(byte));
+        }
         loop {
-            if let Some(key) = self.keys.pop_front() {
-                return Ok(Event::Key(key));
+            let watched = context.watch();
+            let fds = [Some(self.input), watched];
+            let fds: Vec<Fd> = fds.into_iter().flatten().collect();
+            let ready = match ponsh_sys::wait_readable(&fds, wait) {
+                Ok(ready) => ready,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    return Ok(Byte::Signal);
+                }
+                Err(error) => return Err(error),
+            };
+            if ready.get(1) == Some(&true) {
+                if let Some(prompt) = context.ready() {
+                    self.prompt = Prompt::new(&prompt);
+                    self.prompt_drawn = false;
+                    return Ok(Byte::Signal);
+                }
+                if !ready[0] {
+                    continue;
+                }
+            }
+            if !ready[0] {
+                return Ok(Byte::Late);
             }
             // One byte at a time: what is typed after Return is for the command that then
             // runs, and must stay in the terminal for it.
             let mut bytes = [0_u8; 1];
-            match ponsh_sys::read_once(self.input, &mut bytes) {
-                Ok(0) => return Ok(Event::End),
-                Ok(count) => self.keys.extend(self.decoder.feed(&bytes[..count])),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    return Ok(Event::Signal);
+            return match ponsh_sys::read_once(self.input, &mut bytes) {
+                Ok(0) => Ok(Byte::End),
+                Ok(_) => {
+                    self.hops = 0;
+                    Ok(Byte::Read(bytes[0]))
                 }
-                Err(error) => return Err(error),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(Byte::Signal),
+                Err(error) => Err(error),
+            };
+        }
+    }
+
+    /// Takes the binding `binding` of the bytes read so far: a widget is returned, text is
+    /// put before the input.
+    fn take(&mut self, binding: Binding, unread: &[u8]) -> Option<Input> {
+        self.pending.clear();
+        for &byte in unread.iter().rev() {
+            self.pushed.push_front(byte);
+        }
+        match binding {
+            Binding::Widget(name) => Some(Input::Widget(name)),
+            Binding::Text(text) => {
+                self.hops += 1;
+                if self.hops > MAX_HOPS {
+                    // Texts that lead to each other in a circle would be read for ever.
+                    self.pushed.clear();
+                    self.message = Some("ponsh: a key's text leads back to itself".to_owned());
+                    return Some(Input::Signal);
+                }
+                for &byte in text.iter().rev() {
+                    self.pushed.push_front(byte);
+                }
+                None
             }
         }
     }
 
-    fn apply(&mut self, key: Key, context: &dyn Context) -> io::Result<Step> {
-        let buffer = &mut self.buffer;
-        match key {
-            Key::Char(' ') => {
-                // A blank shows what the references to the history stand for.
-                if let Ok(Some(expanded)) = context.expand(buffer.text()) {
-                    buffer.set(&expanded);
+    /// Waits for the next thing to act on.
+    fn next_input(&mut self, context: &mut dyn Context) -> io::Result<Input> {
+        loop {
+            let ambiguous = matches!(context.keymap().lookup(&self.pending), Lookup::Ambiguous(_));
+            let wait = (ambiguous && !self.pending.is_empty()).then_some(KEY_TIMEOUT);
+            match self.next_byte(context, wait)? {
+                Byte::Read(byte) => self.pending.push(byte),
+                Byte::Late => {
+                    // Nothing more came: the keys so far are the whole sequence.
+                    if let Some(binding) = context.keymap().get(&self.pending).cloned()
+                        && let Some(input) = self.take(binding, &[])
+                    {
+                        return Ok(input);
+                    }
+                    self.pending.clear();
+                    continue;
                 }
-                buffer.insert(" ");
+                Byte::Signal => return Ok(Input::Signal),
+                Byte::End => return Ok(Input::End),
             }
-            Key::Char(character) => buffer.insert(character.encode_utf8(&mut [0; 4])),
-            Key::Paste(text) => buffer.insert(&text),
-            Key::Enter => return self.accept(context),
-            Key::Ctrl('c') => return Ok(Step::Done(Outcome::Interrupted)),
-            Key::Ctrl('d') if buffer.text().is_empty() => return Ok(Step::Done(Outcome::Eof)),
-            Key::Ctrl('d') | Key::Delete => buffer.delete_forward(),
-            Key::Backspace | Key::Ctrl('h') => buffer.delete_back(),
-            Key::Left | Key::Ctrl('b') => {
-                buffer.left();
+            let found = match context.keymap().lookup(&self.pending) {
+                Lookup::Bound(binding) => Some((binding.clone(), None)),
+                Lookup::Prefix | Lookup::Ambiguous(_) => continue,
+                // The longest start of the keys that is a sequence of its own is taken,
+                // and what follows it is read again.
+                Lookup::Unbound => (1..self.pending.len()).rev().find_map(|cut| {
+                    let binding = context.keymap().get(&self.pending[..cut])?.clone();
+                    Some((binding, Some(self.pending[cut..].to_vec())))
+                }),
+            };
+            let input = match found {
+                Some((binding, unread)) => self.take(binding, &unread.unwrap_or_default()),
+                None => self.unbound(),
+            };
+            if let Some(input) = input {
+                return Ok(input);
             }
-            Key::Right | Key::Ctrl('f') => {
-                buffer.right();
+        }
+    }
+
+    /// Makes what it can of bytes that no key sequence starts with: a character to insert,
+    /// or nothing, for a key that does nothing.
+    fn unbound(&mut self) -> Option<Input> {
+        let first = *self.pending.first()?;
+        match first {
+            0x1b => {
+                // A sequence for a key that is not bound is read to its end and dropped.
+                let whole = match self.pending.get(1) {
+                    Some(b'[') => {
+                        let last = self.pending.last().copied().unwrap_or(0);
+                        self.pending.len() > 2 && (0x40..=0x7e).contains(&last)
+                    }
+                    Some(b'O') => self.pending.len() > 2,
+                    _ => true,
+                };
+                if whole {
+                    self.pending.clear();
+                }
+                None
             }
-            Key::Home | Key::Ctrl('a') => buffer.home(),
-            Key::End | Key::Ctrl('e') => buffer.end(),
-            Key::WordLeft | Key::Alt('b') => buffer.word_left(),
-            Key::WordRight | Key::Alt('f') => buffer.word_right(),
-            Key::Ctrl('k') => buffer.kill_to_end(),
-            Key::Ctrl('u') => buffer.kill_to_start(),
-            Key::Ctrl('w') => buffer.kill_blank_word_back(),
-            Key::AltBackspace => buffer.kill_word_back(),
-            Key::Alt('d') => buffer.kill_word_forward(),
-            Key::Ctrl('y') => buffer.yank(),
-            Key::Ctrl('t') => buffer.transpose(),
-            Key::Ctrl('l') => {
+            0..=0x1f | 0x7f => {
+                self.pending.remove(0);
+                self.unread_pending();
+                None
+            }
+            _ => {
+                let length = utf8_len(first);
+                if self.pending.len() < length {
+                    return None;
+                }
+                let character = std::str::from_utf8(&self.pending[..length])
+                    .ok()
+                    .and_then(|text| text.chars().next());
+                self.pending.drain(..length);
+                self.unread_pending();
+                character.map(Input::Insert)
+            }
+        }
+    }
+
+    /// Puts the bytes of a sequence that came to nothing back before the input.
+    fn unread_pending(&mut self) {
+        for byte in self.pending.drain(..).rev() {
+            self.pushed.push_front(byte);
+        }
+    }
+
+    /// Runs a widget and keeps what is needed to undo it and to tell what came before the
+    /// next one.
+    fn run(
+        &mut self,
+        name: &str,
+        inserted: Option<char>,
+        context: &mut dyn Context,
+        modes: (&TerminalModes, &TerminalModes),
+    ) -> io::Result<Step> {
+        let before = (self.buffer.text().to_owned(), self.buffer.cursor());
+        let searching = self.prefix.take();
+        if name.contains("-search") || name.ends_with("-history") {
+            self.prefix = searching;
+        }
+        if name != "insert-last-word" {
+            self.last_word = (0, 0);
+        }
+        if !matches!(name, "yank" | "yank-pop") {
+            self.buffer.end_yank();
+        }
+        if !widgets::is_kill(name.trim_start_matches('.')) {
+            self.buffer.end_kill();
+        }
+        let step = match inserted {
+            Some(character) => {
+                self.buffer.end_yank();
+                self.buffer.insert(character.encode_utf8(&mut [0; 4]));
+                Step::Continue
+            }
+            None => self.widget(name, context, modes)?,
+        };
+        let typing = name == "self-insert" && self.last == "self-insert";
+        if self.buffer.text() != before.0 && !matches!(name, "undo" | "redo") {
+            if !typing {
+                self.undo.push(before);
+            }
+            self.redo.clear();
+        }
+        name.clone_into(&mut self.last);
+        Ok(step)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm for each widget, most of them a line"
+    )]
+    fn widget(
+        &mut self,
+        name: &str,
+        context: &mut dyn Context,
+        modes: (&TerminalModes, &TerminalModes),
+    ) -> io::Result<Step> {
+        // A function made into a widget takes the place of the editor's own of that name,
+        // which a dot before the name still reaches.
+        if !name.starts_with('.') && context.has_widget(name) {
+            return self.custom(name, context, modes);
+        }
+        let name = name.trim_start_matches('.');
+        let at_end = self.buffer.cursor() == self.buffer.text().len();
+        match name {
+            "accept-line" => return Ok(self.accept(context)),
+            "send-break" => return Ok(Step::Done(Outcome::Interrupted)),
+            "delete-char-or-list" if self.buffer.text().is_empty() => {
+                return Ok(Step::Done(Outcome::Eof));
+            }
+            "delete-char-or-list" => self.buffer.delete_forward(),
+            "clear-screen" => {
                 ponsh_sys::write_all(self.output, b"\x1b[H\x1b[2J")?;
                 self.cursor_row = 0;
+                self.prompt_drawn = false;
             }
-            Key::Up | Key::Ctrl('p') => {
-                if !buffer.line_up() {
-                    self.older(context);
+            "reset-prompt" => {
+                if let Some(prompt) = context.prompt() {
+                    self.prompt = Prompt::new(&prompt);
+                }
+                self.prompt_drawn = false;
+            }
+            "magic-space" => {
+                self.abbreviate(context);
+                // A blank shows what the references to the history stand for.
+                if let Ok(Some(expanded)) = context.expand(self.buffer.text()) {
+                    self.buffer.set(&expanded);
+                }
+                self.buffer.insert(" ");
+            }
+            "expand-abbreviation" => {
+                self.abbreviate(context);
+            }
+            "forward-char" | "end-of-line" | "autosuggest-accept"
+                if at_end && !self.suggestion.is_empty() =>
+            {
+                let suggestion = std::mem::take(&mut self.suggestion);
+                self.buffer.insert(&suggestion);
+            }
+            "forward-word" | "emacs-forward-word" if at_end && !self.suggestion.is_empty() => {
+                // The next word of the suggestion is taken into the text.
+                let mut word = Buffer::default();
+                word.set_with_cursor(&self.suggestion, 0);
+                word.set_word_chars(&context.word_chars());
+                word.next_word();
+                let taken = self.suggestion[..word.cursor()].to_owned();
+                self.buffer.insert(&taken);
+            }
+            "redisplay" | "autosuggest-accept" => {}
+            "up-line-or-history" | "up-history" => {
+                if name == "up-history" || !self.buffer.line_up() {
+                    self.step_history(Toward::Older, context);
                 }
             }
-            Key::Down | Key::Ctrl('n') => {
-                if !buffer.line_down() {
-                    self.newer(context);
+            "down-line-or-history" | "down-history" => {
+                if name == "down-history" || !self.buffer.line_down() {
+                    self.step_history(Toward::Newer, context);
                 }
             }
-            _ => {}
+            "history-beginning-search-backward" | "history-search-backward" => {
+                self.search_prefix(Toward::Older, Leave::AfterPrefix, context);
+            }
+            "history-beginning-search-forward" | "history-search-forward" => {
+                self.search_prefix(Toward::Newer, Leave::AfterPrefix, context);
+            }
+            "up-line-or-beginning-search" | "up-line-or-search" => {
+                if !self.buffer.line_up() {
+                    self.search_prefix(Toward::Older, Leave::AtEnd, context);
+                }
+            }
+            "down-line-or-beginning-search" | "down-line-or-search" => {
+                if !self.buffer.line_down() {
+                    self.search_prefix(Toward::Newer, Leave::AtEnd, context);
+                }
+            }
+            "beginning-of-buffer-or-history" => self.buffer.start(),
+            "end-of-buffer-or-history" => self.buffer.finish(),
+            "history-incremental-search-backward" | "history-incremental-search-forward" => {
+                return self.search_within(context, modes);
+            }
+            "undo" => {
+                if let Some((text, cursor)) = self.undo.pop() {
+                    let now = (self.buffer.text().to_owned(), self.buffer.cursor());
+                    self.redo.push(now);
+                    self.buffer.set_with_cursor(&text, cursor);
+                }
+            }
+            "redo" => {
+                if let Some((text, cursor)) = self.redo.pop() {
+                    let now = (self.buffer.text().to_owned(), self.buffer.cursor());
+                    self.undo.push(now);
+                    self.buffer.set_with_cursor(&text, cursor);
+                }
+            }
+            "quoted-insert" => {
+                if let Byte::Read(byte) = self.next_byte(context, None)? {
+                    let mut bytes = vec![byte];
+                    while bytes.len() < utf8_len(byte) {
+                        let Byte::Read(more) = self.next_byte(context, None)? else {
+                            break;
+                        };
+                        bytes.push(more);
+                    }
+                    self.buffer.insert(&String::from_utf8_lossy(&bytes));
+                }
+            }
+            "bracketed-paste" => {
+                let mut pasted = Vec::new();
+                while !pasted.ends_with(PASTE_END) {
+                    match self.next_byte(context, None)? {
+                        Byte::Read(byte) => pasted.push(byte),
+                        Byte::Late | Byte::Signal => {}
+                        Byte::End => break,
+                    }
+                }
+                let pasted = pasted.strip_suffix(PASTE_END).unwrap_or(&pasted);
+                let text = String::from_utf8_lossy(pasted);
+                self.buffer
+                    .insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
+            }
+            "insert-last-word" => self.insert_last_word(context),
+            _ => {
+                if !widgets::edit(&mut self.buffer, name) {
+                    return self.custom(name, context, modes);
+                }
+            }
         }
         Ok(Step::Continue)
     }
 
+    /// Runs a widget of the shell, with the terminal as programs expect it.
+    fn custom(
+        &mut self,
+        name: &str,
+        context: &mut dyn Context,
+        (cooked, editing): (&TerminalModes, &TerminalModes),
+    ) -> io::Result<Step> {
+        if self.depth >= MAX_DEPTH {
+            self.message = Some(format!("ponsh: {name}: widgets call each other too deeply"));
+            return Ok(Step::Continue);
+        }
+        ponsh_sys::write_all(self.output, PASTE_OFF)?;
+        ponsh_sys::set_terminal_modes(self.input, cooked)?;
+        let custom = context.widget(name, &mut self.buffer);
+        self.prompt_drawn = false;
+        ponsh_sys::set_terminal_modes(self.input, editing)?;
+        ponsh_sys::write_all(self.output, PASTE_ON)?;
+        let Custom::Done(requests) = custom else {
+            return Ok(Step::Continue);
+        };
+        self.depth += 1;
+        let mut step = Step::Continue;
+        for request in requests {
+            match request {
+                Request::Message(message) => self.message = Some(message),
+                Request::Exit => step = Step::Done(Outcome::Eof),
+                Request::Widget(asked) => match self.widget(&asked, context, (cooked, editing)) {
+                    Ok(Step::Continue) => {}
+                    ended => {
+                        self.depth -= 1;
+                        return ended;
+                    }
+                },
+            }
+        }
+        self.depth -= 1;
+        Ok(step)
+    }
+
+    /// Puts what the abbreviation before the cursor stands for in its place. Returns
+    /// whether there was one.
+    fn abbreviate(&mut self, context: &mut dyn Context) -> bool {
+        let before = &self.buffer.text()[..self.buffer.cursor()];
+        let Some((start, expansion)) = context.abbreviation(before) else {
+            return false;
+        };
+        if start > self.buffer.cursor() || !self.buffer.text().is_char_boundary(start) {
+            return false;
+        }
+        self.buffer.replace_before_cursor(start, &expansion);
+        true
+    }
+
     /// Return: runs the line, unless it is not a whole command yet or names earlier
     /// commands, which are then put in their place for the user to look at first.
-    fn accept(&mut self, context: &dyn Context) -> io::Result<Step> {
+    fn accept(&mut self, context: &mut dyn Context) -> Step {
+        self.abbreviate(context);
         match context.expand(self.buffer.text()) {
             Ok(Some(expanded)) => {
                 self.buffer.set(&expanded);
-                return Ok(Step::Continue);
+                return Step::Continue;
             }
             Ok(None) => {}
-            Err(message) => {
-                self.leave(b"")?;
-                ponsh_sys::write_all(self.output, format!("{message}\r\n").as_bytes())?;
-                return Ok(Step::Continue);
+            Err(error) => {
+                self.message = Some(error.to_string());
+                return Step::Continue;
             }
         }
         if !context.is_complete(self.buffer.text()) {
             self.buffer.finish();
             self.buffer.insert("\n");
-            return Ok(Step::Continue);
+            return Step::Continue;
         }
-        Ok(Step::Done(Outcome::Line(self.buffer.text().to_owned())))
+        Step::Done(Outcome::Line(self.buffer.text().to_owned()))
     }
 
-    fn older(&mut self, context: &dyn Context) {
-        let Some(index) = self.index.checked_sub(1) else {
+    /// Shows the command of the history at `index`, or the new line for the index after
+    /// the last.
+    fn show(&mut self, index: usize, context: &dyn Context) {
+        if self.index == context.history_len() {
+            self.buffer.text().clone_into(&mut self.stash);
+        }
+        self.index = index;
+        match context.history(index) {
+            Some(command) => self.buffer.set(command),
+            None => self.buffer.set(&self.stash),
+        }
+    }
+
+    fn step_history(&mut self, toward: Toward, context: &dyn Context) {
+        let index = match toward {
+            Toward::Older => self.index.checked_sub(1),
+            Toward::Newer => (self.index < context.history_len()).then_some(self.index + 1),
+        };
+        if let Some(index) = index {
+            self.show(index, context);
+        }
+    }
+
+    /// Goes to the nearest command that starts with what stood before the cursor when the
+    /// search began.
+    fn search_prefix(&mut self, toward: Toward, leave: Leave, context: &dyn Context) {
+        let typed = &self.buffer.text()[..self.buffer.cursor()];
+        let prefix = self.prefix.get_or_insert_with(|| typed.to_owned()).clone();
+        let length = context.history_len();
+        let mut index = self.index;
+        let found = loop {
+            index = match toward {
+                Toward::Older => match index.checked_sub(1) {
+                    Some(index) => index,
+                    None => return,
+                },
+                Toward::Newer if index >= length => return,
+                Toward::Newer => index + 1,
+            };
+            match context.history(index) {
+                Some(command) if !command.starts_with(&prefix) => {}
+                Some(command) if command == self.buffer.text() => {}
+                _ => break index,
+            }
+        };
+        self.show(found, context);
+        if leave == Leave::AfterPrefix {
+            self.buffer.set_cursor(prefix.len());
+        }
+    }
+
+    /// Reads what to look for and shows the newest command that holds it; the key of the
+    /// search goes on to older ones. Any other key ends the search and does what it does.
+    fn search_within(
+        &mut self,
+        context: &mut dyn Context,
+        modes: (&TerminalModes, &TerminalModes),
+    ) -> io::Result<Step> {
+        let saved = (
+            self.buffer.text().to_owned(),
+            self.buffer.cursor(),
+            self.index,
+        );
+        let mut query = String::new();
+        let mut failing = false;
+        let mut toward = Toward::Older;
+        loop {
+            let state = if failing { "failing " } else { "" };
+            let way = if toward == Toward::Older {
+                "bck"
+            } else {
+                "fwd"
+            };
+            self.message = Some(format!("{state}{way}-i-search: {query}_"));
+            self.suggestion.clear();
+            self.draw(context)?;
+            let (from, widget) = match self.next_input(context)? {
+                Input::Insert(character) => {
+                    query.push(character);
+                    (self.index, None)
+                }
+                Input::Widget(name) => match name.as_str() {
+                    "magic-space" => {
+                        query.push(' ');
+                        (self.index, None)
+                    }
+                    "history-incremental-search-backward" => {
+                        toward = Toward::Older;
+                        (self.index.saturating_sub(1), None)
+                    }
+                    "history-incremental-search-forward" => {
+                        toward = Toward::Newer;
+                        (self.index + 1, None)
+                    }
+                    "backward-delete-char" => {
+                        query.pop();
+                        self.index = saved.2;
+                        (context.history_len().saturating_sub(1), None)
+                    }
+                    _ => (0, Some(name)),
+                },
+                Input::Signal => {
+                    self.prompt_drawn = false;
+                    continue;
+                }
+                Input::End => return Ok(Step::Done(Outcome::Eof)),
+            };
+            if let Some(name) = widget {
+                self.message = None;
+                if name == "send-break" {
+                    self.buffer.set_with_cursor(&saved.0, saved.1);
+                    self.index = saved.2;
+                    return Ok(Step::Continue);
+                }
+                return self.widget(&name, context, modes);
+            }
+            let last = context.history_len().saturating_sub(1);
+            let holds = |index: &usize| {
+                context
+                    .history(*index)
+                    .is_some_and(|command| command.contains(&query))
+            };
+            let found = match toward {
+                Toward::Older => (0..=from.min(last)).rev().find(holds),
+                Toward::Newer => (from..=last).find(holds),
+            };
+            failing = found.is_none() && !query.is_empty();
+            match found {
+                Some(index) if !query.is_empty() => self.show(index, context),
+                _ => {}
+            }
+        }
+    }
+
+    /// Inserts the last word of the command before; pressed again, of the one before that.
+    fn insert_last_word(&mut self, context: &dyn Context) {
+        let (back, inserted) = self.last_word;
+        let Some(index) = context.history_len().checked_sub(back + 1) else {
             return;
         };
         let Some(command) = context.history(index) else {
             return;
         };
-        if self.index == context.history_len() {
-            self.buffer.text().clone_into(&mut self.stash);
+        let Some(word) = widgets::shell_words(command).pop() else {
+            return;
+        };
+        let word = &command[word];
+        let start = self.buffer.cursor().saturating_sub(inserted);
+        if self.buffer.text().is_char_boundary(start) {
+            self.buffer.replace_before_cursor(start, word);
         }
-        self.index = index;
-        self.buffer.set(command);
+        self.last_word = (back + 1, word.len());
     }
 
-    fn newer(&mut self, context: &dyn Context) {
-        if self.index >= context.history_len() {
+    /// Looks for the newest command that starts with the text, to show how it goes on.
+    fn suggest(&mut self, context: &dyn Context) {
+        self.suggestion.clear();
+        let text = self.buffer.text();
+        if text.is_empty() || self.buffer.cursor() != text.len() || self.message.is_some() {
             return;
         }
-        self.index += 1;
-        match context.history(self.index) {
-            Some(command) => self.buffer.set(command),
-            None => self.buffer.set(&self.stash),
+        let rest = (0..context.history_len()).rev().find_map(|index| {
+            let rest = context.history(index)?.strip_prefix(text)?;
+            (!rest.is_empty()).then_some(rest)
+        });
+        if let Some(rest) = rest {
+            rest.clone_into(&mut self.suggestion);
         }
     }
 
@@ -308,27 +979,37 @@ impl Editor {
         columns.unwrap_or(DEFAULT_COLUMNS)
     }
 
-    /// Draws the prompt and the text again and puts the cursor in its place.
-    fn draw(&mut self, prompt: &Prompt) -> io::Result<()> {
+    /// Draws the prompt, the text and what goes with it again, over what was there, and
+    /// puts the cursor in its place.
+    fn draw(&mut self, context: &mut dyn Context) -> io::Result<()> {
         let columns = self.columns();
+        let spans = context.highlight(self.buffer.text());
+        let mut spans = spans.iter().peekable();
         let mut out = String::new();
-        if self.cursor_row > 0 {
-            let _ = write!(out, "\x1b[{}A", self.cursor_row);
-        }
-        out.push_str("\r\x1b[J");
-        out.push_str(&prompt.written);
         let mut position = Position::default();
-        for character in prompt.shown.chars() {
+        for character in self.prompt.shown.chars() {
             position.advance(character, columns);
         }
-        let mut cursor = None;
-        for (offset, character) in self.buffer.text().char_indices() {
-            if offset == self.buffer.cursor() {
-                cursor = Some(position.settled(columns));
-            }
+        // The prompt is drawn once; after that, only what follows it.
+        let kept = std::mem::replace(&mut self.prompt_drawn, true) && position.col < columns;
+        let up = if kept {
+            self.cursor_row.saturating_sub(position.row)
+        } else {
+            self.cursor_row
+        };
+        if up > 0 {
+            let _ = write!(out, "\x1b[{up}A");
+        }
+        out.push('\r');
+        if !kept {
+            out.push_str(&self.prompt.written);
+        } else if position.col > 0 {
+            let _ = write!(out, "\x1b[{}C", position.col);
+        }
+        let put = |out: &mut String, position: &mut Position, character: char| {
             position.advance(character, columns);
             match character {
-                '\n' => out.push_str("\r\n"),
+                '\n' => out.push_str("\x1b[K\r\n"),
                 // Shown the way a terminal echoes it: control-A as ^A.
                 _ if character.is_control() => {
                     out.push('^');
@@ -336,13 +1017,53 @@ impl Editor {
                 }
                 _ => out.push(character),
             }
+        };
+        let mut cursor = None;
+        let mut styled = None;
+        for (offset, character) in self.buffer.text().char_indices() {
+            if offset == self.buffer.cursor() {
+                cursor = Some(position.settled(columns));
+            }
+            if styled.is_some_and(|end| end <= offset) {
+                out.push_str("\x1b[0m");
+                styled = None;
+            }
+            while spans.peek().is_some_and(|span| span.end <= offset) {
+                spans.next();
+            }
+            if styled.is_none()
+                && let Some(span) = spans.peek()
+                && span.start <= offset
+            {
+                let _ = write!(out, "\x1b[{}m", span.style);
+                styled = Some(span.end);
+            }
+            put(&mut out, &mut position, character);
+        }
+        if styled.is_some() {
+            out.push_str("\x1b[0m");
+        }
+        let cursor = cursor.unwrap_or(position.settled(columns));
+        if !self.suggestion.is_empty() {
+            let _ = write!(out, "\x1b[{SUGGESTION_STYLE}m");
+            for character in self.suggestion.chars() {
+                put(&mut out, &mut position, character);
+            }
+            out.push_str("\x1b[0m");
+        }
+        if let Some(message) = &self.message {
+            put(&mut out, &mut position, '\n');
+            for character in message.chars() {
+                put(&mut out, &mut position, character);
+            }
         }
         if position.col >= columns {
             // The terminal has not moved on from the full row yet.
             out.push_str("\r\n");
         }
+        // What an earlier, longer text left behind goes.
+        out.push_str("\x1b[J");
         let end = position.settled(columns);
-        let cursor = cursor.unwrap_or(end);
         if end.row > cursor.row {
             let _ = write!(out, "\x1b[{}A", end.row - cursor.row);
         }

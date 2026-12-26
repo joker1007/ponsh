@@ -71,6 +71,20 @@ fn change_dir(shell: &mut Shell, target: &[u8], physical: bool) -> bool {
     true
 }
 
+/// Runs a builtin that changes the working directory, and then the functions that want to
+/// know of the change if there was one.
+pub(super) fn tracked(shell: &mut Shell, args: &[Bytes], builtin: super::Builtin) -> Exec<i32> {
+    if shell.line.hooks.is_empty() {
+        return builtin(shell, args);
+    }
+    let before = current_dir(shell);
+    let status = builtin(shell, args)?;
+    if current_dir(shell) != before {
+        shell.run_hook(crate::line::Hook::Chpwd, &[])?;
+    }
+    Ok(status)
+}
+
 pub(super) fn cd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut operands = &args[1..];
     let mut physical = false;

@@ -10,10 +10,12 @@ mod expand;
 mod fields;
 mod interactive;
 mod jobs;
+mod line;
 mod redirect;
 mod shell;
 mod test;
 mod util;
 mod vars;
 
+pub use interactive::CommandWord;
 pub use shell::Shell;

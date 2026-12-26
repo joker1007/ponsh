@@ -104,7 +104,8 @@ impl Prompt {
                     }
                 }
                 '\n' => {
-                    split.written.push_str("\r\n");
+                    // What a longer line left in the row goes.
+                    split.written.push_str("\x1b[K\r\n");
                     split.shown.push('\n');
                 }
                 _ => {

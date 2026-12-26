@@ -2,18 +2,36 @@
 
 use crate::layout::width;
 
-/// A line of text, which may hold line breaks, with a cursor and the text last killed.
+/// A line of text, which may hold line breaks, with a cursor and the texts that were
+/// killed.
 #[derive(Debug, Default, Clone)]
 pub struct Buffer {
     text: String,
     /// The byte offset of the cursor, always at the start of a character.
     cursor: usize,
-    killed: String,
+    /// The killed texts, the last one at the end.
+    ring: Vec<String>,
+    /// Where the text that was yanked last stands and which of the ring it is, until
+    /// something else is done.
+    yanked: Option<(std::ops::Range<usize>, usize)>,
+    /// The characters that are part of a word besides letters and digits.
+    word_chars: String,
+    /// Whether the last thing done was a kill, which the next kill then adds to.
+    killing: bool,
 }
 
-/// Whether a character is part of a word, for the keys that move by words.
-fn in_word(character: char) -> bool {
-    character.is_alphanumeric() || character == '_'
+/// How many killed texts are kept.
+const RING_SIZE: usize = 16;
+
+/// How the letters of a word are changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Case {
+    /// All to capitals.
+    Upper,
+    /// All to small letters.
+    Lower,
+    /// The first to a capital and the others to small letters.
+    Capitalized,
 }
 
 impl Buffer {
@@ -27,6 +45,42 @@ impl Buffer {
     #[must_use]
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// Whether a character is part of a word, for the keys that move by words.
+    fn in_word(&self, character: char) -> bool {
+        character.is_alphanumeric() || self.word_chars.contains(character)
+    }
+
+    /// Sets the characters that are part of a word besides letters and digits.
+    pub fn set_word_chars(&mut self, word_chars: &str) {
+        word_chars.clone_into(&mut self.word_chars);
+    }
+
+    /// Moves the cursor to the byte offset `cursor`, or to the start of the character it
+    /// is in, or to the end of the text if it is beyond that.
+    pub fn set_cursor(&mut self, cursor: usize) {
+        let mut cursor = cursor.min(self.text.len());
+        while !self.text.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        self.cursor = cursor;
+    }
+
+    /// Replaces the text and moves the cursor to the byte offset `cursor` in it.
+    pub fn set_with_cursor(&mut self, text: &str, cursor: usize) {
+        text.clone_into(&mut self.text);
+        self.set_cursor(cursor);
+    }
+
+    /// Replaces the text from the byte offset `start` to the cursor with `text`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `start` is after the cursor or inside a character.
+    pub fn replace_before_cursor(&mut self, start: usize, text: &str) {
+        self.text.replace_range(start..self.cursor, text);
+        self.cursor = start + text.len();
     }
 
     /// Replaces the text and puts the cursor at its end.
@@ -140,20 +194,32 @@ impl Buffer {
 
     /// Moves the cursor back to the start of a word.
     pub fn word_left(&mut self) {
-        while self.before().is_some_and(|character| !in_word(character)) {
+        while self
+            .before()
+            .is_some_and(|character| !self.in_word(character))
+        {
             self.left();
         }
-        while self.before().is_some_and(in_word) {
+        while self
+            .before()
+            .is_some_and(|character| self.in_word(character))
+        {
             self.left();
         }
     }
 
     /// Moves the cursor forward to the end of a word.
     pub fn word_right(&mut self) {
-        while self.after().is_some_and(|character| !in_word(character)) {
+        while self
+            .after()
+            .is_some_and(|character| !self.in_word(character))
+        {
             self.right();
         }
-        while self.after().is_some_and(in_word) {
+        while self
+            .after()
+            .is_some_and(|character| self.in_word(character))
+        {
             self.right();
         }
     }
@@ -167,7 +233,19 @@ impl Buffer {
         }
         let removed: String = self.text.drain(range.clone()).collect();
         if keep == Keep::Killed {
-            self.killed = removed;
+            let backward = other < self.cursor;
+            match self.ring.last_mut() {
+                // Kills in a row make one text, in the order it stood in.
+                Some(last) if self.killing && backward => last.insert_str(0, &removed),
+                Some(last) if self.killing => last.push_str(&removed),
+                _ => {
+                    if self.ring.len() == RING_SIZE {
+                        self.ring.remove(0);
+                    }
+                    self.ring.push(removed);
+                }
+            }
+            self.killing = true;
         }
         self.cursor = range.start;
     }
@@ -240,17 +318,120 @@ impl Buffer {
 
     /// Inserts the text that was killed last.
     pub fn yank(&mut self) {
-        let killed = std::mem::take(&mut self.killed);
+        let Some(index) = self.ring.len().checked_sub(1) else {
+            return;
+        };
+        self.yank_from(index);
+    }
+
+    fn yank_from(&mut self, index: usize) {
+        let start = self.cursor;
+        let killed = std::mem::take(&mut self.ring[index]);
         self.insert(&killed);
-        self.killed = killed;
+        self.ring[index] = killed;
+        self.yanked = Some((start..self.cursor, index));
+    }
+
+    /// Replaces the text that was just yanked with the one killed before it.
+    pub fn yank_pop(&mut self) {
+        let Some((range, index)) = self.yanked.take() else {
+            return;
+        };
+        // The text may have changed since without the yank having been ended.
+        if self.text.get(range.clone()) != self.ring.get(index).map(String::as_str) {
+            return;
+        }
+        self.text.replace_range(range.clone(), "");
+        self.cursor = range.start;
+        let index = index.checked_sub(1).unwrap_or(self.ring.len() - 1);
+        self.yank_from(index);
+    }
+
+    /// Ends a row of kills: the next kill starts a text of its own.
+    pub fn end_kill(&mut self) {
+        self.killing = false;
+    }
+
+    /// Forgets which text was yanked last: what comes next is no continuation of it.
+    pub fn end_yank(&mut self) {
+        self.yanked = None;
+    }
+
+    /// Moves the cursor forward to the start of the next word.
+    pub fn next_word(&mut self) {
+        while self
+            .after()
+            .is_some_and(|character| self.in_word(character))
+        {
+            self.right();
+        }
+        while self
+            .after()
+            .is_some_and(|character| !self.in_word(character))
+        {
+            self.right();
+        }
+    }
+
+    /// Moves the cursor to the start of the text.
+    pub fn start(&mut self) {
+        self.cursor = 0;
+    }
+
+    /// Kills the line the cursor is in, without its line break.
+    pub fn kill_line(&mut self) {
+        self.cursor = self.line_start();
+        self.remove(self.line_end(), Keep::Killed);
+    }
+
+    /// Kills all of the text.
+    pub fn kill_all(&mut self) {
+        self.cursor = 0;
+        self.remove(self.text.len(), Keep::Killed);
+    }
+
+    /// Changes the letters of the word after the cursor and moves past it.
+    pub fn change_case(&mut self, case: Case) {
+        while self
+            .after()
+            .is_some_and(|character| !self.in_word(character))
+        {
+            self.right();
+        }
+        let start = self.cursor;
+        self.word_right();
+        let word = &self.text[start..self.cursor];
+        let changed = match case {
+            Case::Upper => word.to_uppercase(),
+            Case::Lower => word.to_lowercase(),
+            Case::Capitalized => {
+                let mut characters = word.chars();
+                let first = characters.next().map(char::to_uppercase);
+                let mut changed: String = first.into_iter().flatten().collect();
+                changed.push_str(&characters.as_str().to_lowercase());
+                changed
+            }
+        };
+        self.replace_before_cursor(start, &changed);
+    }
+
+    /// Inserts the word of the shell that stands before the cursor once more.
+    pub fn copy_previous_word(&mut self) {
+        let words = crate::widgets::shell_words(&self.text[..self.cursor]);
+        if let Some(word) = words.last() {
+            let word = self.text[word.clone()].to_owned();
+            self.insert(&word);
+        }
     }
 
     /// Swaps the characters around the cursor, or the last two at the end of the text.
     pub fn transpose(&mut self) {
+        let cursor = self.cursor;
         if self.after().is_none() {
             self.left();
         }
         let (Some(before), Some(after)) = (self.before(), self.after()) else {
+            self.cursor = cursor;
             return;
         };
         let start = self.cursor - before.len_utf8();

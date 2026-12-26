@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 mod dirs;
 mod history;
 mod jobs;
+mod line;
 mod printf;
 mod read;
 
@@ -30,10 +31,10 @@ pub(crate) fn find(name: &[u8]) -> Option<Builtin> {
         b"echo" => echo,
         b"printf" => printf::printf,
         b"test" | b"[" => crate::test::test,
-        b"cd" => dirs::cd,
+        b"cd" => |shell, args| dirs::tracked(shell, args, dirs::cd),
         b"pwd" => dirs::pwd,
-        b"pushd" => dirs::pushd,
-        b"popd" => dirs::popd,
+        b"pushd" => |shell, args| dirs::tracked(shell, args, dirs::pushd),
+        b"popd" => |shell, args| dirs::tracked(shell, args, dirs::popd),
         b"dirs" => dirs::dirs,
         b"exit" => exit,
         b"return" => return_,
@@ -50,6 +51,12 @@ pub(crate) fn find(name: &[u8]) -> Option<Builtin> {
         b"wait" => jobs::wait,
         b"jobs" => jobs::jobs,
         b"history" => history::history,
+        b"bindkey" => line::bindkey,
+        b"zle" => line::zle,
+        b"bind" => line::bind,
+        b"abbr" => line::abbr,
+        b"hook" => line::hook,
+        b"add-zsh-hook" => line::add_zsh_hook,
         b"fg" => jobs::fg,
         b"bg" => jobs::bg,
         b"disown" => jobs::disown,
@@ -823,6 +830,21 @@ fn classify(shell: &mut Shell, name: &[u8]) -> Option<Kind> {
     }
     let path = shell.find_command(name)?;
     crate::test::is_executable_file(&path).then_some(Kind::File(path))
+}
+
+/// What `name` stands for where a command is expected, for the line editor.
+pub(crate) fn command_word(
+    shell: &mut Shell,
+    name: &[u8],
+) -> Option<crate::interactive::CommandWord> {
+    use crate::interactive::CommandWord;
+    Some(match classify(shell, name)? {
+        Kind::Alias(_) => CommandWord::Alias,
+        Kind::Keyword => CommandWord::Keyword,
+        Kind::Function => CommandWord::Function,
+        Kind::Builtin => CommandWord::Builtin,
+        Kind::File(_) => CommandWord::Program,
+    })
 }
 
 /// The line `type` or `command -V` prints for `name`.

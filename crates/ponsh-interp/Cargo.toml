@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 ponsh-expand = { path = "../ponsh-expand" }
 ponsh-history = { path = "../ponsh-history" }
+ponsh-line = { path = "../ponsh-line" }
 ponsh-pattern = { path = "../ponsh-pattern" }
 ponsh-syntax = { path = "../ponsh-syntax" }
 ponsh-sys = { path = "../ponsh-sys" }

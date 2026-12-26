@@ -12,6 +12,21 @@ use ponsh_syntax::ast::{Arg, CommandKind};
 use crate::shell::{Flow, Shell};
 use crate::util::{lossy, os_str};
 
+/// What a name stands for where a command is expected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandWord {
+    /// An alias or an abbreviation.
+    Alias,
+    /// A word of the language, such as `if`.
+    Keyword,
+    /// A function.
+    Function,
+    /// A builtin.
+    Builtin,
+    /// A program.
+    Program,
+}
+
 /// The prompt of a shell whose `PS1` is not set.
 const DEFAULT_PROMPT: &str = "\\s\\$ ";
 
@@ -35,6 +50,35 @@ impl Shell {
     #[must_use]
     pub fn variable(&self, name: &str) -> Option<Vec<u8>> {
         self.lookup(name).map(std::borrow::Cow::into_owned)
+    }
+
+    /// What the name `name` stands for where a command is expected, if anything.
+    pub fn command_word(&mut self, name: &str) -> Option<CommandWord> {
+        if self.line.abbreviations.regular.contains_key(name) {
+            return Some(CommandWord::Alias);
+        }
+        crate::builtins::command_word(self, name.as_bytes())
+    }
+
+    /// The exported variables, as a program started now gets them.
+    #[must_use]
+    pub fn exported(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        let exported = self.vars.iter().filter(|(_, var)| var.exported);
+        exported
+            .filter_map(|(name, var)| Some((name.into(), os_str(var.scalar()?).to_owned())))
+            .collect()
+    }
+
+    /// How many jobs there are.
+    #[must_use]
+    pub fn job_count(&self) -> usize {
+        self.jobs.iter().count()
+    }
+
+    /// The exit statuses of the commands of the last pipeline.
+    #[must_use]
+    pub fn pipe_statuses(&self) -> &[i32] {
+        &self.pipestatus
     }
 
     /// Whether a job is stopped, which a shell warns of before it exits.

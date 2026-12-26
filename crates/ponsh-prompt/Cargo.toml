@@ -1,0 +1,12 @@
+[package]
+name = "ponsh-prompt"
+version = "0.0.0"
+description = "Prompts for the ponsh shell that another program draws"
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ponsh-sys = { path = "../ponsh-sys" }

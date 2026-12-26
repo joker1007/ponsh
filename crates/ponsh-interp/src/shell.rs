@@ -136,6 +136,8 @@ pub struct Shell {
     pub(crate) dir_stack: Vec<Bytes>,
     /// The commands that were typed, once something has asked for them.
     pub(crate) history: Option<ponsh_history::History>,
+    /// What the line editor is set up with.
+    pub(crate) line: crate::line::Line,
     /// The commands that run in the background or are stopped.
     pub(crate) jobs: Jobs,
     /// Whether a person types the commands; see [`Shell::set_interactive`].
@@ -220,6 +222,7 @@ impl Shell {
             terminal: None,
             group: 0,
             original_group: None,
+            line: crate::line::Line::default(),
             modes: None,
             replace_next: false,
             finished: Vec::new(),

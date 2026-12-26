@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 799589698145f92a2e3b567d54f412986d84ecbd715d20549a79c0c640c12788 # shrinks to edits = [Insert("\n"), KillBlankWord, Yank, Up, KillWordForward, Widget("yank-pop")]

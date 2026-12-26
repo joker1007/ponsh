@@ -323,6 +323,7 @@ dependencies = [
  "ponsh-history",
  "ponsh-interp",
  "ponsh-line",
+ "ponsh-prompt",
  "ponsh-syntax",
  "ponsh-sys",
  "ponsh-testkit",
@@ -350,6 +351,7 @@ version = "0.0.0"
 dependencies = [
  "ponsh-expand",
  "ponsh-history",
+ "ponsh-line",
  "ponsh-pattern",
  "ponsh-syntax",
  "ponsh-sys",
@@ -370,6 +372,13 @@ version = "0.0.0"
 dependencies = [
  "ponsh-sys",
  "proptest",
+]
+
+[[package]]
+name = "ponsh-prompt"
+version = "0.0.0"
+dependencies = [
+ "ponsh-sys",
 ]
 
 [[package]]

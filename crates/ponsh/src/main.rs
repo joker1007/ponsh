@@ -7,7 +7,9 @@ use std::{env, fs, io, thread};
 
 use ponsh_interp::Shell;
 
+mod highlight;
 mod interactive;
+mod prompt;
 
 use interactive::Startup;
 

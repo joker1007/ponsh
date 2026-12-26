@@ -1,67 +1,132 @@
 //! The parts of the editor that need no terminal.
 
-use ponsh_line::buffer::Buffer;
-use ponsh_line::keys::{Decoder, Key};
+use ponsh_line::buffer::{Buffer, Case};
+use ponsh_line::keymap::{Binding, Keymap, Lookup, parse_keys, show_keys};
 use ponsh_line::layout::{Position, Prompt};
+use ponsh_line::widgets;
 use proptest::prelude::*;
 
-fn keys(bytes: &[u8]) -> Vec<Key> {
-    Decoder::default().feed(bytes)
+fn widget(name: &str) -> Binding {
+    Binding::Widget(name.to_owned())
 }
 
 #[test]
-fn plain_bytes_are_characters() {
-    assert_eq!(keys(b"a"), [Key::Char('a')]);
+fn key_sequences_are_read_as_zsh_writes_them() {
+    assert_eq!(parse_keys(b"^A^?^["), [0x01, 0x7f, 0x1b]);
     assert_eq!(
-        keys("\u{3042}x".as_bytes()),
-        [Key::Char('\u{3042}'), Key::Char('x')]
+        parse_keys(b"\\eg\\C-x\\M-f"),
+        [0x1b, b'g', 0x18, 0x1b, b'f']
     );
-    assert_eq!(
-        keys(b"\r\t\x7f\x01\x1f"),
-        [
-            Key::Enter,
-            Key::Tab,
-            Key::Backspace,
-            Key::Ctrl('a'),
-            Key::Ctrl('_')
-        ]
-    );
+    assert_eq!(parse_keys(b"^[[1;5C"), b"\x1b[1;5C");
+    assert_eq!(parse_keys(b"\\x41\\101\\n\\\\"), b"AA\n\\");
+    assert_eq!(show_keys(b"\x1b[A\x01\x7f^"), "^[[A^A^?\\^");
 }
 
 #[test]
-fn control_sequences_are_keys() {
-    assert_eq!(
-        keys(b"\x1b[A\x1b[B\x1b[C\x1b[D"),
-        [Key::Up, Key::Down, Key::Right, Key::Left]
-    );
-    assert_eq!(
-        keys(b"\x1bOA\x1b[H\x1b[F\x1b[3~\x1b[1~"),
-        [Key::Up, Key::Home, Key::End, Key::Delete, Key::Home]
-    );
-    assert_eq!(keys(b"\x1b[1;5C\x1b[1;3D"), [Key::WordRight, Key::WordLeft]);
-    assert_eq!(keys(b"\x1bb\x1b\x7f"), [Key::Alt('b'), Key::AltBackspace]);
-    // A sequence that means nothing is dropped whole.
-    assert_eq!(keys(b"\x1b[99~x"), [Key::Char('x')]);
+fn a_keymap_tells_whole_sequences_from_their_beginnings() {
+    let mut keymap = Keymap::default();
+    keymap.bind(b"\x1b[A", widget("up"));
+    keymap.bind(b"\x18", widget("alone"));
+    keymap.bind(b"\x18\x05", widget("longer"));
+    assert_eq!(keymap.lookup(b"\x1b"), Lookup::Prefix);
+    assert_eq!(keymap.lookup(b"\x1b["), Lookup::Prefix);
+    assert_eq!(keymap.lookup(b"\x1b[A"), Lookup::Bound(&widget("up")));
+    assert_eq!(keymap.lookup(b"\x18"), Lookup::Ambiguous(&widget("alone")));
+    assert_eq!(keymap.lookup(b"\x18\x05"), Lookup::Bound(&widget("longer")));
+    assert_eq!(keymap.lookup(b"x"), Lookup::Unbound);
+    assert_eq!(keymap.lookup(b"\x1b[B"), Lookup::Unbound);
+    assert!(keymap.unbind(b"\x18\x05"));
+    assert_eq!(keymap.lookup(b"\x18"), Lookup::Bound(&widget("alone")));
 }
 
 #[test]
-fn a_key_split_over_two_reads_is_one_key() {
-    let mut decoder = Decoder::default();
-    assert_eq!(decoder.feed(b"\x1b["), []);
-    assert_eq!(decoder.feed(b"A"), [Key::Up]);
-    let wide = "\u{3042}".as_bytes();
-    assert_eq!(decoder.feed(&wide[..1]), []);
-    assert_eq!(decoder.feed(&wide[1..]), [Key::Char('\u{3042}')]);
+fn the_keys_of_emacs_are_bound() {
+    let keymap = Keymap::emacs();
+    assert_eq!(keymap.get(b"\x01"), Some(&widget("beginning-of-line")));
+    assert_eq!(keymap.get(b"\x1b[3~"), Some(&widget("delete-char")));
+    assert_eq!(keymap.get(b"\r"), Some(&widget("accept-line")));
 }
 
 #[test]
-fn pasted_text_is_one_key_with_line_feeds() {
-    let mut decoder = Decoder::default();
-    assert_eq!(decoder.feed(b"\x1b[200~echo a\recho"), []);
+fn words_are_what_the_user_says_they_are() {
+    let mut buffer = Buffer::default();
+    buffer.set("cd /usr/local/bin");
+    widgets::edit(&mut buffer, "backward-kill-word");
+    assert_eq!(buffer.text(), "cd /usr/local/");
+    buffer.set_word_chars("/");
+    widgets::edit(&mut buffer, "backward-kill-word");
+    assert_eq!(buffer.text(), "cd ");
+    buffer.set("one two  three");
+    buffer.start();
+    widgets::edit(&mut buffer, "forward-word");
+    assert_eq!(buffer.cursor(), 4);
+    widgets::edit(&mut buffer, "emacs-forward-word");
+    assert_eq!(buffer.cursor(), 7);
+}
+
+#[test]
+fn killed_texts_come_back_in_turn() {
+    let mut buffer = Buffer::default();
+    buffer.set("first second");
+    widgets::edit(&mut buffer, "backward-kill-word");
+    widgets::edit(&mut buffer, "end-of-line");
+    widgets::edit(&mut buffer, "backward-kill-word");
+    assert_eq!(buffer.text(), "");
+    widgets::edit(&mut buffer, "yank");
+    assert_eq!(buffer.text(), "first ");
+    widgets::edit(&mut buffer, "yank-pop");
+    assert_eq!(buffer.text(), "second");
+    widgets::edit(&mut buffer, "yank-pop");
+    assert_eq!(buffer.text(), "first ");
+    // After something else, there is nothing to replace.
+    widgets::edit(&mut buffer, "beginning-of-line");
+    widgets::edit(&mut buffer, "yank-pop");
+    assert_eq!(buffer.text(), "first ");
+}
+
+#[test]
+fn swapping_needs_two_characters() {
+    let mut buffer = Buffer::default();
+    buffer.set("a");
+    widgets::edit(&mut buffer, "transpose-chars");
+    buffer.insert("b");
+    assert_eq!(buffer.text(), "ab");
+    widgets::edit(&mut buffer, "transpose-chars");
+    assert_eq!(buffer.text(), "ba");
+}
+
+#[test]
+fn kills_in_a_row_make_one_text() {
+    let mut buffer = Buffer::default();
+    buffer.set("one two three");
+    widgets::edit(&mut buffer, "backward-kill-word");
+    widgets::edit(&mut buffer, "backward-kill-word");
+    widgets::edit(&mut buffer, "beginning-of-line");
+    widgets::edit(&mut buffer, "kill-word");
+    assert_eq!(buffer.text(), " ");
+    widgets::edit(&mut buffer, "yank");
+    assert_eq!(buffer.text(), "one ");
+    widgets::edit(&mut buffer, "yank-pop");
+    assert_eq!(buffer.text(), "two three ");
+}
+
+#[test]
+fn letters_change_case_and_words_are_copied() {
+    let mut buffer = Buffer::default();
+    buffer.set("hello wORLD again");
+    buffer.start();
+    buffer.change_case(Case::Upper);
+    buffer.change_case(Case::Capitalized);
+    buffer.change_case(Case::Lower);
+    assert_eq!(buffer.text(), "HELLO World again");
+    buffer.set("cp 'a file' ");
+    widgets::edit(&mut buffer, "copy-prev-shell-word");
+    assert_eq!(buffer.text(), "cp 'a file' 'a file'");
     assert_eq!(
-        decoder.feed(b" b\x1b[201~z"),
-        [Key::Paste("echo a\necho b".to_owned()), Key::Char('z')]
+        widgets::shell_words("a 'b c' d\\ e \"f g\""),
+        [0..1, 2..7, 8..12, 13..18]
     );
+    assert!(!widgets::edit(&mut buffer, "no-such-widget"));
 }
 
 #[test]
@@ -146,7 +211,7 @@ fn colors_in_a_prompt_take_no_room() {
     assert_eq!(prompt.shown, "red $ \nnext> ");
     assert_eq!(
         prompt.written,
-        "\u{1b}[31mred\u{1b}[0m \u{1b}]0;title\u{7}$ \r\nnext> "
+        "\u{1b}[31mred\u{1b}[0m \u{1b}]0;title\u{7}$ \u{1b}[K\r\nnext> "
     );
 }
 
@@ -170,6 +235,9 @@ enum Edit {
     KillWordForward,
     Yank,
     Transpose,
+    Widget(&'static str),
+    Cursor(usize),
+    Upper,
 }
 
 fn edit() -> impl Strategy<Value = Edit> {
@@ -192,27 +260,26 @@ fn edit() -> impl Strategy<Value = Edit> {
         Just(Edit::KillWordForward),
         Just(Edit::Yank),
         Just(Edit::Transpose),
+        prop::sample::select(vec![
+            "forward-word",
+            "kill-whole-line",
+            "kill-buffer",
+            "yank-pop",
+            "capitalize-word",
+            "copy-prev-shell-word",
+            "backward-kill-word",
+        ])
+        .prop_map(Edit::Widget),
+        (0_usize..40).prop_map(Edit::Cursor),
+        Just(Edit::Upper),
     ]
 }
 
 proptest! {
     #[test]
-    fn no_bytes_make_the_decoder_panic(chunks in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..12), 0..8)) {
-        let mut decoder = Decoder::default();
-        for chunk in &chunks {
-            decoder.feed(chunk);
-        }
-    }
-
-    #[test]
-    fn typed_text_arrives_whole_however_it_is_split(text in "[^\\p{Cc}]{0,20}", cut in 0_usize..64) {
-        let bytes = text.as_bytes();
-        let cut = cut.min(bytes.len());
-        let mut decoder = Decoder::default();
-        let mut keys = decoder.feed(&bytes[..cut]);
-        keys.extend(decoder.feed(&bytes[cut..]));
-        let typed: Vec<Key> = text.chars().map(Key::Char).collect();
-        prop_assert_eq!(keys, typed);
+    fn any_notation_of_keys_is_read(notation in proptest::collection::vec(any::<u8>(), 0..24)) {
+        let keys = parse_keys(&notation);
+        prop_assert_eq!(parse_keys(show_keys(&keys).as_bytes()), keys);
     }
 
     #[test]
@@ -238,6 +305,9 @@ proptest! {
                 Edit::KillWordForward => buffer.kill_word_forward(),
                 Edit::Yank => buffer.yank(),
                 Edit::Transpose => buffer.transpose(),
+                Edit::Widget(name) => { widgets::edit(&mut buffer, name); }
+                Edit::Cursor(cursor) => buffer.set_cursor(cursor),
+                Edit::Upper => buffer.change_case(Case::Upper),
             }
             prop_assert!(buffer.text().is_char_boundary(buffer.cursor()));
         }
