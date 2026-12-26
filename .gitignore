@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+
+# Lean (formal/)
+.lake/
+
+# bench outputs that are not recorded results
+/bench/tmp/
+
+# local settings
+.claude/settings.local.json
