@@ -1,15 +1,18 @@
 //! What a shell that a person types to needs beyond running commands: a prompt, the
 //! history of what was typed, and command lines that end without ending the shell.
 
+use std::ffi::CString;
 use std::io;
+use std::iter::Peekable;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::str::Chars;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ponsh_history::{Duplicates, Entry, History, Keeping};
 use ponsh_syntax::ast::{Arg, CommandKind};
 
-use crate::shell::{Flow, Shell};
+use crate::shell::{BASH_VERSION, Flow, Shell};
 use crate::util::{lossy, os_str, parse_int};
 
 /// What a name stands for where a command is expected.
@@ -59,6 +62,31 @@ const DEFAULT_PROMPT: &str = "\\s\\$ ";
 
 /// The prompt before the further lines of a command in a shell whose `PS2` is not set.
 const DEFAULT_CONTINUATION: &str = "> ";
+
+/// The format, in the notation of `strftime`, of the time that the escape `escape` of a
+/// prompt stands for; `None` if it is not one for a time. The format of `\D{...}` is
+/// taken from `rest`.
+fn time_format(escape: char, rest: &mut Peekable<Chars<'_>>) -> Option<String> {
+    let format = match escape {
+        't' => "%H:%M:%S",
+        'T' => "%I:%M:%S",
+        '@' => "%I:%M %p",
+        'A' => "%H:%M",
+        'd' => "%a %b %d",
+        'D' if rest.peek() == Some(&'{') => {
+            rest.next();
+            // A format that is not closed reaches to the end, as in bash.
+            let format: String = rest.take_while(|next| *next != '}').collect();
+            return Some(if format.is_empty() {
+                "%X".to_owned()
+            } else {
+                format
+            });
+        }
+        _ => return None,
+    };
+    Some(format.to_owned())
+}
 
 impl Shell {
     /// Runs one command line that was typed. Returns whether the shell goes on.
@@ -141,7 +169,12 @@ impl Shell {
     fn prompt_or(&mut self, name: &str, unset: &str) -> String {
         let raw = self.variable(name);
         let raw = raw.map_or_else(|| unset.to_owned(), |raw| lossy(&raw).into_owned());
-        let decoded = self.decode_prompt(&raw);
+        self.expand_prompt(&raw)
+    }
+
+    /// The prompt that `raw` describes, which is what `${name@P}` gives too.
+    pub(crate) fn expand_prompt(&mut self, raw: &str) -> String {
+        let decoded = self.decode_prompt(raw);
         if !decoded.contains(['$', '`', '\\']) {
             return decoded;
         }
@@ -175,19 +208,23 @@ impl Shell {
         Some(lossy(&expanded).into_owned())
     }
 
+    /// The working directory, with the home directory written as a tilde.
+    fn short_directory(&self) -> String {
+        let text = |name: &str| self.variable(name).map(|value| lossy(&value).into_owned());
+        let pwd = text("PWD").unwrap_or_default();
+        match text("HOME").filter(|home| !home.is_empty() && home != "/") {
+            Some(home) if pwd == home => "~".to_owned(),
+            Some(home) => match pwd.strip_prefix(&home).filter(|rest| rest.starts_with('/')) {
+                Some(rest) => format!("~{rest}"),
+                None => pwd,
+            },
+            None => pwd,
+        }
+    }
+
     fn decode_prompt(&self, raw: &str) -> String {
         let text = |name: &str| self.variable(name).map(|value| lossy(&value).into_owned());
-        let directory = || {
-            let pwd = text("PWD").unwrap_or_default();
-            match text("HOME").filter(|home| !home.is_empty() && home != "/") {
-                Some(home) if pwd == home => "~".to_owned(),
-                Some(home) => match pwd.strip_prefix(&home).filter(|rest| rest.starts_with('/')) {
-                    Some(rest) => format!("~{rest}"),
-                    None => pwd,
-                },
-                None => pwd,
-            }
-        };
+        let directory = || self.short_directory();
         // What a variable or a directory name holds is text, not something to expand.
         let protect = |value: &str| {
             let mut protected = String::with_capacity(value.len());
@@ -198,6 +235,13 @@ impl Shell {
                 protected.push(character);
             }
             protected
+        };
+        let time = |format: &str| {
+            let format = CString::new(format).ok()?;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+            let now = i64::try_from(now.as_secs()).ok()?;
+            let written = ponsh_sys::format_time(&format, now)?;
+            Some(protect(&lossy(&written)))
         };
         let mut out = String::with_capacity(raw.len());
         let mut characters = raw.chars().peekable();
@@ -210,6 +254,10 @@ impl Shell {
                 out.push('\\');
                 break;
             };
+            if let Some(format) = time_format(escape, &mut characters) {
+                out.push_str(&time(&format).unwrap_or_default());
+                continue;
+            }
             match escape {
                 'a' => out.push('\u{7}'),
                 'e' => out.push('\u{1b}'),
@@ -236,11 +284,18 @@ impl Shell {
                     let last = directory.rsplit('/').next().filter(|last| !last.is_empty());
                     out.push_str(&protect(last.unwrap_or(&directory)));
                 }
-                '$' => out.push(if ponsh_sys::user_ids().1 == 0 {
-                    '#'
+                // A dollar sign that the escape made is not the start of an expansion.
+                '$' => out.push_str(if ponsh_sys::user_ids().1 == 0 {
+                    "#"
                 } else {
-                    '$'
+                    "\\$"
                 }),
+                // The version of bash that the shell says it is: 5.2, and 5.2.0.
+                'v' | 'V' => {
+                    let patched = BASH_VERSION.split('(').next().unwrap_or(BASH_VERSION);
+                    let short = patched.rsplit_once('.').map_or(patched, |(short, _)| short);
+                    out.push_str(if escape == 'v' { short } else { patched });
+                }
                 'j' => out.push_str(&self.jobs.iter().count().to_string()),
                 '!' | '#' => {
                     let number = self.history.as_ref().map_or(0, History::len) + 1;

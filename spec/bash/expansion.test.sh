@@ -62,3 +62,28 @@ shopt -s nullglob
 set -- *.none
 echo $#
 ## stdout: 0
+
+#### a prompt is expanded by the P transformation
+HOME=/home/me; who=me
+p='\$HOME|\$who|$who|\D{%%Y lit}|\\|\101\[x\]|\D'; echo "${p@P}"
+shape() { [[ ${1@P} =~ ^$2$ ]] && echo "$1 ok" || echo "$1: ${1@P}"; }
+shape '\t' '[0-2][0-9]:[0-5][0-9]:[0-6][0-9]'
+shape '\T' '[01][0-9]:[0-5][0-9]:[0-6][0-9]'
+shape '\A' '[0-2][0-9]:[0-5][0-9]'
+shape '\@' '[01][0-9]:[0-5][0-9] [AP]M'
+shape '\d' '[A-Z][a-z][a-z] [A-Z][a-z][a-z] [0-3][0-9]'
+shape '\D{%Y-%m}' '[0-9]{4}-[01][0-9]'
+shape '\D{%H' '[0-2][0-9]'
+p='$(echo sub) \w'; cd /; echo "${p@P}"; unset p; echo "[${p@P}]"
+## STDOUT:
+$HOME|$who|me|%Y lit|\|Ax|\D
+\t ok
+\T ok
+\A ok
+\@ ok
+\d ok
+\D{%Y-%m} ok
+\D{%H ok
+sub /
+[]
+## END

@@ -1003,6 +1003,12 @@ impl Shell {
                     "u" => value.map(|text| change_case(text, true, false, None)),
                     "L" => value.map(|text| change_case(text, false, true, None)),
                     "E" => value.map(|text| escape::unescape(text, Dialect::AnsiC).0),
+                    // The marks around what does not move the cursor are for a line editor.
+                    "P" => value.map(|text| {
+                        let mut prompt = self.expand_prompt(&lossy(text)).into_bytes();
+                        prompt.retain(|byte| !matches!(byte, 1 | 2));
+                        prompt
+                    }),
                     "a" => Val::Scalar(Some(self.attribute_flags(name))),
                     "A" => match value {
                         Val::Scalar(Some(text)) => {

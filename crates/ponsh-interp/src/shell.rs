@@ -250,7 +250,7 @@ pub struct Shell {
 }
 
 /// The version of bash whose language and builtins this shell follows.
-const BASH_VERSION: &str = "5.2.0(1)-release";
+pub(crate) const BASH_VERSION: &str = "5.2.0(1)-release";
 
 impl Shell {
     /// Creates a shell named `name` with the positional parameters `args`. Its variables
