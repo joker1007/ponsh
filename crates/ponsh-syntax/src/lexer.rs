@@ -416,7 +416,17 @@ impl Parser<'_> {
                     return token(self, TokenKind::IoNumber(number));
                 }
             } else if byte == b'{' {
-                let name = self.name_len(start + 1);
+                let mut name = self.name_len(start + 1);
+                // An element of an array can hold the descriptor as well.
+                if name > 0 && self.byte(start + 1 + name) == Some(b'[') {
+                    let subscript = self.bytes[start + 2 + name..self.end]
+                        .iter()
+                        .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
+                        .count();
+                    if subscript > 0 && self.byte(start + 2 + name + subscript) == Some(b']') {
+                        name += subscript + 2;
+                    }
+                }
                 if name > 0
                     && self.byte(start + 1 + name) == Some(b'}')
                     && matches!(self.byte(start + 2 + name), Some(b'<' | b'>'))

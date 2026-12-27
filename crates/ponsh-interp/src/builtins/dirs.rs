@@ -2,7 +2,7 @@
 
 use std::os::unix::ffi::OsStringExt;
 
-use super::{operands, print};
+use super::{operands, print, usage};
 use crate::shell::{Exec, Shell};
 use crate::util::{Bytes, describe, lossy, os_str};
 
@@ -85,7 +85,64 @@ pub(super) fn tracked(shell: &mut Shell, args: &[Bytes], builtin: super::Builtin
     Ok(status)
 }
 
+/// `cd`, with what `setopt autopushd` and its relatives add to it.
 pub(super) fn cd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let before = current_dir(shell);
+    let status = match stack_entry(shell, args) {
+        Some(Ok(target)) => i32::from(!change_dir(shell, &target, false)),
+        Some(Err(status)) => return Ok(status),
+        None => cd_plain(shell, args)?,
+    };
+    let now = current_dir(shell);
+    if status == 0 && now != before && shell.zsh_options.contains("autopushd") {
+        if shell.zsh_options.contains("pushdignoredups") {
+            shell
+                .dir_stack
+                .retain(|entry| *entry != before && *entry != now);
+        }
+        shell.dir_stack.push(before);
+    }
+    Ok(status)
+}
+
+/// The directory that `cd +N` or `cd -N` names: the entry `N` of the stack as `dirs -v`
+/// numbers it for `+`, and counted from the other end, also from zero, for `-`;
+/// `pushdminus` gives the signs each other's meaning, as in zsh. It is taken off the stack. `None` if the operand is not of that form or the shell keeps no
+/// stack; the error is the status after a report.
+fn stack_entry(shell: &mut Shell, args: &[Bytes]) -> Option<Result<Bytes, i32>> {
+    let [word] = operands(args) else {
+        return None;
+    };
+    let (sign, digits) = word.split_first()?;
+    if !matches!(sign, b'+' | b'-') || digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if shell.dir_stack.is_empty() && !shell.zsh_options.contains("autopushd") {
+        return None;
+    }
+    let number: usize = lossy(digits).parse().ok()?;
+    let length = shell.dir_stack.len();
+    let from_top = (*sign == b'-') == shell.zsh_options.contains("pushdminus");
+    // Entry zero is the current directory; the stack holds the newest last.
+    let at = if from_top {
+        length.checked_sub(number)
+    } else {
+        Some(number).filter(|&at| at <= length)
+    };
+    match at {
+        Some(at) if at == length => Some(Ok(current_dir(shell))),
+        Some(at) if at < length => Some(Ok(shell.dir_stack.remove(at))),
+        _ => {
+            shell.report(format_args!(
+                "cd: {}: no such entry in dir stack",
+                lossy(word)
+            ));
+            Some(Err(1))
+        }
+    }
+}
+
+fn cd_plain(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut operands = &args[1..];
     let mut physical = false;
     while let Some((first, rest)) = operands.split_first() {
@@ -171,14 +228,26 @@ pub(super) fn pwd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     Ok(print(shell, &line))
 }
 
-/// The directory stack as `dirs` shows it: the current directory first, with the home
-/// directory shortened to a tilde.
-fn stack_line(shell: &Shell) -> Bytes {
+/// How `dirs` writes the stack.
+#[derive(Clone, Copy, Default)]
+struct Listing {
+    /// `-l`: the home directory is written in full.
+    long: bool,
+    /// `-p`: one directory on a line.
+    lines: bool,
+    /// `-v`: one on a line, each with its place in the stack.
+    numbered: bool,
+}
+
+/// The directory stack, the current directory first.
+fn stack_text(shell: &Shell, listing: Listing) -> Bytes {
     let home = shell.lookup("HOME").map(std::borrow::Cow::into_owned);
     let shorten = |path: &[u8]| -> Bytes {
         match home.as_deref().and_then(|home| path.strip_prefix(home)) {
             Some(rest)
-                if home.as_deref() != Some(b"/") && (rest.is_empty() || rest.starts_with(b"/")) =>
+                if !listing.long
+                    && home.as_deref() != Some(b"/")
+                    && (rest.is_empty() || rest.starts_with(b"/")) =>
             {
                 [b"~", rest].concat()
             }
@@ -187,49 +256,162 @@ fn stack_line(shell: &Shell) -> Bytes {
     };
     let current = current_dir(shell);
     let entries = std::iter::once(&current).chain(shell.dir_stack.iter().rev());
-    let mut line = entries
-        .map(|path| shorten(path))
-        .collect::<Vec<Bytes>>()
-        .join(&b' ');
-    line.push(b'\n');
-    line
+    let entries = entries.map(|path| shorten(path));
+    let entries: Vec<Bytes> = if listing.numbered {
+        let numbered = entries
+            .enumerate()
+            .map(|(place, path)| [format!("{place:2}  ").as_bytes(), path.as_slice()].concat());
+        numbered.collect()
+    } else {
+        entries.collect()
+    };
+    let between: &[u8] = if listing.numbered || listing.lines {
+        b"\n"
+    } else {
+        b" "
+    };
+    let mut text = entries.join(between);
+    text.push(b'\n');
+    text
+}
+
+/// The directory stack as `dirs` shows it: the current directory first, with the home
+/// directory shortened to a tilde.
+fn stack_line(shell: &Shell) -> Bytes {
+    stack_text(shell, Listing::default())
 }
 
 pub(super) fn dirs(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
-    if args[1..].iter().any(|arg| arg == b"-c") {
-        shell.dir_stack.clear();
-        return Ok(0);
+    let mut listing = Listing::default();
+    for arg in &args[1..] {
+        let Some(options) = arg.strip_prefix(b"-") else {
+            return usage(shell, args, "too many arguments");
+        };
+        for option in options {
+            match option {
+                b'c' => {
+                    shell.dir_stack.clear();
+                    return Ok(0);
+                }
+                b'l' => listing.long = true,
+                b'p' => listing.lines = true,
+                b'v' => listing.numbered = true,
+                _ => return usage(shell, args, "invalid option"),
+            }
+        }
     }
-    Ok(print(shell, &stack_line(shell)))
+    Ok(print(shell, &stack_text(shell, listing)))
+}
+
+/// The directories as `dirs` lists them: the current one, then the stack from its top.
+fn listed(shell: &Shell) -> Vec<Bytes> {
+    let current = current_dir(shell);
+    std::iter::once(current)
+        .chain(shell.dir_stack.iter().rev().cloned())
+        .collect()
+}
+
+/// The place in the list of `dirs` that `+N` or `-N` names, the second counted from the
+/// end. `None` if `word` is not of that form; the error is a number that is out of range.
+fn listed_at(word: &[u8], length: usize) -> Option<Result<usize, ()>> {
+    let (sign, digits) = word.split_first()?;
+    if !matches!(sign, b'+' | b'-') || digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let number: Option<usize> = lossy(digits).parse().ok();
+    let at = number.filter(|&number| number < length).map(|number| {
+        if *sign == b'+' {
+            number
+        } else {
+            length - 1 - number
+        }
+    });
+    Some(at.ok_or(()))
+}
+
+/// Makes `list`, in the order of `dirs`, the current directory and the stack. Returns
+/// false after a report if the first of them cannot be entered.
+fn enter_listed(shell: &mut Shell, mut list: Vec<Bytes>) -> bool {
+    let first = list.remove(0);
+    if first != current_dir(shell) && !change_dir(shell, &first, false) {
+        return false;
+    }
+    list.reverse();
+    shell.dir_stack = list;
+    true
 }
 
 pub(super) fn pushd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
-    let current = current_dir(shell);
-    let target = match operands(args).first() {
-        Some(target) => target.clone(),
+    let mut words = operands(args);
+    let stay = words.first().is_some_and(|word| word == b"-n");
+    if stay {
+        words = &words[1..];
+    }
+    let mut list = listed(shell);
+    match words.first() {
         // Without an operand, the two directories on top change places.
         None => {
-            if let Some(top) = shell.dir_stack.pop() {
-                top
-            } else {
+            if list.len() < 2 {
                 shell.report(format_args!("pushd: no other directory"));
                 return Ok(1);
             }
+            list.swap(0, 1);
         }
-    };
-    if !change_dir(shell, &target, false) {
+        Some(word) => match listed_at(word, list.len()) {
+            Some(Ok(at)) => list.rotate_left(at),
+            Some(Err(())) => {
+                let word = lossy(word);
+                shell.report(format_args!(
+                    "pushd: {word}: directory stack index out of range"
+                ));
+                return Ok(1);
+            }
+            None if stay => list.insert(1, word.clone()),
+            None => list.insert(0, word.clone()),
+        },
+    }
+    if stay {
+        // Only the stack changes.
+        list.remove(0);
+        list.reverse();
+        shell.dir_stack = list;
+    } else if !enter_listed(shell, list) {
         return Ok(1);
     }
-    shell.dir_stack.push(current);
     Ok(print(shell, &stack_line(shell)))
 }
 
-pub(super) fn popd(shell: &mut Shell, _args: &[Bytes]) -> Exec<i32> {
-    let Some(target) = shell.dir_stack.pop() else {
+pub(super) fn popd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let mut words = operands(args);
+    let stay = words.first().is_some_and(|word| word == b"-n");
+    if stay {
+        words = &words[1..];
+    }
+    let mut list = listed(shell);
+    if list.len() < 2 {
         shell.report(format_args!("popd: directory stack empty"));
         return Ok(1);
+    }
+    let at = match words
+        .first()
+        .map(|word| (word, listed_at(word, list.len())))
+    {
+        None => usize::from(stay),
+        Some((_, Some(Ok(at)))) => at,
+        Some((word, Some(Err(())))) => {
+            let word = lossy(word);
+            shell.report(format_args!(
+                "popd: {word}: directory stack index out of range"
+            ));
+            return Ok(1);
+        }
+        Some((word, None)) => {
+            shell.report(format_args!("popd: {}: invalid argument", lossy(word)));
+            return Ok(2);
+        }
     };
-    if !change_dir(shell, &target, false) {
+    list.remove(at);
+    if !enter_listed(shell, list) {
         return Ok(1);
     }
     Ok(print(shell, &stack_line(shell)))

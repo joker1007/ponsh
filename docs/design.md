@@ -188,7 +188,7 @@ ponsh (bin)          起動、設定読み込み、モード切り替え
 - **`[[ =~ ]]` は libc の `regcomp` と `regexec`** を使う。
 - **`-c` で渡した文字列とスクリプトファイルで違う bash の挙動も合わせる**。`set -u` と `${x?}` のエラーの終了コード (127 と 1)、`$-` の `c`、`FUNCNAME` の末尾の `main`。
 
-M2 の時点で未対応のもの。M6 で埋める。
+M2 の時点で未対応だったもの。M6 でほぼ埋めた (残りは 5.7 の末尾)。
 
 - `select`、`coproc`、エイリアスの展開 (定義と一覧だけできる)
 - `ulimit`、`local -`、`declare -f` の本体の表示、`kill -l` の表、`printf '%(...)T'`、`exec -c` と `-l`
@@ -257,7 +257,7 @@ M4 の時点で未対応のもの。
 
 - vi のキーマップ (`bindkey -v`)。`bindkey -M` で emacs 以外を指定した束縛は読み捨てる
 - 右プロンプト、継続行のプロンプト (`PS2`)
-- `autocd`、`autopushd`、`cd -N`、`path` ビルトイン、`eval-cached`、`PONSH_TRACE` (M6 の dotfiles 移植で扱う)
+- `PONSH_TRACE` (`autocd`、`autopushd`、`cd -N`、`path`、`eval-cached` は M6 で入れた)
 - direnv の組み込み連携 (フックで `direnv export bash` を呼べば動く)
 - 色の変更 (固定)
 - `self-insert` を関数で置き換えること (`KEYS` がない)。ほかのウィジェットは `zle -N 名前 関数` で置き換えられ、元のものは `zle .名前` で呼べる
@@ -294,10 +294,52 @@ M5 の時点で未対応のもの。
 - cobra 流の「語 (説明)」形式の `COMPREPLY` から説明を取り出すこと
 - `complete -E` と `complete -I` は保存するだけで使わない
 - `compgen -c` は重複を除く (bash は `PATH` 上の同名を全部出す)。`compgen -A signal` に `SIGJUNK(32)` などは出さない
-- `ulimit` ビルトイン (M6)。bash-completion の `ulimit -` は `help -s ulimit` を読むので候補が出ない
+- (M6 で `ulimit` を入れた) bash-completion の `ulimit -` は `help -s ulimit` を読む
 - `help` は使い方の 1 行だけを出す
 - エイリアスは構文解析のときではなく、コマンドを実行するときに展開する。行番号とヒアドキュメントは合わせたが、展開の時点が bash と違う場面が残る: 関数の定義より後に作ったエイリアスが、その関数の中でも効く。同じ行の前のコマンドで `unalias` したエイリアスは、その行の残りではもう効かない。エイリアスの値が構文の一部 (`alias x='if true; then'` など) になる使い方はできない
 - 補完のたびに子プロセスへ渡すシグナルの状態は既定に戻す (`ponsh_sys::with_default_signals`)。プロンプトのプログラムも同じ
+
+### 5.7 M6 の実装
+
+bash 互換の残り、zsh の設定を移すための組み込み、lint を入れた。
+
+**bash 互換の残り**
+
+- **`select`** は一覧を標準エラーに出す。列の数と幅、タブでの桁そろえは bash と同じ計算 (`COLUMNS` を見る)。空行で一覧を出し直し、入力が尽きたら状態 1 で終わる。
+- **`coproc`** はパイプを 2 本作ってバックグラウンドのジョブとして起動する。シェル側の端は 60 番以降へ移し、exec で閉じる。配列 (`COPROC` か付けた名前) と `名前_PID` は、プロセスを回収したときに消す。そのとき、スクリプトが自分で閉じたり開き直したりしていない端だけを閉じる。サブシェルは親の coproc の端を閉じる (bash と同じく、サブシェルからは使えない)。
+- **`{名前[添字]}>&-`** のように、配列の要素を fd の置き場にできる (coproc の端を閉じる定番の書き方)。
+- **`shopt -s lastpipe`** は、ジョブ制御が無効のときにパイプラインの最後のコマンドをシェル自身で実行する。標準入力を退避してパイプに付け替え、終わったら戻す。
+- **`TIMEFORMAT`** (`%R` `%U` `%S` `%P`、桁数、`l`)。空なら何も出さない。
+- **関数の受け渡し**: `export -f` した関数は、bash と同じ `BASH_FUNC_名前%%=() { ... }` の形で環境に入れる。bash から起動された ponsh も、ponsh から起動された bash も関数を受け取れる。受け取るときは、値が関数定義 1 つだけに構文解析できたものしか定義しない (定義の後ろにコマンドを付けた値は捨てる。Shellshock の形)。
+- **`declare -f` と `type`** は関数の本体を出す。構文木を整形し直したもので、読み戻すと同じ関数になる。字下げは 2 桁で、bash の出力 (4 桁、行末に `;`) とは一致しない。
+- **`readonly -f`**、**`local -`** (関数を出るときに `set` のオプションを戻す)、**`enable`** (`-n` で組み込みを止めて同名のプログラムを使う)、**`caller`**、**`ulimit`** (`getrlimit` と `setrlimit` は ponsh-sys)、**`type -a`**、**`umask -p`**、**`dirs -v -p -l`**、**`pushd`/`popd` の `+N` `-N` `-n`**、**`hash -t -d -p`**、**`exec -c -l`**、**`printf '%(書式)T'`** (`strftime` は ponsh-sys)、**`${a[@]@A}` `@K` `@k`**、**`for ((...)) { ...; }`**、**`${m['k']}`**。
+- **変数**: `BASH_VERSION` (`5.2.0(1)-release` を名乗る)、`BASH_VERSINFO`、`BASH`、`BASH_SUBSHELL`、`BASH_COMMAND`、`BASH_LINENO`、`EPOCHREALTIME`、`SRANDOM`、`HISTCMD`、`HOSTNAME`、`PONSH_VERSION`。
+- **トラップ**: `RETURN` (関数と `source` の終わり)、`DEBUG` (単純コマンドの前)、`trap -p 名前`。サブシェルの中の `trap -p` は、自分で設定するまで親のものを見せる。
+
+**zsh の設定を移すための組み込み**。どれも bash にない名前で、bash のスクリプトの挙動は変えない。
+
+- **`setopt` / `unsetopt`**: zsh のオプション名をそのまま受ける (大文字と `_` は無視、`no` を前に付けると逆)。`autocd` `extendedglob` `nullglob` などは対応する `shopt` を切り替える。`autopushd` `pushdminus` `pushdignoredups` は `cd` の挙動を変える。履歴や補完のオプションは、ponsh が元からそう動くか対応するものがないので、受け取って覚えるだけ。知らない名前はエラーにする。
+- **`autocd`** (`shopt -s autocd` でも同じ): 対話シェルで、コマンド名がディレクトリなら `cd` する。同じ名前のプログラムがあればそちらが先。
+- **`cd -N` / `cd +N`**: ディレクトリスタックの N 番目へ移り、その項目をスタックから抜く。スタックが空で `autopushd` もないときは、bash と同じく不正なオプションとして扱う。
+- **`path`**: `path prepend dir ...` はあるディレクトリだけを `PATH` の前に足し、重複を消す。zsh の `typeset -U path; path=(dir(N-/) $path)` に当たる。`append` `remove` `dedup` もある。
+- **`eval-cached コマンド 引数...`**: プログラムの出力を `eval` し、`$XDG_CACHE_HOME/ponsh/eval-cached/` に残す。次からは残したものを読む。キーは実行ファイルの実体のパスと引数で、ファイルの先頭に更新時刻とサイズを書いておき、違っていれば取り直す。失敗したコマンドの出力は残さず、読みもしない。書き込みは別名で書いてから `rename` する。ディレクトリは 0700 で作り、読むのはディレクトリとファイルが自分のもので他人が書けないときだけ。環境変数はキーに入らないので、出力が環境で変わるコマンドには向かない。
+- **設定の例** を `examples/dotfiles/` に置いた。`~/dotfiles` の zshenv、main.zsh、aliases.zsh、peco.zsh を ponsh の書き方に直したもので、対応表を README に書いた。peco のウィジェット 8 個は、`fc -l` を `history` に、引用符なしの変数を引用符付きに直しただけで動く。
+
+**lint** (`ponsh --lint ファイル...`、`ponsh_syntax::lint`)
+
+- zsh だけの書き方を本文から探す: `${(z)...}`、`*(N-/)`、`&!`、`>!`、`=(...)`、`$+commands[...]`、`$name[1]`、`${name:t}`、`path=(...)`、`alias -g`、`typeset -U`、`print` `autoload` `zstyle` などのコマンド、`**/` (globstar が要る)、エスケープを含む `echo`、閉じ波括弧の前に `;` がない 1 行の関数。構文解析できないファイルでも調べられる。ヒアドキュメントの本文と、行をまたぐ引用の中は調べない (構文解析できたときだけ)。
+- 構文解析できたら、木をたどって引用符のない `$var` を探す。対象は bash が単語分割する場所だけ: コマンドの引数、`for` の語、配列の要素、リダイレクト先。代入の右辺、`[[ ]]`、`case` の対象、ヒアストリングは分割されないので挙げない。`$?` や `${#x}`、`${x:+...}` も挙げない。`[[ x =~ "..." ]]` の引用された正規表現 (bash では文字列として比べる) も挙げる。
+- 出力は `ファイル:行:桁: 種類: 説明`。見つかれば状態 1、読めないファイルがあれば 2。
+- ユーザーの peco.zsh と main.zsh にかけると、手で直した箇所 (引用符 7 か所、`fc`、`alias -g`、`autoload`、`_autols () { ... }` の `;`) がすべて挙がる。
+
+M6 の時点で未対応のもの。
+
+- `${x~}` と `${x~~}`、`$x{1,2}` の展開の順、値のない `declare -a a` の表示 (`=()` が付く)、引数が多すぎる `exit`、`cd //`、`fc`、`bind -X` の一覧
+- `declare -f` の字下げと `BASH_COMMAND` の空白 (`2>/dev/null` を `2> /dev/null` にしない) は bash と一致しない
+- `declare -p` の連想配列の順は bash のハッシュ順に合わせていない (キーの順で出す)
+- UTF-8 でないバイトを含むスクリプトは読めないまま
+- `DEBUG` トラップは単純コマンドの前だけで走る (bash は `for` や `case` の頭でも走る)。関数の中では走らない。`set -T` と `extdebug` はない
+- `setopt` の履歴と補完のオプションは覚えるだけで、切り替えはできない
 
 ## 6. 対話機能
 
@@ -524,6 +566,16 @@ Lean の試行 (パターン照合) は M1 と並行して始める。(M2 の終
 - spec は 783 件 (M5 で 136 件: `compgen` `complete` `compopt`、エイリアス、bash-completion が頼る挙動)。ponsh と bash の両方で全件が通る。
 - `ponsh-complete` の部品のテストは 18 件。うち 4 件はプロパティテスト (引用した候補をシェルが読むと元に戻る、bash 流の分割は元の行を覆う、など)。
 - レビューで見つかって直したもの: carapace の色の指定に ASCII でない文字があるとパニックする、ヒアドキュメント付きのコマンドでエイリアスが効かない、メニューの上下移動が描いた行とずれる、`complete -r` が `-D` `-E` `-I` を残す、carapace とプロンプトのプログラムがシェルのシグナルの状態を引き継ぐ、`carapace --list` が 1 回遅れるとそのセッションで carapace を使わなくなる。
+
+### 10.5 M6 の結果
+
+2026-12-27 に計測。
+
+- **外部ツールの初期化スクリプトが無改造で動く**。sdkman-init.sh、`rbenv init - bash`、`direnv hook bash`、`zoxide init bash`、`starship init bash`、fzf、asdf、broot、gcloud の `path.bash.inc`、vivid、gh、carapace、aws の補完を bash と ponsh で読み、その後の関数や変数の状態を出力させて比べた。14 個のうち 13 個が bash と同じ出力になる。navi だけ `bind -X` の一覧の行が違う。
+- spec は 824 件 (M6 で 41 件: `spec/bash/bash-rest.test.sh`)。ponsh と bash の両方で全件が通る。
+- pty を通したシナリオテストは 32 件 (M6 で 2 件: autocd と `cd -N`、移植例の peco ウィジェット)。スクリプトとして走らせる結合テストは 6 件 (`path`、`eval-cached` が 2 件、`setopt`、`--lint`、移植例がエラーなく読めること)。lint の単体テストは 6 件。
+- レビューで見つかって直したもの: lint が ASCII でない文字を含むスクリプトでパニックする (2 か所)、`ponsh --lint ... | head` がパニックする、coproc のパイプが後から作ったサブシェルに残って coproc に入力の終わりが届かない、coproc が終わるとスクリプトが同じ番号で開き直した fd を閉じてしまう、連想配列のキーの引用符を展開した後の値から外していた、`TIMEFORMAT` の ASCII でない文字が壊れる、`DEBUG` トラップが関数の中でも走る、`eval-cached` が他人の書けるディレクトリのキャッシュを読む、lint がヒアドキュメントの本文と複数行の引用の中まで調べる、環境から取り込む関数の名前を確かめていない。
+- zsh から切り替える前に残っていること: `examples/dotfiles/` を `~/.config/ponsh/` に置くこと、`ponsh --lint` で残りの zsh の設定を直すこと。M6 ではユーザーのホームには何も書いていない。
 
 ## 11. 実装の方針
 

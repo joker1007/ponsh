@@ -16,7 +16,7 @@ use crate::escape::{self, Dialect};
 use crate::fields::{Field, Fields};
 use crate::shell::{Chunk, Exec, Flow, Shell};
 use crate::util::{Bytes, c_string, char_len, chars, int_bytes, is_name, lossy};
-use crate::vars::Value;
+use crate::vars::{Value, Var};
 
 /// How many parsed arithmetic expressions are kept before the cache starts over.
 const ARITH_CACHE_LIMIT: usize = 4096;
@@ -665,7 +665,20 @@ impl Shell {
                     star: true,
                 },
                 Some(Subscript::Index(word)) => {
-                    let key = self.expand_string(cx.chunk, word)?;
+                    // The key of an associative array can be written in single quotes,
+                    // which are then no part of it.
+                    let written = word.span.text(&cx.chunk.source);
+                    let quoted = written
+                        .strip_prefix('\'')
+                        .and_then(|rest| rest.strip_suffix('\''))
+                        .filter(|inner| !inner.contains('\''));
+                    let is_assoc = |var: &Var| matches!(var.value, Some(Value::Assoc(_)));
+                    let key = match quoted {
+                        Some(inner) if self.array(name).is_some_and(is_assoc) => {
+                            inner.as_bytes().to_vec()
+                        }
+                        _ => self.expand_string(cx.chunk, word)?,
+                    };
                     match self.element(name, &key) {
                         Ok(value) => Val::Scalar(value),
                         Err(message) => return self.fail(format_args!("{message}")),
@@ -996,17 +1009,66 @@ impl Shell {
                     "a" => Val::Scalar(Some(self.attribute_flags(name))),
                     "A" => match value {
                         Val::Scalar(Some(text)) => {
-                            let mut statement = format!("{name}=").into_bytes();
+                            let flags = self.attribute_flags(name);
+                            let mut statement = if flags.is_empty() {
+                                format!("{name}=").into_bytes()
+                            } else {
+                                format!("declare -{} {name}=", lossy(&flags)).into_bytes()
+                            };
                             statement.extend_from_slice(&escape::quote_single(&text));
                             Val::Scalar(Some(statement))
                         }
+                        Val::List { .. } if self.array(name).is_some() => {
+                            let var = self.array(name);
+                            let declared = var.map(|var| crate::builtins::declaration(name, var));
+                            let declared = declared.unwrap_or_default();
+                            Val::Scalar(Some(declared.trim_ascii_end().to_vec()))
+                        }
                         value => value,
+                    },
+                    "K" | "k" => match (value, self.array(name)) {
+                        (Val::List { star, .. }, Some(var)) => {
+                            let quoted = operator == "K";
+                            let mut items = Vec::new();
+                            let pairs: Vec<(Bytes, Bytes)> = match &var.value {
+                                Some(Value::Indexed(elements)) => elements
+                                    .iter()
+                                    .map(|(key, element)| (int_bytes(*key), element.clone()))
+                                    .collect(),
+                                Some(Value::Assoc(elements)) => elements
+                                    .iter()
+                                    .map(|(key, element)| (key.clone(), element.clone()))
+                                    .collect(),
+                                _ => Vec::new(),
+                            };
+                            for (key, element) in pairs {
+                                items.push(key);
+                                items.push(if quoted {
+                                    crate::builtins::double_quoted(&element)
+                                } else {
+                                    element
+                                });
+                            }
+                            if quoted {
+                                Val::Scalar(Some(items.join(&b' ')))
+                            } else {
+                                Val::List { items, star }
+                            }
+                        }
+                        (Val::Scalar(None), _) => Val::Scalar(None),
+                        (value, _) => value.map(escape::quote_single),
                     },
                     _ => value,
                 }
             }
             ParamOp::PrefixNames { .. } => value,
         }))
+    }
+
+    /// The variable `name` if it is an array.
+    fn array(&self, name: &str) -> Option<&Var> {
+        let var = self.vars.get(&self.resolve(name))?;
+        matches!(var.value, Some(Value::Indexed(_) | Value::Assoc(_))).then_some(var)
     }
 
     /// The letters of the attributes of `name`, as `declare -p` shows them.

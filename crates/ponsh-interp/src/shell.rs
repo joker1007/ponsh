@@ -54,6 +54,17 @@ pub(crate) struct Function {
     pub(crate) file: Bytes,
 }
 
+/// A command that `coproc` started, with the pipes to and from it.
+#[derive(Debug, Clone)]
+pub(crate) struct Coprocess {
+    pub(crate) pid: ponsh_sys::Pid,
+    /// The array that holds the descriptors.
+    pub(crate) name: String,
+    /// The end the shell reads of the pipe from the command, and the end it writes of the
+    /// pipe to it; `None` once the script has closed it or put something else there.
+    pub(crate) fds: [Option<ponsh_sys::Fd>; 2],
+}
+
 /// The options of `set`.
 #[derive(Debug, Clone, Copy, Default)]
 #[expect(
@@ -125,6 +136,32 @@ pub struct Shell {
     pub(crate) shopts: Shopts,
     /// The commands of `trap`, by condition: `EXIT`, `ERR` or a signal name.
     pub(crate) traps: BTreeMap<String, Bytes>,
+    /// The options that `setopt` turned on, by their names in zsh.
+    pub(crate) zsh_options: std::collections::BTreeSet<&'static str>,
+    /// The builtins that `enable -n` turned off.
+    pub(crate) disabled_builtins: std::collections::BTreeSet<Bytes>,
+    /// For each function being run, the options to put back when it returns, if it asked
+    /// for that with `local -`.
+    pub(crate) local_options: Vec<Option<Options>>,
+    /// The coprocesses that run.
+    pub(crate) coprocesses: Vec<Coprocess>,
+    /// The functions that `readonly -f` keeps from being changed or removed.
+    pub(crate) readonly_functions: std::collections::BTreeSet<Bytes>,
+    /// The functions that programs started by the shell are given, as `export -f` asks.
+    pub(crate) exported_functions: std::collections::BTreeSet<Bytes>,
+    /// The traps of the shell a subshell came from, which `trap` lists until the subshell
+    /// sets one of its own.
+    pub(crate) parent_traps: Option<BTreeMap<String, Bytes>>,
+    /// Whether a `DEBUG` trap is set, which runs before every simple command.
+    pub(crate) debug_armed: bool,
+    /// The command a trap interrupted, for `BASH_COMMAND` while the trap runs.
+    pub(crate) trap_command: Option<Bytes>,
+    /// Where the simple command being run ends in its source.
+    pub(crate) command_end: u32,
+    /// The lines the running functions were called from, innermost last.
+    pub(crate) call_lines: Vec<i64>,
+    /// How many subshells deep this process is.
+    pub(crate) subshell_depth: u32,
     /// How many enclosing constructs test the status, which keeps `set -e` from acting.
     pub(crate) no_errexit: u32,
     /// The functions being run, innermost last.
@@ -194,15 +231,23 @@ pub struct Shell {
     pub(crate) trap_running: bool,
 }
 
+/// The version of bash whose language and builtins this shell follows.
+const BASH_VERSION: &str = "5.2.0(1)-release";
+
 impl Shell {
     /// Creates a shell named `name` with the positional parameters `args`. Its variables
     /// start as the environment of the process.
     #[must_use]
     pub fn new(name: Vec<u8>, args: Vec<Vec<u8>>) -> Self {
         let mut vars = Vars::default();
+        let mut functions = Vec::new();
         for (key, value) in std::env::vars_os() {
             let key = key.into_vec();
-            if is_name(&key) {
+            // The way bash hands a function on to the shells it starts.
+            let function = key.strip_prefix(b"BASH_FUNC_");
+            if let Some(name) = function.and_then(|name| name.strip_suffix(b"%%")) {
+                functions.push((name.to_vec(), value.into_vec()));
+            } else if is_name(&key) {
                 let var = vars.entry(&String::from_utf8_lossy(&key));
                 var.value = Some(Value::Scalar(value.into_vec()));
                 var.exported = true;
@@ -222,6 +267,18 @@ impl Shell {
             options: Options::default(),
             shopts: Shopts::default(),
             traps: BTreeMap::new(),
+            zsh_options: std::collections::BTreeSet::new(),
+            disabled_builtins: std::collections::BTreeSet::new(),
+            local_options: Vec::new(),
+            coprocesses: Vec::new(),
+            readonly_functions: std::collections::BTreeSet::new(),
+            exported_functions: std::collections::BTreeSet::new(),
+            parent_traps: None,
+            debug_armed: false,
+            trap_command: None,
+            command_end: 0,
+            call_lines: Vec::new(),
+            subshell_depth: 0,
             no_errexit: 0,
             call_stack: Vec::new(),
             traps_armed: false,
@@ -260,6 +317,9 @@ impl Shell {
             trap_running: false,
         };
         shell.init_vars();
+        for (name, definition) in functions {
+            shell.import_function(&name, &definition);
+        }
         shell
     }
 
@@ -276,7 +336,25 @@ impl Shell {
         };
         set(self, "HOSTTYPE", arch.as_bytes().to_vec());
         set(self, "OSTYPE", system.as_bytes().to_vec());
+        let host = std::fs::read_to_string("/proc/sys/kernel/hostname");
+        let host = host.map_or_else(|_| "localhost".to_owned(), |host| host.trim().to_owned());
+        set(self, "HOSTNAME", host.into_bytes());
         set(self, "MACHTYPE", format!("{arch}-pc-{system}").into_bytes());
+        // Scripts ask these whether the shell is new enough for what they do.
+        set(self, "BASH_VERSION", BASH_VERSION.as_bytes().to_vec());
+        let machine = format!("{arch}-pc-{system}");
+        let version = ["5", "2", "0", "1", "release", machine.as_str()];
+        let version = (0..).zip(version.map(|part| part.as_bytes().to_vec()));
+        self.vars.entry("BASH_VERSINFO").value = Some(Value::Indexed(version.collect()));
+        self.vars.entry("BASH_VERSINFO").readonly = true;
+        if let Ok(program) = std::env::current_exe() {
+            set(self, "BASH", program.as_os_str().as_bytes().to_vec());
+        }
+        set(
+            self,
+            "PONSH_VERSION",
+            env!("CARGO_PKG_VERSION").as_bytes().to_vec(),
+        );
         set(self, "PPID", int_bytes(i64::from(ponsh_sys::parent_pid())));
         let (uid, euid) = ponsh_sys::user_ids();
         set(self, "UID", int_bytes(i64::from(uid)));
@@ -403,6 +481,25 @@ impl Shell {
             }
             "PIPESTATUS" => i64::from(self.pipestatus.first().copied().unwrap_or(self.status)),
             "SHELLOPTS" => return Some(Cow::Owned(self.shell_options().into_bytes())),
+            "BASH_SUBSHELL" => i64::from(self.subshell_depth),
+            "BASH_COMMAND" => return Some(Cow::Owned(self.current_command())),
+            "BASH_LINENO" => self.call_lines.last().copied()?,
+            "EPOCHREALTIME" => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                let now = now.unwrap_or_default();
+                let text = format!("{}.{:06}", now.as_secs(), now.subsec_micros());
+                return Some(Cow::Owned(text.into_bytes()));
+            }
+            "SRANDOM" => {
+                use std::hash::{BuildHasher as _, Hasher as _};
+                // The keys of a fresh hasher come from the system's source of randomness.
+                let random = std::collections::hash_map::RandomState::new();
+                i64::from(u32::try_from(random.build_hasher().finish() >> 32).unwrap_or(0))
+            }
+            "HISTCMD" => {
+                let entries = self.history.as_ref().map_or(0, ponsh_history::History::len);
+                i64::try_from(entries).unwrap_or(i64::MAX).saturating_add(1)
+            }
             "BASH_SOURCE" => {
                 let files = self.dynamic_array(name)?;
                 return files.into_iter().next().map(Cow::Owned);
@@ -414,6 +511,23 @@ impl Shell {
             }
         };
         Some(Cow::Owned(int_bytes(dynamic)))
+    }
+
+    /// How many seconds ago the shell started.
+    pub(crate) fn seconds_running(&self) -> i64 {
+        i64::try_from(self.started.elapsed().as_secs()).unwrap_or(i64::MAX)
+    }
+
+    /// The text of the simple command being run, or of the one a trap interrupted.
+    fn current_command(&self) -> Bytes {
+        if let Some(command) = &self.trap_command {
+            return command.clone();
+        }
+        let Some((source, start)) = &self.position else {
+            return Bytes::new();
+        };
+        let text = source.get(*start as usize..self.command_end as usize);
+        text.unwrap_or_default().as_bytes().to_vec()
     }
 
     pub(crate) fn line_number(&self) -> i64 {
@@ -466,6 +580,11 @@ impl Shell {
                     functions.map(|function| function.file.clone()).collect();
                 files.extend(self.sources.iter().rev().cloned());
                 Some(files)
+            }
+            "BASH_LINENO" => {
+                // Where each function was called from; the script itself was not called.
+                let lines = self.call_lines.iter().rev().copied().chain([0]);
+                Some(lines.map(int_bytes).collect())
             }
             "PIPESTATUS" if self.pipestatus.is_empty() => {
                 Some(vec![int_bytes(i64::from(self.status))])

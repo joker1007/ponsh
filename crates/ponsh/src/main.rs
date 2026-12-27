@@ -19,8 +19,7 @@ use interactive::Startup;
 /// reserved, not used, until they do.
 const STACK_SIZE: usize = 1 << 30;
 
-const USAGE: &str =
-    "usage: ponsh [-i] [--norc] [-c command [name [argument ...]]] [script [argument ...]]";
+const USAGE: &str = "usage: ponsh [-i] [--norc] [-c command [name [argument ...]]] [script [argument ...]]\n       ponsh --lint script ...";
 
 /// What the command line asks the shell to run.
 struct Invocation {
@@ -137,7 +136,45 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
     u8::try_from(shell.finish()).unwrap_or(1)
 }
 
+/// `ponsh --lint script ...`: writes what in the scripts means another thing under the
+/// rules of bash than in zsh, a line for each finding. The status is 1 if there is any and
+/// 2 if a script cannot be read.
+fn lint(scripts: impl Iterator<Item = OsString>) -> ExitCode {
+    use std::io::Write as _;
+
+    let mut out = io::stdout().lock();
+    let mut status = 0;
+    let mut checked = false;
+    for script in scripts {
+        checked = true;
+        let source = match fs::read_to_string(&script) {
+            Ok(source) => source,
+            Err(error) => {
+                eprintln!("ponsh: {}: {error}", script.display());
+                status = 2;
+                continue;
+            }
+        };
+        for finding in ponsh_syntax::lint::lint(&source) {
+            status = status.max(1);
+            // Whoever read the findings may have seen enough of them.
+            if writeln!(out, "{}:{finding}", script.display()).is_err() {
+                return ExitCode::from(status);
+            }
+        }
+    }
+    if !checked {
+        eprintln!("ponsh: --lint: a script is required\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    ExitCode::from(status)
+}
+
 fn main() -> ExitCode {
+    let mut args = env::args_os();
+    if args.nth(1).is_some_and(|first| first == "--lint") {
+        return lint(args);
+    }
     let invocation = match invocation(env::args_os()) {
         Ok(invocation) => invocation,
         Err(message) => {

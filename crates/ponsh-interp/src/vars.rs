@@ -170,6 +170,13 @@ impl Vars {
         }
     }
 
+    /// Leaves no variable for the programs that the shell starts.
+    pub(crate) fn unexport_all(&mut self) {
+        for var in self.table.values_mut() {
+            var.exported = false;
+        }
+    }
+
     /// Every variable, in no particular order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Var)> {
         self.table.iter().map(|(name, var)| (name.as_str(), var))

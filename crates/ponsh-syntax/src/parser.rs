@@ -592,7 +592,15 @@ impl<'s> Parser<'s> {
             self.next()?;
         }
         self.skip_newlines()?;
-        let body = self.do_group()?;
+        // Braces can stand for do and done here.
+        let body = if self.peek()? == Peek::Word("{") {
+            self.next()?;
+            let list = self.body()?;
+            self.expect_keyword("}", "`}`")?;
+            list
+        } else {
+            self.do_group()?
+        };
         Ok(CommandKind::ArithFor(ArithForCommand {
             init,
             condition,

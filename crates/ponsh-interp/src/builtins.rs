@@ -14,12 +14,14 @@ use std::fmt::Write as _;
 
 mod complete;
 mod dirs;
+mod extra;
 mod help;
 mod history;
 mod jobs;
 mod line;
 mod printf;
 mod read;
+mod ulimit;
 
 /// A builtin command. The first argument is the name it was called by. The result is the
 /// exit status.
@@ -75,12 +77,70 @@ pub(crate) fn find(name: &[u8]) -> Option<Builtin> {
         b"umask" => umask,
         b"alias" => alias,
         b"unalias" => unalias,
+        b"caller" => caller,
+        b"ulimit" => ulimit::ulimit,
+        b"enable" => enable,
+        b"setopt" | b"unsetopt" => extra::setopt,
+        b"path" => extra::path,
+        b"eval-cached" => extra::eval_cached,
         b"hash" => hash,
         b"help" => help::help,
         b"kill" => kill,
         b"times" => times,
         _ => return None,
     })
+}
+
+/// The builtin spelled `name`, unless `enable -n` turned it off.
+pub(crate) fn enabled(shell: &Shell, name: &[u8]) -> Option<Builtin> {
+    find(name).filter(|_| !shell.disabled_builtins.contains(name))
+}
+
+/// `enable [-n] [-a] [-p] [name ...]`: turns builtins on or off, so that a program of the
+/// name can be run instead, or lists them.
+fn enable(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let mut names = operands(args);
+    let (mut disable, mut all) = (false, false);
+    while let Some((first, rest)) = names.split_first() {
+        let options = first
+            .strip_prefix(b"-")
+            .filter(|options| !options.is_empty());
+        let Some(options) = options else {
+            break;
+        };
+        for option in options {
+            match option {
+                b'n' => disable = true,
+                b'a' => all = true,
+                b'p' | b's' => {}
+                _ => return usage(shell, args, "invalid option"),
+            }
+        }
+        names = rest;
+    }
+    if names.is_empty() {
+        let mut listing = String::new();
+        for name in NAMES {
+            let disabled = shell.disabled_builtins.contains(name.as_bytes());
+            if all || disabled == disable {
+                let flag = if disabled { "-n " } else { "" };
+                let _ = writeln!(listing, "enable {flag}{name}");
+            }
+        }
+        return Ok(print(shell, listing.as_bytes()));
+    }
+    let mut status = 0;
+    for name in names {
+        if find(name).is_none() && !is_declaration(name) {
+            shell.report(format_args!("enable: {}: not a shell builtin", lossy(name)));
+            status = 1;
+        } else if disable {
+            shell.disabled_builtins.insert(name.clone());
+        } else {
+            shell.disabled_builtins.remove(name);
+        }
+    }
+    Ok(status)
 }
 
 /// The names of the builtins, in order.
@@ -96,6 +156,7 @@ pub(crate) const NAMES: &[&str] = &[
     "bindkey",
     "break",
     "builtin",
+    "caller",
     "cd",
     "command",
     "compgen",
@@ -103,12 +164,16 @@ pub(crate) const NAMES: &[&str] = &[
     "completer",
     "compopt",
     "continue",
+    "declare",
     "dirs",
     "disown",
     "echo",
+    "enable",
     "eval",
+    "eval-cached",
     "exec",
     "exit",
+    "export",
     "false",
     "fg",
     "getopts",
@@ -119,15 +184,19 @@ pub(crate) const NAMES: &[&str] = &[
     "jobs",
     "kill",
     "let",
+    "local",
     "mapfile",
+    "path",
     "popd",
     "printf",
     "pushd",
     "pwd",
     "read",
     "readarray",
+    "readonly",
     "return",
     "set",
+    "setopt",
     "shift",
     "shopt",
     "source",
@@ -136,16 +205,14 @@ pub(crate) const NAMES: &[&str] = &[
     "trap",
     "true",
     "type",
+    "typeset",
+    "ulimit",
     "umask",
     "unalias",
     "unset",
+    "unsetopt",
     "wait",
     "zle",
-    "declare",
-    "export",
-    "local",
-    "readonly",
-    "typeset",
 ];
 
 /// The reserved words.
@@ -421,6 +488,18 @@ impl Shell {
         names.join(":")
     }
 
+    /// Turns the option `name` of `shopt` on or off, if there is one.
+    pub(crate) fn set_shopt(&mut self, name: &str, on: bool) {
+        if let Some(option) = self.shopt_by_name(name) {
+            *option = on;
+        }
+    }
+
+    /// Whether the option `name` of `shopt` is on.
+    pub(crate) fn shopt(&mut self, name: &str) -> bool {
+        self.shopt_by_name(name).is_some_and(|option| *option)
+    }
+
     /// The option of `shopt` spelled `name`.
     fn shopt_by_name(&mut self, name: &str) -> Option<&mut bool> {
         let options = &mut self.shopts;
@@ -489,7 +568,7 @@ const SHOPT_OPTIONS: &[&str] = &[
 ];
 
 /// A value as `set` and `declare -p` print it inside double quotes.
-fn double_quoted(text: &[u8]) -> Bytes {
+pub(crate) fn double_quoted(text: &[u8]) -> Bytes {
     let mut out = Bytes::with_capacity(text.len() + 2);
     out.push(b'"');
     for &byte in text {
@@ -662,6 +741,20 @@ fn shopt(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     Ok(status)
 }
 
+/// Takes the function `name` away. Reports it and returns false if `readonly -f` keeps it.
+fn remove_function(shell: &mut Shell, name: &[u8]) -> bool {
+    if shell.readonly_functions.contains(name) {
+        let name = lossy(name);
+        shell.report(format_args!(
+            "unset: {name}: cannot unset: readonly function"
+        ));
+        return false;
+    }
+    shell.functions.remove(name);
+    shell.exported_functions.remove(name);
+    true
+}
+
 fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut names = &args[1..];
     let mut functions = false;
@@ -682,7 +775,9 @@ fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut status = 0;
     for name in names {
         if functions {
-            shell.functions.remove(name);
+            if !remove_function(shell, name) {
+                status = 1;
+            }
             continue;
         }
         let text = lossy(name).into_owned();
@@ -702,8 +797,8 @@ fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             shell.report(format_args!("unset: {message}"));
             status = 1;
         }
-        if !existed && !variables {
-            shell.functions.remove(name);
+        if !existed && !variables && !remove_function(shell, name) {
+            status = 1;
         }
     }
     Ok(status)
@@ -758,7 +853,10 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     shell.source_depth += 1;
     shell.sources.push(path.unwrap_or_default());
     shell.status = 0;
-    let result = shell.run_text(&lossy(&text));
+    let mut result = shell.run_text(&lossy(&text));
+    if matches!(result, Ok(()) | Err(Flow::Return)) {
+        result = shell.run_trap("RETURN").and(result);
+    }
     shell.sources.pop();
     shell.source_depth -= 1;
     if let Some(saved) = saved {
@@ -798,8 +896,23 @@ fn trap(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     }
     let listing = operands.is_empty() || operands[0] == b"-p";
     if listing {
+        // With names after -p, only their traps.
+        let mut wanted = Vec::new();
+        for condition in operands.iter().skip(1) {
+            let Some(name) = condition_name(condition) else {
+                shell.report(format_args!(
+                    "trap: {}: invalid signal specification",
+                    lossy(condition)
+                ));
+                return Ok(1);
+            };
+            wanted.push(name);
+        }
         let mut text = Bytes::new();
-        for (name, command) in &shell.traps {
+        for (name, command) in shell.parent_traps.as_ref().unwrap_or(&shell.traps) {
+            if !wanted.is_empty() && !wanted.contains(name) {
+                continue;
+            }
             text.extend_from_slice(b"trap -- ");
             text.extend_from_slice(&escape::quote_single(command));
             let prefix = if ponsh_sys::signal_number(name).is_some() {
@@ -821,6 +934,7 @@ fn trap(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         (action != b"-").then(|| action.clone())
     };
     let mut status = 0;
+    shell.parent_traps = None;
     for condition in operands {
         let Some(name) = condition_name(condition) else {
             shell.report(format_args!(
@@ -851,7 +965,41 @@ fn trap(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             }
         }
     }
+    shell.debug_armed = shell.traps.contains_key("DEBUG");
     Ok(status)
+}
+
+/// `caller [n]`: the line a running function was called from and the file it is in, with
+/// the name of the function that called when `n` is given.
+fn caller(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let operands = operands(args);
+    let frame = match operands.first().map(|frame| parse_int(frame)) {
+        None => 0,
+        Some(Some(frame)) => usize::try_from(frame).unwrap_or(usize::MAX),
+        Some(None) => return usage(shell, args, "invalid number"),
+    };
+    let lines = shell.elements("BASH_LINENO");
+    let (names, files) = (shell.elements("FUNCNAME"), shell.elements("BASH_SOURCE"));
+    // The script itself was called from nowhere.
+    let Some(line) = lines.get(frame).filter(|_| frame < shell.call_stack.len()) else {
+        // A script file counts as a caller of what is at its top; a command string does not.
+        if operands.is_empty() && !shell.command_string {
+            return Ok(print(shell, b"0 NULL\n"));
+        }
+        return Ok(1);
+    };
+    let name = frame.checked_add(1).and_then(|at| names.get(at));
+    let file = frame.checked_add(1).and_then(|at| files.get(at));
+    let file = file.map_or_else(|| b"NULL".to_vec(), Clone::clone);
+    let mut text = line.clone();
+    if !operands.is_empty() {
+        text.push(b' ');
+        text.extend_from_slice(name.map_or(b"main".as_slice(), Vec::as_slice));
+    }
+    text.push(b' ');
+    text.extend_from_slice(&file);
+    text.push(b'\n');
+    Ok(print(shell, &text))
 }
 
 fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
@@ -960,8 +1108,32 @@ enum Kind {
     File(Bytes),
 }
 
+/// Everything `name` stands for where a command is expected, in the order it is looked
+/// for, with every program of the name.
+fn every_kind(shell: &Shell, name: &[u8]) -> Vec<Kind> {
+    let mut kinds = Vec::new();
+    if shell.shopts.expand_aliases
+        && let Some(value) = shell.aliases.get(&*lossy(name))
+    {
+        kinds.push(Kind::Alias(value.clone()));
+    }
+    if is_keyword(name) {
+        kinds.push(Kind::Keyword);
+    }
+    if shell.functions.contains_key(name) {
+        kinds.push(Kind::Function);
+    }
+    if enabled(shell, name).is_some() || is_declaration(name) {
+        kinds.push(Kind::Builtin);
+    }
+    kinds.extend(shell.programs_named(name).into_iter().map(Kind::File));
+    kinds
+}
+
 fn classify(shell: &mut Shell, name: &[u8]) -> Option<Kind> {
-    if let Some(value) = shell.aliases.get(&*lossy(name)) {
+    if shell.shopts.expand_aliases
+        && let Some(value) = shell.aliases.get(&*lossy(name))
+    {
         return Some(Kind::Alias(value.clone()));
     }
     if is_keyword(name) {
@@ -970,11 +1142,37 @@ fn classify(shell: &mut Shell, name: &[u8]) -> Option<Kind> {
     if shell.functions.contains_key(name) {
         return Some(Kind::Function);
     }
-    if find(name).is_some() || is_declaration(name) {
+    if enabled(shell, name).is_some() || is_declaration(name) {
         return Some(Kind::Builtin);
     }
     let path = shell.find_command(name)?;
     crate::test::is_executable_file(&path).then_some(Kind::File(path))
+}
+
+impl Shell {
+    /// Every program called `name` in the directories of `PATH`, in their order.
+    fn programs_named(&self, name: &[u8]) -> Vec<Bytes> {
+        if name.contains(&b'/') {
+            return Vec::new();
+        }
+        let search = self.lookup("PATH").unwrap_or_default();
+        let directories = search.split(|&byte| byte == b':');
+        let paths = directories.map(|directory| {
+            let directory = if directory.is_empty() {
+                b"."
+            } else {
+                directory
+            };
+            [directory, b"/", name].concat()
+        });
+        let mut found: Vec<Bytes> = Vec::new();
+        for path in paths {
+            if crate::test::is_executable_file(&path) && !found.contains(&path) {
+                found.push(path);
+            }
+        }
+        found
+    }
 }
 
 /// What `name` stands for where a command is expected, for the line editor.
@@ -993,7 +1191,7 @@ pub(crate) fn command_word(
 }
 
 /// The line `type` or `command -V` prints for `name`.
-fn describe_command(name: &[u8], kind: &Kind) -> Bytes {
+fn describe_command(shell: &Shell, name: &[u8], kind: &Kind) -> Bytes {
     let mut line = name.to_vec();
     match kind {
         Kind::Alias(value) => {
@@ -1002,7 +1200,13 @@ fn describe_command(name: &[u8], kind: &Kind) -> Bytes {
             line.push(b'\'');
         }
         Kind::Keyword => line.extend_from_slice(b" is a shell keyword"),
-        Kind::Function => line.extend_from_slice(b" is a function"),
+        Kind::Function => {
+            line.extend_from_slice(b" is a function");
+            if let Some(definition) = shell.function_text(name) {
+                line.push(b'\n');
+                line.extend_from_slice(definition.trim_end().as_bytes());
+            }
+        }
         Kind::Builtin => line.extend_from_slice(b" is a shell builtin"),
         Kind::File(path) => {
             line.extend_from_slice(b" is ");
@@ -1015,47 +1219,62 @@ fn describe_command(name: &[u8], kind: &Kind) -> Bytes {
 
 fn type_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut names = &args[1..];
-    let (mut kind_only, mut path_only) = (false, false);
+    let (mut kind_only, mut path_only, mut all) = (false, false, false);
     while let Some((first, rest)) = names.split_first() {
-        match first.as_slice() {
-            b"-t" => kind_only = true,
-            b"-p" | b"-P" => path_only = true,
-            b"-a" | b"-f" => {}
-            b"--" => {
-                names = rest;
-                break;
+        if first == b"--" {
+            names = rest;
+            break;
+        }
+        let options = first
+            .strip_prefix(b"-")
+            .filter(|options| !options.is_empty());
+        let Some(options) = options else {
+            break;
+        };
+        for option in options {
+            match option {
+                b't' => kind_only = true,
+                b'p' | b'P' => path_only = true,
+                b'a' => all = true,
+                b'f' => {}
+                _ => return usage(shell, args, "invalid option"),
             }
-            _ => break,
         }
         names = rest;
     }
     let mut status = 0;
     let mut text = Bytes::new();
     for name in names {
-        let Some(kind) = classify(shell, name) else {
+        let kinds = if all {
+            every_kind(shell, name)
+        } else {
+            classify(shell, name).into_iter().collect()
+        };
+        if kinds.is_empty() {
             if !kind_only && !path_only {
                 // What was found so far comes first, as the names were given.
                 print(shell, &std::mem::take(&mut text));
                 shell.report(format_args!("type: {}: not found", lossy(name)));
             }
             status = 1;
-            continue;
-        };
-        if kind_only {
-            text.extend_from_slice(match kind {
-                Kind::Alias(_) => b"alias\n",
-                Kind::Keyword => b"keyword\n",
-                Kind::Function => b"function\n",
-                Kind::Builtin => b"builtin\n",
-                Kind::File(_) => b"file\n",
-            });
-        } else if path_only {
-            if let Kind::File(path) = kind {
-                text.extend_from_slice(&path);
-                text.push(b'\n');
+        }
+        for kind in kinds {
+            if kind_only {
+                text.extend_from_slice(match kind {
+                    Kind::Alias(_) => b"alias\n",
+                    Kind::Keyword => b"keyword\n",
+                    Kind::Function => b"function\n",
+                    Kind::Builtin => b"builtin\n",
+                    Kind::File(_) => b"file\n",
+                });
+            } else if path_only {
+                if let Kind::File(path) = kind {
+                    text.extend_from_slice(&path);
+                    text.push(b'\n');
+                }
+            } else {
+                text.extend_from_slice(&describe_command(shell, name, &kind));
             }
-        } else {
-            text.extend_from_slice(&describe_command(name, &kind));
         }
     }
     Ok(print(shell, &text).max(status))
@@ -1095,7 +1314,7 @@ fn command(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         };
         status = 0;
         if verbose {
-            text.extend_from_slice(&describe_command(name, &kind));
+            text.extend_from_slice(&describe_command(shell, name, &kind));
             continue;
         }
         match kind {
@@ -1143,15 +1362,20 @@ fn let_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 fn exec(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut words = operands(args);
     let mut zeroth = None;
+    let (mut bare, mut login) = (false, false);
     while let [flag, rest @ ..] = words {
         match flag.as_slice() {
             b"-a" => {
                 zeroth = rest.first();
                 words = rest.get(1..).unwrap_or_default();
+                continue;
             }
-            b"-c" | b"-l" | b"-cl" | b"-lc" => words = rest,
+            b"-c" => bare = true,
+            b"-l" => login = true,
+            b"-cl" | b"-lc" => (bare, login) = (true, true),
             _ => break,
         }
+        words = rest;
     }
     let Some(name) = words.first() else {
         return Ok(0);
@@ -1165,21 +1389,35 @@ fn exec(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     if shell.interactive {
         shell.release_signals(crate::jobs::Group::Own);
     }
-    shell.status = match zeroth {
-        Some(zeroth) => {
-            let mut renamed = words.to_vec();
-            renamed[0].clone_from(zeroth);
-            shell.exec_program(&path, &renamed)
-        }
-        None => shell.exec_program(&path, words),
-    };
+    if bare {
+        // The program starts with nothing in its environment.
+        shell.vars.unexport_all();
+        shell.exported_functions.clear();
+    }
+    let mut renamed = words.to_vec();
+    if let Some(zeroth) = zeroth {
+        renamed[0].clone_from(zeroth);
+    }
+    if login {
+        // The dash is how a program is told that it is a login shell.
+        renamed[0].insert(0, b'-');
+    }
+    shell.status = shell.exec_program(&path, &renamed);
     Err(Flow::Exit)
 }
 
 fn umask(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
-    let operands = operands(args);
-    let symbolic = operands.first().is_some_and(|first| first == b"-S");
-    let operands = if symbolic { &operands[1..] } else { operands };
+    let mut operands = operands(args);
+    let (mut symbolic, mut reusable) = (false, false);
+    while let Some((first, rest)) = operands.split_first() {
+        match first.as_slice() {
+            b"-S" => symbolic = true,
+            b"-p" => reusable = true,
+            b"-pS" | b"-Sp" => (symbolic, reusable) = (true, true),
+            _ => break,
+        }
+        operands = rest;
+    }
     if let Some(mask) = operands.first() {
         let text = lossy(mask);
         let parsed = if text.starts_with(|first: char| first.is_ascii_digit()) {
@@ -1215,7 +1453,14 @@ fn umask(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 .map(|&(_, letter)| letter)
                 .collect::<String>()
         };
-        format!("u={},g={},o={}\n", class(6), class(3), class(0))
+        let classes = format!("u={},g={},o={}", class(6), class(3), class(0));
+        if reusable {
+            format!("umask -S {classes}\n")
+        } else {
+            format!("{classes}\n")
+        }
+    } else if reusable {
+        format!("umask {mask:04o}\n")
     } else {
         format!("{mask:04o}\n")
     };
@@ -1323,13 +1568,61 @@ fn hash(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         return Ok(print(shell, &text));
     }
     let mut status = 0;
-    for operand in operands(args) {
-        if operand == b"-r" {
-            shell.command_paths.clear();
-        } else if !operand.starts_with(b"-") && shell.find_command(operand).is_none() {
-            shell.report(format_args!("hash: {}: not found", lossy(operand)));
-            status = 1;
+    let mut words = operands(args);
+    let (mut tell, mut forget) = (false, false);
+    while let Some((first, rest)) = words.split_first() {
+        match first.as_slice() {
+            b"-r" => shell.command_paths.clear(),
+            b"-t" => tell = true,
+            b"-d" => forget = true,
+            b"-p" => {
+                // The path to remember for the names that follow.
+                let [path, names @ ..] = rest else {
+                    return usage(shell, args, "-p: option requires an argument");
+                };
+                // What is remembered for another PATH goes first, not after.
+                shell.refresh_command_paths();
+                for name in names {
+                    shell.command_paths.insert(name.clone(), path.clone());
+                }
+                return Ok(0);
+            }
+            _ => break,
         }
+        words = rest;
+    }
+    let mut text = Bytes::new();
+    for name in words {
+        if forget {
+            if shell.command_paths.remove(name).is_none() {
+                shell.report(format_args!("hash: {}: not found", lossy(name)));
+                status = 1;
+            }
+            continue;
+        }
+        // Asked where a command is, only what is remembered counts.
+        let path = if tell {
+            shell.refresh_command_paths();
+            shell.command_paths.get(name).cloned()
+        } else {
+            shell.find_command(name)
+        };
+        let Some(path) = path else {
+            shell.report(format_args!("hash: {}: not found", lossy(name)));
+            status = 1;
+            continue;
+        };
+        if tell {
+            if words.len() > 1 {
+                text.extend_from_slice(name);
+                text.push(b'\t');
+            }
+            text.extend_from_slice(&path);
+            text.push(b'\n');
+        }
+    }
+    if !text.is_empty() {
+        status = print(shell, &text).max(status);
     }
     Ok(status)
 }
@@ -1470,8 +1763,90 @@ struct Attributes {
     functions: bool,
 }
 
+/// What `declare -f` and its relatives do about handing functions to other shells.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Export {
+    Keep,
+    Grant,
+    Withdraw,
+}
+
+/// What `declare` writes for a function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FunctionListing {
+    /// `-f`: the text that defines it.
+    Definitions,
+    /// `-F`: its name.
+    Names,
+}
+
+/// `declare -f`, `declare -F`, `export -f` and `readonly -f`: lists functions, or changes
+/// whether the named ones are handed to other shells.
+fn declare_functions(
+    shell: &mut Shell,
+    command: &[u8],
+    operands: &[Operand],
+    listing: FunctionListing,
+    export: Export,
+) -> i32 {
+    let mut status = 0;
+    let mut text = Bytes::new();
+    if operands.is_empty() {
+        let mut names: Vec<Bytes> = shell.functions.keys().cloned().collect();
+        names.sort_unstable();
+        for name in names {
+            let exported = shell.exported_functions.contains(&name);
+            if export == Export::Grant && !exported {
+                continue;
+            }
+            if listing == FunctionListing::Definitions
+                && let Some(definition) = shell.function_text(&name)
+            {
+                text.extend_from_slice(definition.as_bytes());
+            }
+            if listing == FunctionListing::Names || export == Export::Grant {
+                let flags = if exported { "-fx" } else { "-f" };
+                let line = format!("declare {flags} {}\n", lossy(&name));
+                text.extend_from_slice(line.as_bytes());
+            }
+        }
+    }
+    for operand in operands {
+        let name = operand.name.as_bytes();
+        if !shell.functions.contains_key(name) {
+            if matches!(command, b"export" | b"readonly") {
+                let command = lossy(command);
+                shell.report(format_args!("{command}: {}: not a function", operand.name));
+            }
+            status = 1;
+            continue;
+        }
+        match export {
+            Export::Withdraw => {
+                shell.exported_functions.remove(name);
+            }
+            Export::Grant => {
+                shell.exported_functions.insert(name.to_vec());
+            }
+            Export::Keep if command == b"readonly" => {
+                shell.readonly_functions.insert(name.to_vec());
+            }
+            Export::Keep if listing == FunctionListing::Names => {
+                text.extend_from_slice(name);
+                text.push(b'\n');
+            }
+            Export::Keep => {
+                if let Some(definition) = shell.function_text(name) {
+                    text.extend_from_slice(definition.as_bytes());
+                }
+            }
+        }
+    }
+    print(shell, &text).max(status)
+}
+
 /// The line `declare -p` prints for a variable.
-fn declaration(name: &str, var: &Var) -> Bytes {
+pub(crate) fn declaration(name: &str, var: &Var) -> Bytes {
     let mut flags = String::new();
     let letters = [
         (matches!(var.value, Some(Value::Indexed(_))), 'a'),
@@ -1584,6 +1959,7 @@ pub(crate) fn declare(
     let mut assigned = assigned.into_iter().peekable();
     let mut operands: Vec<Operand> = Vec::new();
     let mut options_done = false;
+    let mut names_only = false;
     for (index, arg) in args.iter().enumerate().skip(1) {
         if let Some((_, assign)) = assigned.next_if(|(position, _)| *position == index) {
             operands.push(Operand {
@@ -1622,7 +1998,11 @@ pub(crate) fn declare(
                 b'n' => target.nameref = true,
                 b'g' => target.global = true,
                 b'p' => target.print = true,
-                b'f' | b'F' => target.functions = true,
+                b'f' => target.functions = true,
+                b'F' => {
+                    target.functions = true;
+                    names_only = true;
+                }
                 _ => {
                     return usage(
                         shell,
@@ -1634,31 +2014,21 @@ pub(crate) fn declare(
         }
     }
     if set.functions {
-        // Function bodies cannot be printed yet; the status still tells whether they exist.
-        let mut status = 0;
-        let mut text = Bytes::new();
-        if command == b"export" {
-            // Functions are not passed on to other shells.
-            return Ok(0);
-        }
-        if operands.is_empty() {
-            let mut names: Vec<&Bytes> = shell.functions.keys().collect();
-            names.sort_unstable();
-            for name in names {
-                text.extend_from_slice(b"declare -f ");
-                text.extend_from_slice(name);
-                text.push(b'\n');
-            }
-        }
-        for operand in &operands {
-            if shell.functions.contains_key(operand.name.as_bytes()) {
-                text.extend_from_slice(operand.name.as_bytes());
-                text.push(b'\n');
-            } else {
-                status = 1;
-            }
-        }
-        return Ok(print(shell, &text).max(status));
+        let export = if unexport || clear.exported {
+            Export::Withdraw
+        } else if set.exported {
+            Export::Grant
+        } else {
+            Export::Keep
+        };
+        let listing = if names_only {
+            FunctionListing::Names
+        } else {
+            FunctionListing::Definitions
+        };
+        return Ok(declare_functions(
+            shell, command, &operands, listing, export,
+        ));
     }
     if operands.is_empty() || set.print {
         let mut lines: Vec<Bytes> = Vec::new();
@@ -1698,6 +2068,14 @@ pub(crate) fn declare(
     let mut status = 0;
     for operand in operands {
         let name = &*operand.name;
+        if name == "-" && command == b"local" && operand.value.is_none() {
+            // The options are put back when the function returns.
+            let options = shell.options;
+            if let Some(saved) = shell.local_options.last_mut() {
+                saved.get_or_insert(options);
+            }
+            continue;
+        }
         if !is_name(name.as_bytes()) {
             shell.report(format_args!(
                 "{}: {name}: not a valid identifier",
@@ -1764,7 +2142,7 @@ impl Shell {
             self.status = declare(self, args, Vec::new())?;
             return Ok(());
         }
-        if let Some(builtin) = find(&args[0]) {
+        if let Some(builtin) = enabled(self, &args[0]) {
             self.status = builtin(self, args)?;
             return Ok(());
         }

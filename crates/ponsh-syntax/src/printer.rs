@@ -38,6 +38,54 @@ pub fn print(script: &Script, source: &str) -> String {
     printer.out
 }
 
+/// Writes the definition of a function called `name` whose body is `body`, the way
+/// [`print()`] lays commands out. The result can be read back to define the function again.
+///
+/// # Panics
+///
+/// Panics if `source` is not the text `body` was parsed from, or `heredocs` are not the
+/// here-documents of that text.
+#[must_use]
+pub fn print_function(name: &str, body: &Command, heredocs: &[HereDoc], source: &str) -> String {
+    let mut printer = Printer {
+        source,
+        heredocs,
+        out: String::new(),
+        indent: 0,
+        pending: Vec::new(),
+    };
+    if is_plain_function_name(name) {
+        let _ = write!(printer.out, "{name} () ");
+    } else {
+        let _ = write!(printer.out, "function {name} () ");
+    }
+    printer.out.push('\n');
+    printer.command(body);
+    printer.newline();
+    printer.out
+}
+
+/// Writes the one command `command` the way [`print()`] lays commands out, with the
+/// here-documents it reads.
+///
+/// # Panics
+///
+/// Panics if `source` is not the text `command` was parsed from, or `heredocs` are not the
+/// here-documents of that text.
+#[must_use]
+pub fn print_command(command: &Command, heredocs: &[HereDoc], source: &str) -> String {
+    let mut printer = Printer {
+        source,
+        heredocs,
+        out: String::new(),
+        indent: 0,
+        pending: Vec::new(),
+    };
+    printer.command(command);
+    printer.newline();
+    printer.out
+}
+
 struct Printer<'a> {
     source: &'a str,
     heredocs: &'a [HereDoc],

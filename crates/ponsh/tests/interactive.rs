@@ -764,3 +764,65 @@ fn a_completion_that_does_not_end_can_be_interrupted() {
     terminal.expect(PROMPT);
     terminal.run("echo alive", "alive");
 }
+
+#[test]
+fn a_directory_typed_as_a_command_is_entered() {
+    let home = home();
+    std::fs::create_dir_all(home.path().join("projects/app"))
+        .expect("the scratch directory can be written");
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("setopt autocd autopushd pushdminus; alias 1='cd -1'\r");
+    terminal.expect(PROMPT);
+    terminal.send("projects/app\r");
+    terminal.expect(PROMPT);
+    terminal.run("basename \"$PWD\"", "app");
+    terminal.send("..\r");
+    terminal.expect(PROMPT);
+    terminal.run("basename \"$PWD\"", "projects");
+    // The directory before this one is the first on the stack.
+    terminal.send("1\r");
+    terminal.expect(PROMPT);
+    terminal.run("basename \"$PWD\"", "app");
+    terminal.run("no-such-directory 2>&1 | grep -c 'not found'", "1");
+}
+
+#[test]
+fn the_widgets_of_the_example_configuration_work() {
+    let home = home();
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dotfiles");
+    let directory = home.path().join("config/ponsh/conf.d");
+    std::fs::create_dir_all(&directory).expect("the scratch directory can be written");
+    std::fs::copy(
+        examples.join("conf.d/peco.ponsh"),
+        directory.join("peco.ponsh"),
+    )
+    .expect("the example is there");
+    std::fs::create_dir_all(home.path().join("src/repo"))
+        .expect("the scratch directory can be written");
+    // Stand-ins for the programs: peco picks the first line it is given.
+    script(home.path(), "peco", "#!/bin/sh\nhead -n 1\n");
+    script(home.path(), "ghq", "#!/bin/sh\necho \"$HOME/src/repo\"\n");
+    script(
+        home.path(),
+        "git",
+        "#!/bin/sh\nif [ \"$1\" = branch ]; then echo '  main'; echo '* topic'; else echo \"git $*\"; fi\n",
+    );
+    let config = home.path().join("config").display().to_string();
+    let path = format!("{}:/usr/bin:/bin", home.path().display());
+    let environment = [
+        ("XDG_CONFIG_HOME", config.as_str()),
+        ("PATH", path.as_str()),
+    ];
+    let mut terminal = Terminal::start_with(home.path(), &environment, PROMPT);
+    // Meta-g: to a repository.
+    terminal.send("\x1bg");
+    terminal.expect(PROMPT);
+    terminal.run("basename \"$PWD\"", "repo");
+    // Meta-b: the name of a branch goes into the line.
+    terminal.send("git switch ");
+    terminal.send("\x1bb");
+    terminal.run("", "git switch main");
+    // Control-r: the last command comes back.
+    terminal.send(CTRL_R);
+    terminal.run("", "git switch main");
+}

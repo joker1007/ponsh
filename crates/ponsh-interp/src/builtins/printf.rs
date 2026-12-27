@@ -253,6 +253,48 @@ impl Formatter<'_> {
         (*pos > start).then(|| lossy(&format[start..*pos]).parse().unwrap_or(0))
     }
 
+    /// Formats `%(format)T`: a time, written the way `strftime` does. `pos` is at the
+    /// parenthesis. The argument is the seconds since the epoch; none or -1 is now, and -2
+    /// is when the shell started.
+    fn time(&mut self, format: &[u8], pos: &mut usize, spec: Spec) -> bool {
+        let start = *pos + 1;
+        let Some(length) = format[start..].iter().position(|&byte| byte == b')') else {
+            return false;
+        };
+        if format.get(start + length + 1) != Some(&b'T') {
+            return false;
+        }
+        *pos = start + length + 2;
+        let now = || {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            i64::try_from(now.unwrap_or_default().as_secs()).unwrap_or(i64::MAX)
+        };
+        let seconds = match self.args.len() {
+            0 => -1,
+            _ => self.next_integer(),
+        };
+        let seconds = match seconds {
+            -1 => now(),
+            -2 => now().saturating_sub(self.shell.seconds_running()),
+            seconds => seconds,
+        };
+        // An empty format stands for the one of the locale's date and time.
+        let wanted = match &format[start..start + length] {
+            [] => b"%X".as_slice(),
+            wanted => wanted,
+        };
+        let text = std::ffi::CString::new(wanted)
+            .ok()
+            .and_then(|wanted| ponsh_sys::format_time(&wanted, seconds))
+            .unwrap_or_default();
+        let text = match spec.precision {
+            Some(precision) => &text[..text.len().min(precision)],
+            None => &text,
+        };
+        pad(&mut self.out, text, spec, 0, false);
+        true
+    }
+
     /// Formats one conversion; `pos` is just past the percent sign. Returns false if the
     /// format ends inside the conversion.
     #[expect(clippy::too_many_lines, reason = "one arm for each conversion")]
@@ -283,6 +325,9 @@ impl Formatter<'_> {
             .is_some_and(|byte| b"hlLjzt".contains(byte))
         {
             *pos += 1;
+        }
+        if format.get(*pos) == Some(&b'(') {
+            return self.time(format, pos, spec);
         }
         let Some(&conversion) = format.get(*pos) else {
             return false;

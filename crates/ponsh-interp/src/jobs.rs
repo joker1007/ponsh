@@ -663,8 +663,38 @@ impl Shell {
     fn record(&mut self, pid: Pid, status: WaitStatus) {
         if matches!(status, WaitStatus::Exited(_) | WaitStatus::Signaled(_)) {
             self.unreaped = self.unreaped.saturating_sub(1);
+            self.coprocess_ended(pid);
         }
         self.jobs.record(pid, status);
+    }
+
+    /// Takes away the variables of the coprocess `pid`, which has ended, and closes the
+    /// pipes to it that the script has not closed itself.
+    pub(crate) fn coprocess_ended(&mut self, pid: Pid) {
+        let running = &self.coprocesses;
+        let Some(at) = running.iter().position(|coprocess| coprocess.pid == pid) else {
+            return;
+        };
+        let coprocess = self.coprocesses.remove(at);
+        coprocess
+            .fds
+            .into_iter()
+            .flatten()
+            .for_each(ponsh_sys::close);
+        let _ = self.unset(&coprocess.name, None);
+        let _ = self.unset(&format!("{}_PID", coprocess.name), None);
+    }
+
+    /// Notes that the script closed `fd` or put something else there for good, so that it is
+    /// no longer the pipe to a coprocess, to be closed when that ends.
+    pub(crate) fn release_coprocess_fd(&mut self, fd: Fd) {
+        for coprocess in &mut self.coprocesses {
+            for owned in &mut coprocess.fds {
+                if *owned == Some(fd) {
+                    *owned = None;
+                }
+            }
+        }
     }
 
     /// Collects the children that changed state with nothing waiting for them: background

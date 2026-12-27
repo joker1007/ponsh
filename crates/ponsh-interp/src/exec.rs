@@ -1,15 +1,16 @@
 //! Running commands: lists, pipelines, compound commands, simple commands and functions.
 
+use std::borrow::Cow;
 use std::ffi::CString;
 use std::io;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ponsh_pattern::Pattern;
 use ponsh_syntax::ast::{
-    AndOr, AndOrList, Arg, AssignValue, Assignment, CaseTerminator, Command, CommandKind, ListItem,
-    Pipe, Pipeline, ProcessDirection, RedirectOp, RedirectTarget, SimpleCommand, TimeFormat,
-    WordPartKind,
+    AndOr, AndOrList, Arg, AssignValue, Assignment, CaseTerminator, Command, CommandKind, Coproc,
+    ForCommand, ListItem, Pipe, Pipeline, ProcessDirection, RedirectOp, RedirectTarget,
+    SimpleCommand, TimeFormat, WordPartKind,
 };
 use ponsh_syntax::{ParseOptions, Script};
 use ponsh_sys::{Fd, Fork, Who};
@@ -18,7 +19,7 @@ use crate::builtins;
 use crate::jobs::{Ground, wait_for};
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Chunk, Exec, Flow, Function, Shell};
-use crate::util::{Bytes, c_string, describe, lossy};
+use crate::util::{Bytes, c_string, describe, lossy, parse_int};
 use crate::vars::{Value, Var};
 
 /// How deep function calls may nest. The interpreter recurses for each call, so this bounds
@@ -187,12 +188,35 @@ impl Shell {
         else {
             return Ok(());
         };
+        self.run_trap_command(&command)
+    }
+
+    /// Runs the command of a trap. The status is afterwards what it was before, and
+    /// `BASH_COMMAND` is meanwhile the command the trap came in front of or after.
+    fn run_trap_command(&mut self, command: &str) -> Exec {
         let status = self.status;
+        self.trap_command = Some(self.lookup("BASH_COMMAND").unwrap_or_default().into_owned());
         self.trap_running = true;
-        let result = self.run_text(&command);
+        let result = self.run_text(command);
         self.trap_running = false;
+        self.trap_command = None;
         self.status = status;
         result
+    }
+
+    /// Runs the trap of the condition `name`, if one is set and no trap is running.
+    pub(crate) fn run_trap(&mut self, name: &str) -> Exec {
+        if self.trap_running {
+            return Ok(());
+        }
+        match self
+            .traps
+            .get(name)
+            .map(|command| lossy(command).into_owned())
+        {
+            Some(command) => self.run_trap_command(&command),
+            None => Ok(()),
+        }
     }
 
     /// Runs the traps of the signals that have arrived.
@@ -224,6 +248,19 @@ impl Shell {
     /// Makes this process, a fresh copy of the shell, a subshell.
     pub(crate) fn enter_subshell(&mut self) {
         self.subshell = true;
+        self.subshell_depth += 1;
+        if self.parent_traps.is_none() {
+            self.parent_traps = Some(self.traps.clone());
+        }
+        // A subshell has no part in the coprocesses of the shell it came from: with their
+        // pipes open here too, they would never see the end of their input.
+        for coprocess in std::mem::take(&mut self.coprocesses) {
+            coprocess
+                .fds
+                .into_iter()
+                .flatten()
+                .for_each(ponsh_sys::close);
+        }
         // The jobs can still be listed and signalled, though no longer waited for.
         self.finished.clear();
         self.unreaped = 0;
@@ -353,13 +390,18 @@ impl Shell {
             let user = (own_now.user + children_now.user).saturating_sub(own.user + children.user);
             let system =
                 (own_now.system + children_now.system).saturating_sub(own.system + children.system);
-            let report = match format {
+            let report: Bytes = match format {
                 TimeFormat::Posix => format!(
                     "real {:.2}\nuser {:.2}\nsys {:.2}\n",
                     real.as_secs_f64(),
                     user.as_secs_f64(),
                     system.as_secs_f64()
-                ),
+                )
+                .into_bytes(),
+                TimeFormat::Default if self.vars.get("TIMEFORMAT").is_some() => {
+                    let format = self.lookup("TIMEFORMAT").unwrap_or_default();
+                    time_report(&format, real, user, system)
+                }
                 TimeFormat::Default => {
                     let line = |label: &str, time: std::time::Duration| {
                         let seconds = time.as_secs_f64() % 60.0;
@@ -371,9 +413,10 @@ impl Shell {
                         line("user", user),
                         line("sys", system)
                     )
+                    .into_bytes()
                 }
             };
-            let _ = ponsh_sys::write_all(ponsh_sys::STDERR, report.as_bytes());
+            let _ = ponsh_sys::write_all(ponsh_sys::STDERR, &report);
         }
         result?;
         if pipeline.negated {
@@ -392,7 +435,16 @@ impl Shell {
             .chain(pipeline.rest.iter().map(|(_, command)| command));
         let mut launch = self.launch(Ground::Fore);
         let mut input: Option<Fd> = None;
+        // With lastpipe and no job control, the last command runs in the shell itself.
+        let in_shell = self.shopts.lastpipe && !self.options.monitor;
         for (index, command) in commands.enumerate() {
+            if in_shell && index == pipeline.rest.len() {
+                let result = self.run_last_pipe(chunk, command, input);
+                let mut statuses = self.wait_launch(launch, || pipeline_text(chunk, pipeline))?;
+                statuses.push(self.status);
+                self.set_pipe_status(statuses);
+                return result;
+            }
             let pipe_kind = pipeline.rest.get(index).map(|(kind, _)| *kind);
             let output = match pipe_kind.map(|kind| self.pipe().map(|ends| (kind, ends))) {
                 Some(Ok(output)) => Some(output),
@@ -453,19 +505,164 @@ impl Shell {
             }
         }
         let statuses = self.wait_launch(launch, || pipeline_text(chunk, pipeline))?;
+        self.set_pipe_status(statuses);
+        Ok(())
+    }
+
+    /// Makes `statuses`, those of the commands of a pipeline, the status of the pipeline.
+    fn set_pipe_status(&mut self, statuses: Vec<i32>) {
         let last = statuses.last().copied().unwrap_or(0);
         self.status = if self.options.pipefail {
-            statuses
-                .iter()
-                .rev()
-                .copied()
-                .find(|&status| status != 0)
-                .unwrap_or(0)
+            let failed = statuses.iter().rev().copied().find(|&status| status != 0);
+            failed.unwrap_or(0)
         } else {
             last
         };
         self.pipestatus = statuses;
+    }
+
+    /// Runs `command`, the last of a pipeline, in the shell itself, reading from `input`.
+    fn run_last_pipe(&mut self, chunk: &Chunk, command: &Command, input: Option<Fd>) -> Exec {
+        let saved = ponsh_sys::dup_above(ponsh_sys::STDIN, SAVED_FDS_FROM).ok();
+        if let Some(input) = input {
+            let _ = ponsh_sys::dup2(input, ponsh_sys::STDIN);
+            ponsh_sys::close(input);
+        }
+        let result = self.run_command(chunk, command);
+        match saved {
+            Some(saved) => {
+                let _ = ponsh_sys::dup2(saved, ponsh_sys::STDIN);
+                ponsh_sys::close(saved);
+            }
+            // The shell had no standard input before.
+            None => ponsh_sys::close(ponsh_sys::STDIN),
+        }
+        result
+    }
+
+    /// Whether the command `args`, which is no function and no builtin, is the name of a
+    /// directory to change to, as `shopt -s autocd` has it in a shell someone types at.
+    fn is_autocd(&mut self, simple: &SimpleCommand, args: &[Bytes]) -> bool {
+        let [name] = args else {
+            return false;
+        };
+        if !self.interactive || !simple.assignments.is_empty() || !self.shopt("autocd") {
+            return false;
+        }
+        // A program of the name comes first.
+        let is_directory =
+            std::fs::metadata(crate::util::os_str(name)).is_ok_and(|file| file.is_dir());
+        is_directory && (name.contains(&b'/') || self.find_command(name).is_none())
+    }
+
+    /// `select`: shows the words as a numbered menu, reads a choice and runs the body with
+    /// it, again and again until a `break` or the end of the input.
+    fn run_select(&mut self, chunk: &Chunk, command: &ForCommand) -> Exec {
+        let items = match &command.words {
+            Some(words) => self.expand_args(chunk, words)?,
+            None => self.positional.clone(),
+        };
+        let variable = command.variable.text(&chunk.source);
+        self.status = 0;
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut shown = false;
+        let mut ended = false;
+        self.run_loop(|shell| {
+            let line = loop {
+                if !shown {
+                    let columns = shell.lookup("COLUMNS").and_then(|text| parse_int(&text));
+                    let columns = columns.and_then(|columns| usize::try_from(columns).ok());
+                    let menu = select_menu(&items, columns.unwrap_or(80));
+                    let _ = ponsh_sys::write_all(ponsh_sys::STDERR, &menu);
+                    shown = true;
+                }
+                let prompt = shell
+                    .lookup("PS3")
+                    .map_or_else(|| b"#? ".to_vec(), Cow::into_owned);
+                let _ = ponsh_sys::write_all(ponsh_sys::STDERR, &prompt);
+                let Some(line) = read_line(ponsh_sys::STDIN) else {
+                    let _ = ponsh_sys::write_all(ponsh_sys::STDERR, b"\n");
+                    ended = true;
+                    return Ok(false);
+                };
+                if !line.is_empty() {
+                    break line;
+                }
+                // An empty line asks for the menu again.
+                shown = false;
+            };
+            let choice = parse_int(&line).and_then(|number| usize::try_from(number).ok());
+            let chosen = choice.and_then(|number| items.get(number.checked_sub(1)?));
+            shell.assign(variable, None, chosen.cloned().unwrap_or_default(), false)?;
+            shell.set("REPLY", line);
+            shell.run_list(chunk, &command.body)?;
+            Ok(true)
+        })?;
+        if ended {
+            self.status = 1;
+        }
         Ok(())
+    }
+
+    /// `coproc`: starts `coprocess` in the background with a pipe to its input and one from
+    /// its output, and names the shell's ends of them in an array.
+    fn run_coproc(&mut self, chunk: &Chunk, command: &Command, coprocess: &Coproc) -> Exec {
+        let name = coprocess
+            .name
+            .map_or("COPROC", |name| name.text(&chunk.source));
+        let (to_read, to_write) = self.pipe()?;
+        let (from_read, from_write) = match self.pipe() {
+            Ok(ends) => ends,
+            Err(flow) => {
+                ponsh_sys::close(to_read);
+                ponsh_sys::close(to_write);
+                return Err(flow);
+            }
+        };
+        let all = [to_read, to_write, from_read, from_write];
+        let mut launch = self.launch(Ground::Back);
+        let fork = self.fork_in(&mut launch).inspect_err(|_| {
+            all.into_iter().for_each(ponsh_sys::close);
+        })?;
+        match fork {
+            Fork::Child => {
+                let _ = ponsh_sys::dup2(to_read, ponsh_sys::STDIN);
+                let _ = ponsh_sys::dup2(from_write, ponsh_sys::STDOUT);
+                all.into_iter().for_each(ponsh_sys::close);
+                self.enter_subshell();
+                let result = self.run_command(chunk, &coprocess.body);
+                self.leave_subshell(result)
+            }
+            Fork::Parent(pid) => {
+                ponsh_sys::close(to_read);
+                ponsh_sys::close(from_write);
+                // The shell's ends go out of the range scripts use, and no program that
+                // the shell starts gets them.
+                let away = |fd: Fd| {
+                    let moved = ponsh_sys::dup_above(fd, COPROC_FDS_FROM).unwrap_or(fd);
+                    if moved != fd {
+                        ponsh_sys::close(fd);
+                    }
+                    moved
+                };
+                let fds = [away(from_read), away(to_write)];
+                self.set_array(name, fds.map(|fd| fd.to_string().into_bytes()));
+                self.set(&format!("{name}_PID"), pid.to_string());
+                self.coprocesses.push(crate::shell::Coprocess {
+                    pid,
+                    name: name.to_owned(),
+                    fds: fds.map(Some),
+                });
+                let text = chunk
+                    .source
+                    .get(command.span.start as usize..command.span.end as usize);
+                self.add_background(&launch, text.unwrap_or_default().to_owned());
+                self.status = 0;
+                Ok(())
+            }
+        }
     }
 
     /// Runs one command with its redirections.
@@ -658,6 +855,11 @@ impl Shell {
             }
             CommandKind::Function(definition) => {
                 let name = definition.name.text(&chunk.source).as_bytes().to_vec();
+                if self.readonly_functions.contains(&name) {
+                    self.report(format_args!("{}: readonly function", lossy(&name)));
+                    self.status = 1;
+                    return Ok(());
+                }
                 let function = Function {
                     name: name.clone(),
                     chunk: chunk.clone(),
@@ -668,11 +870,8 @@ impl Shell {
                 self.status = 0;
                 Ok(())
             }
-            CommandKind::Select(_) | CommandKind::Coproc(_) => {
-                self.report(format_args!("select and coproc are not supported yet"));
-                self.status = 2;
-                Ok(())
-            }
+            CommandKind::Select(select) => self.run_select(chunk, select),
+            CommandKind::Coproc(coprocess) => self.run_coproc(chunk, command, coprocess),
         }
     }
 
@@ -780,6 +979,10 @@ impl Shell {
     fn run_simple(&mut self, chunk: &Chunk, command: &Command, simple: &SimpleCommand) -> Exec {
         if let Some(position) = &mut self.position {
             position.1 = command.span.start;
+        }
+        self.command_end = command.span.end;
+        if self.debug_armed {
+            self.run_trap("DEBUG")?;
         }
         self.substitution_status = None;
         // Only this command may take the place of the process, not one that it runs.
@@ -936,7 +1139,7 @@ impl Shell {
             self.restore(saved);
             return result;
         }
-        if let Some(builtin) = builtins::find(&args[0]) {
+        if let Some(builtin) = builtins::enabled(self, &args[0]) {
             let hidden = self.push_temporary(chunk, &simple.assignments)?;
             // The redirections of exec without a command stay in effect.
             let permanent = args[0] == b"exec";
@@ -994,6 +1197,10 @@ impl Shell {
         args: &[Bytes],
         spawn: Spawn,
     ) -> Exec {
+        if self.is_autocd(simple, args) {
+            let command = [b"cd".to_vec(), b"--".to_vec(), args[0].clone()];
+            return self.run_argv(&command);
+        }
         let Some(path) = self.find_command(&args[0]) else {
             let mut saved = Vec::new();
             let redirected = self.redirect(chunk, &command.redirects, Some(&mut saved));
@@ -1061,14 +1268,56 @@ impl Shell {
     /// The environment a program started now gets: the exported variables.
     fn environment(&self) -> Vec<CString> {
         let exported = self.vars.iter().filter(|(_, var)| var.exported);
-        exported
-            .filter_map(|(name, var)| {
-                let mut entry = name.as_bytes().to_vec();
-                entry.push(b'=');
-                entry.extend_from_slice(var.scalar()?);
-                Some(c_string(&entry))
-            })
-            .collect()
+        let variables = exported.filter_map(|(name, var)| {
+            let mut entry = name.as_bytes().to_vec();
+            entry.push(b'=');
+            entry.extend_from_slice(var.scalar()?);
+            Some(c_string(&entry))
+        });
+        // Functions go the way bash sends them, so that it and this shell read each
+        // other's.
+        let functions = self.exported_functions.iter().filter_map(|name| {
+            let function = self.functions.get(name)?;
+            let chunk = &function.chunk;
+            let body = ponsh_syntax::print_command(&function.body, &chunk.heredocs, &chunk.source);
+            let entry = format!("BASH_FUNC_{}%%=() {body}", lossy(name));
+            Some(c_string(entry.trim_end().as_bytes()))
+        });
+        variables.chain(functions).collect()
+    }
+
+    /// The definition of the function `name` as text that defines it again.
+    pub(crate) fn function_text(&self, name: &[u8]) -> Option<String> {
+        let function = self.functions.get(name)?;
+        Some(ponsh_syntax::print_function(
+            &lossy(name),
+            &function.body,
+            &function.chunk.heredocs,
+            &function.chunk.source,
+        ))
+    }
+
+    /// Defines the function `name` that the environment hands over as `definition`, which
+    /// is its parameter list and body. Anything else than one function definition is left
+    /// alone, so that nothing in the environment gets to run.
+    pub(crate) fn import_function(&mut self, name: &[u8], definition: &[u8]) {
+        let source = format!("{} {}", lossy(name), lossy(definition));
+        let Some((_, script)) = self.parse(&source) else {
+            return;
+        };
+        let [item] = script.items.as_slice() else {
+            return;
+        };
+        let only = &item.list;
+        let alone = only.rest.is_empty() && only.first.rest.is_empty();
+        let CommandKind::Function(definition) = &only.first.first.kind else {
+            return;
+        };
+        // The function that is defined is the one the environment names.
+        if alone && definition.name.text(&source).as_bytes() == name {
+            let _ = self.run_text(&source);
+            self.exported_functions.insert(name.to_vec());
+        }
     }
 
     /// Replaces the process with the program at `path`. Returns the exit status to use when
@@ -1103,14 +1352,38 @@ impl Shell {
         }
         let args = std::mem::replace(&mut self.positional, args);
         let loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        self.call_lines.push(self.line_number());
+        // A function starts without the trap for its return, and one it sets stays.
+        let return_trap = self.traps.remove("RETURN");
+        // Nor does it take over the trap for every command, unless it sets one itself.
+        let debug_trap = self.traps.remove("DEBUG");
+        self.debug_armed = false;
         let position = self
             .position
             .replace((Rc::clone(&function.chunk.source), function.body.span.start));
         self.vars.push_scope();
+        self.local_options.push(None);
         self.call_stack.push(Rc::clone(function));
-        let result = self.run_command(&function.chunk, &function.body);
+        let mut result = self.run_command(&function.chunk, &function.body);
+        if self.traps.contains_key("RETURN") {
+            if matches!(result, Ok(()) | Err(Flow::Return)) {
+                result = self.run_trap("RETURN").and(result);
+            }
+        } else if let Some(command) = return_trap {
+            self.traps.insert("RETURN".to_owned(), command);
+        }
+        if let Some(command) = debug_trap
+            && !self.traps.contains_key("DEBUG")
+        {
+            self.traps.insert("DEBUG".to_owned(), command);
+        }
+        self.debug_armed = self.traps.contains_key("DEBUG");
+        self.call_lines.pop();
         self.call_stack.pop();
         self.vars.pop_scope();
+        if let Some(options) = self.local_options.pop().flatten() {
+            self.options = options;
+        }
         self.position = position;
         self.loop_depth = loop_depth;
         self.positional = args;
@@ -1364,6 +1637,146 @@ fn is_plain(pipeline: &Pipeline) -> bool {
         && !pipeline.negated
         && pipeline.timed.is_none()
         && matches!(pipeline.first.kind, CommandKind::Simple(_))
+}
+
+/// Where the descriptors start that the shell keeps for itself around a command.
+const SAVED_FDS_FROM: Fd = 10;
+
+/// Where the descriptors of the pipes to coprocesses start.
+const COPROC_FDS_FROM: Fd = 60;
+
+/// Reads a line from `fd`, a byte at a time so that nothing after it is taken. `None` at
+/// the end of the input when nothing was read.
+fn read_line(fd: Fd) -> Option<Bytes> {
+    let mut line = Bytes::new();
+    let mut byte = [0_u8];
+    loop {
+        match ponsh_sys::read(fd, &mut byte) {
+            Ok(1) if byte[0] == b'\n' => return Some(line),
+            Ok(1) => line.push(byte[0]),
+            _ => return (!line.is_empty()).then_some(line),
+        }
+    }
+}
+
+/// The menu of `select` for `items` on a terminal `columns` wide: numbered, and in columns
+/// that read downward when it does not fit on as many lines as there are items.
+fn select_menu(items: &[Bytes], columns: usize) -> Bytes {
+    /// How far apart tab stops are.
+    const TAB: usize = 8;
+    let digits = |number: usize| number.to_string().len();
+    let width = |item: &Bytes| crate::util::chars(item).count();
+    let longest = items.iter().map(width).max().unwrap_or(0);
+    let cell = longest + digits(items.len()) + 4;
+    let per_line = (columns / cell).max(1);
+    let mut rows = items.len().div_ceil(per_line);
+    let mut per_line = items.len().div_ceil(rows);
+    if rows == 1 {
+        (rows, per_line) = (per_line, 1);
+    }
+    let mut menu = Bytes::new();
+    for row in 0..rows {
+        let mut at = 0;
+        for column in 0..per_line {
+            let Some(item) = items.get(row + column * rows) else {
+                break;
+            };
+            let number = row + column * rows + 1;
+            let number_width = if column == 0 {
+                digits(rows)
+            } else {
+                digits(items.len())
+            };
+            let label = format!("{number:number_width$}) ");
+            menu.extend_from_slice(label.as_bytes());
+            menu.extend_from_slice(item);
+            at += label.len() + width(item);
+            if row + (column + 1) * rows >= items.len() {
+                break;
+            }
+            // Up to the next cell, with tabs where they fit.
+            let next = (column + 1) * cell;
+            while at < next {
+                if next / TAB > at / TAB {
+                    menu.push(b'\t');
+                    at += TAB - at % TAB;
+                } else {
+                    menu.push(b' ');
+                    at += 1;
+                }
+            }
+        }
+        menu.push(b'\n');
+    }
+    menu
+}
+
+/// What `time` reports when `TIMEFORMAT` is `format`: `%R`, `%U` and `%S` are the elapsed
+/// time and the processor time in user and in system mode, in seconds; a digit before the
+/// letter says how many decimals, and `l` asks for minutes and seconds. `%P` is the share
+/// of the processor. Nothing is reported for an empty format.
+fn time_report(format: &[u8], real: Duration, user: Duration, system: Duration) -> Bytes {
+    if format.is_empty() {
+        return Bytes::new();
+    }
+    let mut report = Bytes::new();
+    let mut rest = format;
+    while let Some((&byte, after)) = rest.split_first() {
+        rest = after;
+        if byte != b'%' {
+            report.push(byte);
+            continue;
+        }
+        let mut decimals = 3;
+        if let Some((digit @ b'0'..=b'9', after)) = rest.split_first() {
+            decimals = usize::from(digit - b'0').min(3);
+            rest = after;
+        }
+        let long = rest.first() == Some(&b'l');
+        if long {
+            rest = &rest[1..];
+        }
+        let Some((&letter, after)) = rest.split_first() else {
+            // A percent sign with nothing after it stands for itself.
+            report.push(b'%');
+            break;
+        };
+        rest = after;
+        let time = match letter {
+            b'%' => {
+                report.push(b'%');
+                continue;
+            }
+            b'P' => {
+                let busy = (user + system).as_secs_f64();
+                let share = if real.is_zero() {
+                    0.0
+                } else {
+                    busy / real.as_secs_f64() * 100.0
+                };
+                report.extend_from_slice(format!("{share:.2}").as_bytes());
+                continue;
+            }
+            b'R' => real,
+            b'U' => user,
+            b'S' => system,
+            _ => continue,
+        };
+        // The digits are cut off, not rounded.
+        let fraction = format!("{:03}", time.subsec_millis());
+        let fraction = &fraction[..decimals];
+        let point = if decimals > 0 { "." } else { "" };
+        if long {
+            let (minutes, seconds) = (time.as_secs() / 60, time.as_secs() % 60);
+            let text = format!("{minutes}m{seconds}{point}{fraction}s");
+            report.extend_from_slice(text.as_bytes());
+        } else {
+            let text = format!("{}{point}{fraction}", time.as_secs());
+            report.extend_from_slice(text.as_bytes());
+        }
+    }
+    report.push(b'\n');
+    report
 }
 
 /// The source text of `pipeline`.

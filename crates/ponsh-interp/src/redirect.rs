@@ -217,6 +217,10 @@ impl Shell {
                 return self.redirect_variable(name, &source);
             }
         };
+        if saved.is_none() {
+            // What stays is the script's own from here on.
+            self.release_coprocess_fd(target);
+        }
         if !self.save(saved.as_deref_mut(), target) {
             return Ok(false);
         }
@@ -250,12 +254,20 @@ impl Shell {
     /// Performs a redirection of the form `{name}>file`: the shell picks the descriptor and
     /// stores its number in the variable. It stays open after the command.
     fn redirect_variable(&mut self, name: &str, source: &Source) -> Exec<bool> {
+        let (name, subscript) = match name.split_once('[') {
+            Some((name, subscript)) => (name, Some(subscript.trim_end_matches(']'))),
+            None => (name, None),
+        };
         if let Source::Close = source {
-            let fd = self
-                .lookup(name)
+            let value = match subscript {
+                Some(subscript) => self.element(name, subscript.as_bytes()).ok().flatten(),
+                None => self.lookup(name).map(std::borrow::Cow::into_owned),
+            };
+            let fd = value
                 .and_then(|value| parse_int(&value))
                 .and_then(|fd| Fd::try_from(fd).ok());
             if let Some(fd) = fd {
+                self.release_coprocess_fd(fd);
                 ponsh_sys::close(fd);
             }
             return Ok(true);
@@ -271,7 +283,8 @@ impl Shell {
             Ok(copy) => {
                 // Unlike the shell's own descriptors, this one is passed on to commands.
                 let _ = ponsh_sys::dup2(copy, copy);
-                self.assign(name, None, int_bytes(i64::from(copy)), false)?;
+                let subscript = subscript.map(str::as_bytes);
+                self.assign(name, subscript, int_bytes(i64::from(copy)), false)?;
                 Ok(true)
             }
             Err(error) => {

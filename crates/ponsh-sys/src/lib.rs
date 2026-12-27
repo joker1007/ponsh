@@ -310,6 +310,44 @@ pub fn write_all(fd: Fd, mut bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// The local time `seconds` after the epoch, written the way `format` says in the
+/// notation of `strftime`; `None` if the system cannot tell the time or the result is
+/// longer than a few thousand bytes.
+#[must_use]
+pub fn format_time(format: &CStr, seconds: i64) -> Option<Vec<u8>> {
+    /// More than any sensible format makes.
+    const LONGEST: usize = 4096;
+    let seconds: libc::time_t = seconds;
+    // SAFETY: an all-zero tm is a valid place for localtime_r to write to, and both
+    // pointers are valid for the call.
+    let time = unsafe {
+        let mut time: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&raw const seconds, &raw mut time).is_null() {
+            return None;
+        }
+        time
+    };
+    if format.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut text = vec![0_u8; LONGEST];
+    // SAFETY: the buffer is as long as said, the format is NUL-terminated, and `time` was
+    // filled in by localtime_r.
+    let written = unsafe {
+        libc::strftime(
+            text.as_mut_ptr().cast(),
+            text.len(),
+            format.as_ptr(),
+            &raw const time,
+        )
+    };
+    // Nothing written means that it did not fit, as the format is not empty.
+    (written > 0).then(|| {
+        text.truncate(written);
+        text
+    })
+}
+
 /// The ID of this process.
 #[must_use]
 pub fn pid() -> Pid {
@@ -730,6 +768,105 @@ impl std::fmt::Debug for SignalMask {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SignalMask")
     }
+}
+
+/// A resource whose use the system limits for a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resource {
+    /// The size of a core file.
+    Core,
+    /// The size of the data segment.
+    Data,
+    /// How far the scheduling priority can be raised.
+    Nice,
+    /// The size of a file that is written.
+    FileSize,
+    /// How many signals can wait.
+    PendingSignals,
+    /// How much memory can be locked.
+    LockedMemory,
+    /// How much memory can be resident.
+    ResidentSet,
+    /// How many files can be open.
+    OpenFiles,
+    /// How many bytes the message queues can hold.
+    MessageQueue,
+    /// The highest realtime priority.
+    RealtimePriority,
+    /// The size of the stack.
+    Stack,
+    /// The processor time, in seconds.
+    CpuTime,
+    /// How many processes the user can have.
+    Processes,
+    /// The size of the address space.
+    AddressSpace,
+    /// How many file locks can be held.
+    Locks,
+    /// How long a realtime process may run without blocking, in microseconds.
+    RealtimeTime,
+}
+
+impl Resource {
+    fn number(self) -> libc::__rlimit_resource_t {
+        match self {
+            Resource::Core => libc::RLIMIT_CORE,
+            Resource::Data => libc::RLIMIT_DATA,
+            Resource::Nice => libc::RLIMIT_NICE,
+            Resource::FileSize => libc::RLIMIT_FSIZE,
+            Resource::PendingSignals => libc::RLIMIT_SIGPENDING,
+            Resource::LockedMemory => libc::RLIMIT_MEMLOCK,
+            Resource::ResidentSet => libc::RLIMIT_RSS,
+            Resource::OpenFiles => libc::RLIMIT_NOFILE,
+            Resource::MessageQueue => libc::RLIMIT_MSGQUEUE,
+            Resource::RealtimePriority => libc::RLIMIT_RTPRIO,
+            Resource::Stack => libc::RLIMIT_STACK,
+            Resource::CpuTime => libc::RLIMIT_CPU,
+            Resource::Processes => libc::RLIMIT_NPROC,
+            Resource::AddressSpace => libc::RLIMIT_AS,
+            Resource::Locks => libc::RLIMIT_LOCKS,
+            Resource::RealtimeTime => libc::RLIMIT_RTTIME,
+        }
+    }
+}
+
+/// The soft and the hard limit of `resource`; `None` stands for no limit.
+///
+/// # Errors
+///
+/// Returns the system's error.
+pub fn resource_limit(resource: Resource) -> io::Result<(Option<u64>, Option<u64>)> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid place for getrlimit to write to.
+    if unsafe { libc::getrlimit(resource.number(), &raw mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let bounded = |value: libc::rlim_t| (value != libc::RLIM_INFINITY).then_some(value);
+    Ok((bounded(limit.rlim_cur), bounded(limit.rlim_max)))
+}
+
+/// Sets the soft and the hard limit of `resource`; `None` stands for no limit.
+///
+/// # Errors
+///
+/// Returns the system's error, as when a hard limit would be raised.
+pub fn set_resource_limit(
+    resource: Resource,
+    soft: Option<u64>,
+    hard: Option<u64>,
+) -> io::Result<()> {
+    let limit = libc::rlimit {
+        rlim_cur: soft.unwrap_or(libc::RLIM_INFINITY),
+        rlim_max: hard.unwrap_or(libc::RLIM_INFINITY),
+    };
+    // SAFETY: `limit` is a valid rlimit for setrlimit to read.
+    if unsafe { libc::setrlimit(resource.number(), &raw const limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Makes `command` start its program with no signal blocked and none ignored, whatever
