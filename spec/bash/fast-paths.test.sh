@@ -334,3 +334,40 @@ closed
 x
 still
 ## END
+
+#### fast-paths 34
+printf 'one\ntwo words\nthree\\\ncont\nlast' >r1
+{ read a; read b c; cat; } <r1; echo; echo "[$a][$b][$c]"
+while read -r line; do echo "<$line>"; done <r1; echo "end:$line"
+{ read -n 2 x; read -N 3 y; read z; } <r1; echo "[$x][$y][$z]"
+exec 5<r1; read -u 5 p; head -c 3 <&5; echo; read q <&5; exec 5<&-; echo "[$p][$q]"
+{ read -d o x; (read y; echo "sub:$y"); read z; } <r1; echo "[$x][$z]"
+## STDOUT:
+three\
+cont
+last
+[one][two][words]
+<one>
+<two words>
+<three\>
+<cont>
+end:last
+[on][e
+t][wo words]
+two
+[one][words]
+sub:ne
+[][two words]
+## END
+
+#### fast-paths 35
+i=0; while [ $i -lt 3000 ]; do echo "line $i"; i=$((i+1)); done >r2
+n=0; while read -r a b; do n=$((n+b)); done <r2; echo $n
+{ read x; read y; } <r2; echo "$x/$y"
+exec 6<>r2; read -u 6 first; printf X >&6; exec 6<&-; head -c 14 r2
+## STDOUT:
+4498500
+line 0/line 1
+line 0
+Xine 1
+## END

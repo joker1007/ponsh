@@ -463,6 +463,19 @@ pub fn parent_pid() -> Pid {
     unsafe { libc::getppid() }
 }
 
+/// Returns whether `fd` is a file on a disk: one whose read position can be moved back to
+/// return what was read, which a device may accept and not do.
+#[must_use]
+pub fn is_regular_file(fd: Fd) -> bool {
+    let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat writes a whole `stat` to the pointer when it returns 0, and the value
+    // is only read then.
+    unsafe {
+        libc::fstat(fd, status.as_mut_ptr()) == 0
+            && status.assume_init().st_mode & libc::S_IFMT == libc::S_IFREG
+    }
+}
+
 /// Returns whether `fd` is a terminal.
 #[must_use]
 pub fn is_terminal(fd: Fd) -> bool {

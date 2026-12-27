@@ -55,6 +55,57 @@ fn split_line(line: &[u8], escaped: &[bool], ifs: &Ifs, count: usize) -> Vec<Byt
     fields
 }
 
+/// How much of a file is read at once. A line is seldom longer, and reading more costs
+/// little: the pages are in memory already.
+const AHEAD: usize = 4096;
+
+/// The input of `read`, which takes no more of it than its line: what follows belongs to
+/// the next reader, which may be another program.
+///
+/// From a pipe or a terminal that means reading a byte at a time. A file is read ahead,
+/// and its position moved back to where the line ended.
+struct Input {
+    fd: Fd,
+    chunk: [u8; AHEAD],
+    /// The bytes of the chunk that were read and not taken.
+    ahead: std::ops::Range<usize>,
+    /// How many bytes are asked for at once.
+    step: usize,
+}
+
+impl Input {
+    fn of(fd: Fd) -> Self {
+        Input {
+            fd,
+            chunk: [0; AHEAD],
+            ahead: 0..0,
+            step: if ponsh_sys::is_regular_file(fd) {
+                AHEAD
+            } else {
+                1
+            },
+        }
+    }
+
+    /// The next byte, or `None` at the end of the input.
+    fn next(&mut self) -> std::io::Result<Option<u8>> {
+        if self.ahead.is_empty() {
+            let count = ponsh_sys::read_once(self.fd, &mut self.chunk[..self.step])?;
+            self.ahead = 0..count;
+        }
+        Ok(self.ahead.next().map(|index| self.chunk[index]))
+    }
+
+    /// Returns what was read ahead to the file.
+    fn give_back(&mut self) {
+        if !self.ahead.is_empty() {
+            // Only a file is read ahead, and the position of a file can be moved.
+            let _ = ponsh_sys::unread(self.fd, self.ahead.len());
+            self.ahead = 0..0;
+        }
+    }
+}
+
 /// The options of `read`.
 struct ReadOptions {
     raw: bool,
@@ -129,12 +180,11 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         let _ = ponsh_sys::write_all(ponsh_sys::STDERR, prompt);
     }
 
-    // The input is read a byte at a time: what follows the line belongs to the next reader.
+    let mut input = Input::of(options.fd);
     let mut line = Bytes::new();
     let mut escaped = Vec::new();
     let mut complete = false;
     let mut backslash = false;
-    let mut byte = [0_u8; 1];
     loop {
         if options.limit.is_some_and(|(limit, _)| line.len() >= limit) {
             complete = true;
@@ -143,17 +193,16 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         // A signal may end the wait for input: its trap runs, or the interrupt key of an
         // interactive shell abandons the command.
         let got = loop {
-            match ponsh_sys::read_once(options.fd, &mut byte) {
+            match input.next() {
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
                     shell.run_pending_traps()?;
                 }
                 got => break got,
             }
         };
-        if !matches!(got, Ok(1)) {
+        let Ok(Some(byte)) = got else {
             break;
-        }
-        let byte = byte[0];
+        };
         let exact = options.limit.is_some_and(|(_, exact)| exact);
         if backslash {
             backslash = false;
@@ -171,6 +220,8 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             escaped.push(false);
         }
     }
+
+    input.give_back();
 
     let ifs = shell.ifs();
     if let Some(array) = &options.array {
