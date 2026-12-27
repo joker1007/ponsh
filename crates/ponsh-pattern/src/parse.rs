@@ -40,7 +40,9 @@ impl Affix {
         let literal = |nodes: &[Node]| {
             let mut text = Vec::new();
             for node in nodes {
-                let Node::Literal(character) = node else {
+                // A byte that is no character is not searched for as text: it would be
+                // found inside a character.
+                let Node::Literal(character @ ..0x11_0000) = node else {
                     return None;
                 };
                 push_char(*character, &mut text);
@@ -312,21 +314,45 @@ impl Pattern {
         }
         // A pattern that starts with a character of its own can only match where that is.
         let first = match self.nodes.first() {
-            Some(&Node::Literal(first)) if !self.ignore_case => u8::try_from(first).ok(),
+            Some(&Node::Literal(first)) if !self.ignore_case => {
+                u8::try_from(first).ok().filter(u8::is_ascii)
+            }
             _ => None,
         };
+        // What comes before the first `*`, where the prefixes are found in one reading.
+        let star = |node: &Node| matches!(node, Node::AnyString);
+        let head = self
+            .nodes
+            .iter()
+            .position(star)
+            .filter(|_| self.in_one_reading);
         let mut start = 0;
         loop {
-            if let Some(first) = first.filter(u8::is_ascii) {
+            if let Some(first) = first {
                 start += text[start..].iter().position(|&byte| byte == first)?;
             }
-            if let Some(length) = self.longest_prefix(&text[start..]) {
+            let rest = &text[start..];
+            if let Some(length) = self.longest_prefix(rest) {
                 return Some((start, start + length));
             }
-            if start == text.len() {
+            if rest.is_empty() {
                 return None;
             }
-            start += decode(&text[start..]).1;
+            // The text matches up to the `*`, and nothing that follows it here matches what
+            // follows the `*`. A later start has less to follow it, and the `*` could have
+            // taken what lies between.
+            if let Some(head) = head
+                && matcher::prefix(
+                    &self.nodes[..head],
+                    rest,
+                    self.ignore_case,
+                    Extent::Shortest,
+                )
+                .is_some()
+            {
+                return None;
+            }
+            start += decode(rest).1;
         }
     }
 }

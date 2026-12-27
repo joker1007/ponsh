@@ -216,14 +216,20 @@ proptest! {
     fn prefixes_found_in_one_reading_agree_with_the_general_matcher(
         pattern in pattern_text(),
         text in "[abc日]{0,10}",
+        bad in prop::collection::vec(prop::sample::select(vec![0xff_u8, 0xe3, 0x81]), 0..3),
+        at in any::<prop::sample::Index>(),
         ignore_case in any::<bool>(),
     ) {
         let text = if ignore_case { text.to_uppercase() } else { text };
+        // Bytes that are no characters, somewhere in the text.
+        let mut text = text.into_bytes();
+        let at = at.index(text.len() + 1);
+        text.splice(at..at, bad);
         let mut options = extended();
         options.ignore_case = ignore_case;
         let ask = |pattern: &str| {
             let pattern = Pattern::new(pattern.as_bytes(), options);
-            let text = text.as_bytes();
+            let text = text.as_slice();
             (pattern.shortest_prefix(text), pattern.longest_prefix(text), pattern.find(text))
         };
         prop_assert_eq!(ask(&pattern), ask(&format!("?(){pattern}")), "pattern {:?}", pattern);
@@ -238,6 +244,34 @@ fn a_long_pattern_is_matched_like_a_short_one() {
     let all = Some(text.len());
     assert_eq!(answers(&long, text.as_bytes()).1, all);
     assert_eq!(answers(&long, &text.as_bytes()[1..]).1, None);
+    // As many places as the set holds, and one more.
+    for marks in [126, 127] {
+        let pattern = format!("{}*", "?".repeat(marks));
+        let text = "a".repeat(200);
+        assert_eq!(
+            answers(&pattern, text.as_bytes()).4,
+            Some((0, 200)),
+            "{marks}"
+        );
+        assert_eq!(
+            answers(&pattern, &text.as_bytes()[..marks]).4,
+            Some((0, marks))
+        );
+        assert_eq!(answers(&pattern, &text.as_bytes()[..marks - 1]).4, None);
+    }
+    // Text that reaches the star and has nothing for what follows it is given up at once.
+    let run = "a".repeat(200_000);
+    for pattern in ["a*b", "[ab]*c", "?*x", "a?*b*c"] {
+        let pattern = Pattern::new(pattern.as_bytes(), extended());
+        assert_eq!(pattern.find(run.as_bytes()), None, "{pattern:?}");
+    }
+    assert_eq!(answers("b*c", b"abxbyc").4, Some((1, 6)));
+    assert_eq!(answers("b?*c", b"abcbbxc").4, Some((1, 7)));
+    // A byte that is no character is not found inside one.
+    assert_eq!(answers("\u{e9}", "\u{e9}".as_bytes()).4, Some((0, 2)));
+    let pattern = Pattern::new(b"\xc3", extended());
+    assert_eq!(pattern.find("\u{e9}".as_bytes()), None);
+    assert_eq!(pattern.find(b"a\xc3"), Some((1, 2)));
     // A run of stars, and a pattern that is only stars.
     assert_eq!(
         answers("a***b", b"axxbxb"),
