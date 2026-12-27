@@ -123,7 +123,7 @@ pub(crate) struct PendingHereDoc {
     pub(crate) index: usize,
     pub(crate) strip_tabs: bool,
     /// The delimiter after quote removal.
-    pub(crate) delimiter: String,
+    pub(crate) delimiter: Vec<u8>,
 }
 
 /// Where the next word stands in its command, as far as the lexer can tell without the grammar.
@@ -340,7 +340,7 @@ impl Parser<'_> {
                 if mem::take(&mut self.redirect_target) {
                     return;
                 }
-                let text = plain_text(word, self.src);
+                let text = plain_text(word, self.bytes);
                 if matches!(
                     text,
                     "then"
@@ -410,7 +410,10 @@ impl Parser<'_> {
                     .iter()
                     .take_while(|byte| byte.is_ascii_digit())
                     .count();
-                let number = self.src[start..start + digits].parse();
+                // Digits are text.
+                let number = std::str::from_utf8(&self.bytes[start..start + digits])
+                    .unwrap_or_default()
+                    .parse();
                 if let (Some(b'<' | b'>'), Ok(number)) = (self.byte(start + digits), number) {
                     self.pos += digits;
                     return token(self, TokenKind::IoNumber(number));
@@ -1320,9 +1323,10 @@ impl Parser<'_> {
                 }
                 let rest = &self.bytes[line_start..self.end];
                 let line_end = line_start + memchr(b'\n', rest).unwrap_or(rest.len());
-                let line = &self.src[line_start..line_end];
+                let line = &self.bytes[line_start..line_end];
                 let text = if pending.strip_tabs {
-                    line.trim_start_matches('\t')
+                    let tabs = line.iter().take_while(|&&byte| byte == b'\t').count();
+                    &line[tabs..]
                 } else {
                     line
                 };
@@ -1357,9 +1361,9 @@ impl Parser<'_> {
 
     /// Registers a here-document whose body follows the current line.
     pub(crate) fn add_heredoc(&mut self, delimiter: Word, strip_tabs: bool) -> usize {
-        let mut text = String::new();
+        let mut text = Vec::new();
         let mut quoted = false;
-        unquote(&delimiter.parts, self.src, &mut text, &mut quoted);
+        unquote(&delimiter.parts, self.bytes, &mut text, &mut quoted);
         let index = self.heredocs.len();
         self.heredocs.push(HereDoc {
             delimiter,
@@ -1378,23 +1382,23 @@ impl Parser<'_> {
 
 /// Removes the quoting of a here-document delimiter. Expansions in it are not performed, so
 /// they contribute their source text.
-fn unquote(parts: &[WordPart], source: &str, text: &mut String, quoted: &mut bool) {
+fn unquote(parts: &[WordPart], source: &[u8], text: &mut Vec<u8>, quoted: &mut bool) {
     for part in parts {
-        let raw = part.span.text(source);
+        let raw = part.span.bytes(source);
         match &part.kind {
             WordPartKind::Escaped => {
                 *quoted = true;
-                text.push_str(&raw[1..]);
+                text.extend_from_slice(&raw[1..]);
             }
             WordPartKind::SingleQuoted => {
                 *quoted = true;
-                text.push_str(&raw[1..raw.len() - 1]);
+                text.extend_from_slice(&raw[1..raw.len() - 1]);
             }
             WordPartKind::DoubleQuoted(inner) => {
                 *quoted = true;
                 unquote(inner, source, text, &mut false);
             }
-            _ => text.push_str(raw),
+            _ => text.extend_from_slice(raw),
         }
     }
 }

@@ -1,6 +1,5 @@
 //! Writing a tree back as source text.
 
-use std::fmt::Write as _;
 use std::mem;
 
 use crate::Span;
@@ -24,45 +23,35 @@ use crate::parser::{RESERVED_WORDS, plain_text};
 /// Panics if `source` is not the text `script` was parsed from.
 #[must_use]
 pub fn print(script: &Script, source: &str) -> String {
-    let mut printer = Printer {
-        source,
-        heredocs: &script.heredocs,
-        out: String::with_capacity(source.len()),
-        indent: 0,
-        pending: Vec::new(),
-    };
+    let mut printer = Printer::new(source.as_bytes(), &script.heredocs);
     for item in &script.items {
         printer.item(item);
         printer.newline();
     }
-    printer.out
+    // The source is text, and what the printer adds to it is ASCII.
+    String::from_utf8_lossy(&printer.out.0).into_owned()
 }
 
 /// Writes the definition of a function called `name` whose body is `body`, the way
 /// [`print()`] lays commands out. The result can be read back to define the function again.
 ///
+/// The name and the source need not be text, so the result is bytes.
+///
 /// # Panics
 ///
-/// Panics if `source` is not the text `body` was parsed from, or `heredocs` are not the
-/// here-documents of that text.
+/// Panics if `source` is not what `body` was parsed from, or `heredocs` are not the
+/// here-documents of that source.
 #[must_use]
-pub fn print_function(name: &str, body: &Command, heredocs: &[HereDoc], source: &str) -> String {
-    let mut printer = Printer {
-        source,
-        heredocs,
-        out: String::new(),
-        indent: 0,
-        pending: Vec::new(),
-    };
-    if is_plain_function_name(name) {
-        let _ = write!(printer.out, "{name} () ");
-    } else {
-        let _ = write!(printer.out, "function {name} () ");
+pub fn print_function(name: &[u8], body: &Command, heredocs: &[HereDoc], source: &[u8]) -> Vec<u8> {
+    let mut printer = Printer::new(source, heredocs);
+    if !is_plain_function_name(name) {
+        printer.out.push_str("function ");
     }
-    printer.out.push('\n');
+    printer.out.0.extend_from_slice(name);
+    printer.out.push_str(" () \n");
     printer.command(body);
     printer.newline();
-    printer.out
+    printer.out.0
 }
 
 /// Writes the one command `command` the way [`print()`] lays commands out, with the
@@ -70,26 +59,33 @@ pub fn print_function(name: &str, body: &Command, heredocs: &[HereDoc], source: 
 ///
 /// # Panics
 ///
-/// Panics if `source` is not the text `command` was parsed from, or `heredocs` are not the
-/// here-documents of that text.
+/// Panics if `source` is not what `command` was parsed from, or `heredocs` are not the
+/// here-documents of that source.
 #[must_use]
-pub fn print_command(command: &Command, heredocs: &[HereDoc], source: &str) -> String {
-    let mut printer = Printer {
-        source,
-        heredocs,
-        out: String::new(),
-        indent: 0,
-        pending: Vec::new(),
-    };
+pub fn print_command(command: &Command, heredocs: &[HereDoc], source: &[u8]) -> Vec<u8> {
+    let mut printer = Printer::new(source, heredocs);
     printer.command(command);
     printer.newline();
-    printer.out
+    printer.out.0
+}
+
+/// What a printer has written: source, which need not be text.
+struct Out(Vec<u8>);
+
+impl Out {
+    fn push_str(&mut self, text: &str) {
+        self.0.extend_from_slice(text.as_bytes());
+    }
+
+    fn push(&mut self, character: char) {
+        self.push_str(character.encode_utf8(&mut [0; 4]));
+    }
 }
 
 struct Printer<'a> {
-    source: &'a str,
+    source: &'a [u8],
     heredocs: &'a [HereDoc],
-    out: String,
+    out: Out,
     /// The nesting level of the line being written.
     indent: usize,
     /// The here-documents whose operators are on the line being written. Their bodies follow
@@ -107,18 +103,29 @@ enum FunctionForm {
 }
 
 /// Returns whether a function called `name` can be defined as `name()`, without the
-/// `function` keyword.
-fn is_plain_function_name(name: &str) -> bool {
+/// `function` keyword. Bytes that are not ASCII are parts of a name like letters are, as
+/// they are for bash.
+fn is_plain_function_name(name: &[u8]) -> bool {
     !name.is_empty()
-        && !RESERVED_WORDS.contains(&name)
+        && RESERVED_WORDS.iter().all(|word| word.as_bytes() != name)
         && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || !byte.is_ascii() || b"_-.:".contains(byte))
 }
 
-impl Printer<'_> {
+impl<'a> Printer<'a> {
+    fn new(source: &'a [u8], heredocs: &'a [HereDoc]) -> Self {
+        Printer {
+            source,
+            heredocs,
+            out: Out(Vec::with_capacity(source.len())),
+            indent: 0,
+            pending: Vec::new(),
+        }
+    }
+
     fn text(&mut self, span: Span) {
-        self.out.push_str(span.text(self.source));
+        self.out.0.extend_from_slice(span.bytes(self.source));
     }
 
     /// Ends the line and writes the here-document bodies that belong to it.
@@ -334,7 +341,7 @@ impl Printer<'_> {
     }
 
     fn function(&mut self, function: &FunctionDef, form: FunctionForm) {
-        if form == FunctionForm::Short && is_plain_function_name(function.name.text(self.source)) {
+        if form == FunctionForm::Short && is_plain_function_name(function.name.bytes(self.source)) {
             self.text(function.name);
             self.out.push_str("() ");
         } else {
@@ -460,7 +467,7 @@ impl Printer<'_> {
     fn redirect(&mut self, redirect: &Redirect) {
         match redirect.fd {
             Some(RedirectFd::Number(number)) => {
-                write!(self.out, "{number}").expect("writing to a string does not fail");
+                self.out.push_str(&number.to_string());
             }
             Some(RedirectFd::Variable(name)) => {
                 self.out.push('{');
@@ -493,7 +500,7 @@ impl Printer<'_> {
         };
         // An operator directly followed by a process substitution would read as a longer
         // operator, and so would `<<` followed by a delimiter that starts with a dash.
-        let first = target.text(self.source).bytes().next();
+        let first = target.bytes(self.source).first().copied();
         if spaced || matches!(first, Some(b'<' | b'>')) || (op == "<<" && first == Some(b'-')) {
             self.out.push(' ');
         }

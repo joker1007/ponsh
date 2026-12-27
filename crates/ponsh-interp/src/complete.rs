@@ -454,7 +454,7 @@ impl Shell {
             names.insert((*name).to_owned(), CommandWord::Keyword);
         }
         for name in self.aliases.keys() {
-            names.insert(name.clone(), CommandWord::Alias);
+            names.insert(lossy(name).into_owned(), CommandWord::Alias);
         }
         names.into_iter().collect()
     }
@@ -471,7 +471,7 @@ impl Shell {
     #[must_use]
     pub fn alias(&self, name: &str) -> Option<String> {
         self.aliases
-            .get(name)
+            .get(name.as_bytes())
             .map(|value| lossy(value).into_owned())
     }
 
@@ -503,11 +503,7 @@ impl Shell {
             names.map(|name| name.as_bytes().to_vec()).collect()
         };
         match action {
-            Action::Alias => self
-                .aliases
-                .keys()
-                .map(|name| name.as_bytes().to_vec())
-                .collect(),
+            Action::Alias => self.aliases.keys().cloned().collect(),
             Action::ArrayVar => variables(self, |var| match &var.value {
                 Some(Value::Indexed(elements)) => !elements.is_empty(),
                 Some(Value::Assoc(elements)) => !elements.is_empty(),
@@ -573,7 +569,7 @@ impl Shell {
                 words.push(word.into_bytes());
                 continue;
             }
-            let parsed = self.parse(&format!(": {word}"));
+            let parsed = self.parse(format!(": {word}").as_bytes());
             let argument = parsed.as_ref().and_then(|(chunk, script)| {
                 let CommandKind::Simple(simple) = &script.items.first()?.list.first.first.kind
                 else {
@@ -679,7 +675,7 @@ impl Shell {
                 lossy(command),
                 quoted(word),
             );
-            let output = self.capture(&source)?;
+            let output = self.capture(source.as_bytes())?;
             let lines = output.split(|&byte| byte == b'\n');
             words.extend(lines.filter(|line| !line.is_empty()).map(<[u8]>::to_vec));
         }

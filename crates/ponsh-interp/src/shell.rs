@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use ponsh_expand::arith::{self, ArithError, Expr};
 use ponsh_expand::split::Ifs;
+use ponsh_syntax::Span;
 use ponsh_syntax::ast::{Command, HereDoc};
 use ponsh_sys::Pid;
 
@@ -40,8 +41,17 @@ pub(crate) type Exec<T = ()> = Result<T, Flow>;
 /// Syntax trees refer to their source by offsets, so whoever runs a tree needs its chunk.
 #[derive(Debug, Clone)]
 pub(crate) struct Chunk {
-    pub(crate) source: Rc<str>,
+    /// The source. It need not be text: only what the grammar gives a meaning to is ASCII.
+    pub(crate) source: Rc<[u8]>,
     pub(crate) heredocs: Rc<[HereDoc]>,
+}
+
+impl Chunk {
+    /// The text at `span`, where the grammar has a name or an operator. What is not text
+    /// there is neither, and comes back empty.
+    pub(crate) fn word(&self, span: Span) -> &str {
+        std::str::from_utf8(span.bytes(&self.source)).unwrap_or_default()
+    }
 }
 
 /// A shell function.
@@ -119,7 +129,7 @@ pub(crate) enum Key {
 pub struct Shell {
     pub(crate) vars: Vars,
     pub(crate) functions: FastMap<Bytes, Rc<Function>>,
-    pub(crate) aliases: BTreeMap<String, Bytes>,
+    pub(crate) aliases: BTreeMap<Bytes, Bytes>,
     /// The commands of aliases that are being run.
     pub(crate) expanding: Vec<crate::exec::AliasExpansion>,
     /// `$1` and up.
@@ -229,7 +239,7 @@ pub struct Shell {
     /// Descriptors of process substitutions, to close when the command has run.
     pub(crate) process_fds: Vec<ponsh_sys::Fd>,
     /// The source and offset of the command being run, for `LINENO`.
-    pub(crate) position: Option<(Rc<str>, u32)>,
+    pub(crate) position: Option<(Rc<[u8]>, u32)>,
     ifs: Rc<Ifs>,
     ifs_stamp: u64,
     started: Instant,
@@ -537,14 +547,14 @@ impl Shell {
             return Bytes::new();
         };
         let text = source.get(*start as usize..self.command_end as usize);
-        text.unwrap_or_default().as_bytes().to_vec()
+        text.unwrap_or_default().to_vec()
     }
 
     pub(crate) fn line_number(&self) -> i64 {
         let Some((source, offset)) = &self.position else {
             return 0;
         };
-        let before = &source.as_bytes()[..(*offset as usize).min(source.len())];
+        let before = &source[..(*offset as usize).min(source.len())];
         // One line more than there are line breaks before the position.
         let lines = before.split(|&byte| byte == b'\n').count();
         // What an alias stands for is read on the line the alias is on.

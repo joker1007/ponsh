@@ -25,7 +25,7 @@ const USAGE: &str = "usage: ponsh [-i] [--norc] [-c command [name [argument ...]
 struct Invocation {
     /// The name of the shell or of the script, for `$0` and for messages.
     name: Vec<u8>,
-    source: String,
+    source: Vec<u8>,
     /// Whether the source is the argument of `-c`.
     command_string: bool,
     /// Whether the source is the file that `name` names.
@@ -56,7 +56,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
         // Without a terminal there is nobody to prompt: the commands are read as a script.
         None if at_terminal => Ok(Invocation {
             name: shell_name,
-            source: String::new(),
+            source: Vec::new(),
             command_string: false,
             script: false,
             args: Vec::new(),
@@ -68,9 +68,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
         )),
         Some(b"-c") => {
             args.next();
-            let command = args.next().ok_or("-c: option requires an argument")?;
-            let source =
-                String::from_utf8(command).map_err(|_| "-c: the command is not valid UTF-8")?;
+            let source = args.next().ok_or("-c: option requires an argument")?;
             Ok(Invocation {
                 name: args.next().unwrap_or(shell_name),
                 source,
@@ -87,8 +85,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
         Some(_) => {
             let script = args.next().unwrap_or_default();
             let path = OsString::from_vec(script.clone());
-            let source = fs::read_to_string(&path)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let source = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
             Ok(Invocation {
                 name: script,
                 source,
@@ -99,7 +96,11 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
             })
         }
         None => {
-            let source = io::read_to_string(io::stdin())
+            use std::io::Read as _;
+
+            let mut source = Vec::new();
+            io::stdin()
+                .read_to_end(&mut source)
                 .map_err(|error| format!("standard input: {error}"))?;
             Ok(Invocation {
                 name: shell_name,
@@ -147,8 +148,9 @@ fn lint(scripts: impl Iterator<Item = OsString>) -> ExitCode {
     let mut checked = false;
     for script in scripts {
         checked = true;
-        let source = match fs::read_to_string(&script) {
-            Ok(source) => source,
+        // The findings are about what is text; what is not is passed over.
+        let source = match fs::read(&script) {
+            Ok(source) => String::from_utf8_lossy(&source).into_owned(),
             Err(error) => {
                 eprintln!("ponsh: {}: {error}", script.display());
                 status = 2;

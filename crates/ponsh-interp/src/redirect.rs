@@ -140,7 +140,7 @@ impl Shell {
                 if let Ok([name]) = <[_; 1]>::try_from(names) {
                     name
                 } else {
-                    let written = word.span.text(&chunk.source);
+                    let written = lossy(word.span.bytes(&chunk.source));
                     self.report(format_args!("{written}: ambiguous redirect"));
                     return Ok(false);
                 }
@@ -213,7 +213,7 @@ impl Shell {
                 }
             }
             Some(RedirectFd::Variable(name)) => {
-                let name = name.text(&chunk.source);
+                let name = chunk.word(name);
                 return self.redirect_variable(name, &source);
             }
         };

@@ -153,7 +153,7 @@ impl Shell {
             CondExpr::Group(inner) => self.eval_cond(chunk, inner)?,
             CondExpr::Word(word) => !self.expand_string(chunk, word)?.is_empty(),
             CondExpr::Unary(operator, word) => {
-                let operator = operator.text(&chunk.source).as_bytes();
+                let operator = chunk.word(*operator).as_bytes();
                 let operand = self.expand_string(chunk, word)?;
                 match self.unary_test(operator, &operand) {
                     Some(holds) => holds,
@@ -164,7 +164,7 @@ impl Shell {
                 }
             }
             CondExpr::Binary(left, operator, right) => {
-                let operator = operator.text(&chunk.source).as_bytes();
+                let operator = chunk.word(*operator).as_bytes();
                 let left = self.expand_string(chunk, left)?;
                 match operator {
                     b"==" | b"=" | b"!=" => {

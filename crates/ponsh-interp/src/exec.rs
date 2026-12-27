@@ -50,18 +50,18 @@ pub(crate) enum Rhs {
 #[derive(Debug, Default)]
 pub(crate) struct AliasExpansion {
     /// The source of the command after the replacement.
-    text: String,
+    text: Bytes,
     /// Where in it the replacements are.
     ranges: Vec<std::ops::Range<usize>>,
     /// The aliases that were replaced, with those that led to them.
-    names: Vec<String>,
+    names: Vec<Bytes>,
     /// The line the command is on.
     line: i64,
 }
 
 impl AliasExpansion {
     /// How many lines come before the first line of `source`, if it is this command.
-    pub(crate) fn lines_before(&self, source: &str) -> i64 {
+    pub(crate) fn lines_before(&self, source: &[u8]) -> i64 {
         if self.text == source {
             self.line - 1
         } else {
@@ -78,7 +78,7 @@ impl Shell {
     }
 
     /// Parses all of `source`. Reports a syntax error and returns `None` if there is one.
-    pub(crate) fn parse(&mut self, source: &str) -> Option<(Chunk, Script)> {
+    pub(crate) fn parse(&mut self, source: &[u8]) -> Option<(Chunk, Script)> {
         match ponsh_syntax::parse_with(source, self.parse_options()) {
             Ok(mut script) => {
                 let chunk = Chunk {
@@ -99,8 +99,8 @@ impl Shell {
     /// the next is looked at, so a command can change how what follows it is read.
     ///
     /// At the top level, an error that abandons a command line goes on with the next line.
-    pub(crate) fn run_lines(&mut self, source: &str, top_level: bool) -> Exec {
-        let source: Rc<str> = Rc::from(source);
+    pub(crate) fn run_lines(&mut self, source: &[u8], top_level: bool) -> Exec {
+        let source: Rc<[u8]> = Rc::from(source);
         let saved = self.position.replace((Rc::clone(&source), 0));
         let mut offset = 0;
         let mut result = Ok(());
@@ -133,21 +133,21 @@ impl Shell {
     }
 
     /// Runs `source` as part of what the shell is doing: for `eval`, `.` and traps.
-    pub(crate) fn run_text(&mut self, source: &str) -> Exec {
+    pub(crate) fn run_text(&mut self, source: &[u8]) -> Exec {
         self.run_lines(source, false)
     }
 
     /// Runs `source` as a script and returns the exit status.
     ///
     /// Call [`Shell::finish`] afterwards to run the `EXIT` trap.
-    pub fn run(&mut self, source: &str) -> i32 {
+    pub fn run(&mut self, source: &[u8]) -> i32 {
         // Whatever stopped the script, its status is the shell's.
         let _ = self.run_lines(source, true);
         self.status
     }
 
     /// Runs `source`, the contents of the script `path`, and returns the exit status.
-    pub fn run_file(&mut self, path: Vec<u8>, source: &str) -> i32 {
+    pub fn run_file(&mut self, path: Vec<u8>, source: &[u8]) -> i32 {
         self.sources.push(path);
         self.run(source)
     }
@@ -156,7 +156,7 @@ impl Shell {
     ///
     /// bash reports some errors with another status when the commands come from `-c` than
     /// when they come from a file; this is the entry point that does the same.
-    pub fn run_command_string(&mut self, source: &str) -> i32 {
+    pub fn run_command_string(&mut self, source: &[u8]) -> i32 {
         self.command_string = true;
         self.run(source)
     }
@@ -165,7 +165,6 @@ impl Shell {
     pub fn finish(&mut self) -> i32 {
         if let Some(command) = self.traps.remove("EXIT") {
             let status = self.status;
-            let command = lossy(&command).into_owned();
             if self.run_text(&command) != Err(Flow::Exit) {
                 self.status = status;
             }
@@ -180,11 +179,7 @@ impl Shell {
         if self.trap_running || !self.call_stack.is_empty() {
             return Ok(());
         }
-        let Some(command) = self
-            .traps
-            .get("ERR")
-            .map(|command| lossy(command).into_owned())
-        else {
+        let Some(command) = self.traps.get("ERR").cloned() else {
             return Ok(());
         };
         self.run_trap_command(&command)
@@ -192,7 +187,7 @@ impl Shell {
 
     /// Runs the command of a trap. The status is afterwards what it was before, and
     /// `BASH_COMMAND` is meanwhile the command the trap came in front of or after.
-    fn run_trap_command(&mut self, command: &str) -> Exec {
+    fn run_trap_command(&mut self, command: &[u8]) -> Exec {
         let status = self.status;
         self.trap_command = Some(self.lookup("BASH_COMMAND").unwrap_or_default().into_owned());
         self.trap_running = true;
@@ -208,11 +203,7 @@ impl Shell {
         if self.trap_running {
             return Ok(());
         }
-        match self
-            .traps
-            .get(name)
-            .map(|command| lossy(command).into_owned())
-        {
+        match self.traps.get(name).cloned() {
             Some(command) => self.run_trap_command(&command),
             None => Ok(()),
         }
@@ -222,7 +213,7 @@ impl Shell {
     pub(crate) fn run_pending_traps(&mut self) -> Exec {
         for signal in ponsh_sys::take_pending_signals() {
             let command = ponsh_sys::signal_name(signal).and_then(|name| self.traps.get(name));
-            let Some(command) = command.map(|command| lossy(command).into_owned()) else {
+            let Some(command) = command.cloned() else {
                 // The interrupt key ends the command line an interactive shell is running.
                 if signal == ponsh_sys::SIGINT && self.interactive {
                     self.status = 128 + signal;
@@ -561,7 +552,7 @@ impl Shell {
             Some(words) => self.expand_args(chunk, words)?,
             None => self.positional.clone(),
         };
-        let variable = command.variable.text(&chunk.source);
+        let variable = chunk.word(command.variable);
         self.status = 0;
         if items.is_empty() {
             return Ok(());
@@ -608,9 +599,7 @@ impl Shell {
     /// `coproc`: starts `coprocess` in the background with a pipe to its input and one from
     /// its output, and names the shell's ends of them in an array.
     fn run_coproc(&mut self, chunk: &Chunk, command: &Command, coprocess: &Coproc) -> Exec {
-        let name = coprocess
-            .name
-            .map_or("COPROC", |name| name.text(&chunk.source));
+        let name = coprocess.name.map_or("COPROC", |name| chunk.word(name));
         let (to_read, to_write) = self.pipe()?;
         let (from_read, from_write) = match self.pipe() {
             Ok(ends) => ends,
@@ -657,7 +646,7 @@ impl Shell {
                 let text = chunk
                     .source
                     .get(command.span.start as usize..command.span.end as usize);
-                self.add_background(&launch, text.unwrap_or_default().to_owned());
+                self.add_background(&launch, lossy(text.unwrap_or_default()).into_owned());
                 self.status = 0;
                 Ok(())
             }
@@ -734,7 +723,7 @@ impl Shell {
                         self.leave_subshell(result)
                     }
                     Fork::Parent(_) => {
-                        let text = || command.span.text(&chunk.source).to_owned();
+                        let text = || lossy(command.span.bytes(&chunk.source)).into_owned();
                         let statuses = self.wait_launch(launch, text)?;
                         self.status = statuses.last().copied().unwrap_or(0);
                         Ok(())
@@ -781,7 +770,7 @@ impl Shell {
                     Some(words) => self.expand_args(chunk, words)?,
                     None => self.positional.clone(),
                 };
-                let variable = command.variable.text(&chunk.source);
+                let variable = chunk.word(command.variable);
                 let mut values = values.into_iter();
                 self.status = 0;
                 self.run_loop(|shell| {
@@ -853,7 +842,7 @@ impl Shell {
                 Ok(())
             }
             CommandKind::Function(definition) => {
-                let name = definition.name.text(&chunk.source).as_bytes().to_vec();
+                let name = definition.name.bytes(&chunk.source).to_vec();
                 if self.readonly_functions.contains(&name) {
                     self.report(format_args!("{}: readonly function", lossy(&name)));
                     self.status = 1;
@@ -902,7 +891,7 @@ impl Shell {
             }
         };
         Ok(Assign {
-            name: assignment.name.text(&chunk.source),
+            name: chunk.word(assignment.name),
             subscript,
             append: assignment.append,
             value,
@@ -1025,7 +1014,7 @@ impl Shell {
         command: &Command,
         simple: &SimpleCommand,
     ) -> Option<AliasExpansion> {
-        let source: &str = &chunk.source;
+        let source: &[u8] = &chunk.source;
         // In what an alias stands for, its name is the command of that name.
         let around = self
             .expanding
@@ -1041,12 +1030,12 @@ impl Shell {
             let [part] = word.parts.as_slice() else {
                 break;
             };
-            let name = &source[word.span.range()];
+            let name = word.span.bytes(source);
             let inside = around.filter(|around| {
                 let start = word.span.start as usize;
                 around.ranges.iter().any(|range| range.contains(&start))
             });
-            let known = |seen: &String| seen == name;
+            let known = |seen: &Bytes| seen == name;
             let barred = inside.is_some_and(|around| around.names.iter().any(known));
             if !matches!(part.kind, WordPartKind::Literal) || barred {
                 break;
@@ -1057,19 +1046,18 @@ impl Shell {
             let Some(value) = self.aliases.get(name) else {
                 break;
             };
-            let value = lossy(value);
             expansion
                 .text
-                .push_str(&source[copied..word.span.start as usize]);
+                .extend_from_slice(&source[copied..word.span.start as usize]);
             let start = expansion.text.len();
-            expansion.text.push_str(&value);
+            expansion.text.extend_from_slice(value);
             expansion.ranges.push(start..expansion.text.len());
             copied = word.span.end as usize;
             expansion.names.push(name.to_owned());
             if let Some(around) = inside {
                 expansion.names.extend(around.names.iter().cloned());
             }
-            if !value.ends_with([' ', '\t']) {
+            if !value.ends_with(b" ") && !value.ends_with(b"\t") {
                 break;
             }
         }
@@ -1078,7 +1066,7 @@ impl Shell {
         }
         expansion
             .text
-            .push_str(&source[copied..command.span.end as usize]);
+            .extend_from_slice(&source[copied..command.span.end as usize]);
         // The text of a here-document is not part of the command's own text.
         for redirect in &command.redirects {
             let RedirectTarget::HereDoc(index) = redirect.target else {
@@ -1088,11 +1076,11 @@ impl Shell {
                 continue;
             };
             let body = document.body.span.start as usize..document.terminator.end as usize;
-            expansion.text.push('\n');
+            expansion.text.push(b'\n');
             expansion
                 .text
-                .push_str(source.get(body).unwrap_or_default());
-            expansion.text.push('\n');
+                .extend_from_slice(source.get(body).unwrap_or_default());
+            expansion.text.push(b'\n');
         }
         Some(expansion)
     }
@@ -1112,7 +1100,7 @@ impl Shell {
                 Arg::Assignment(assignment) => {
                     let assign = self.eval_assignment(chunk, assignment)?;
                     declared.push((args.len(), assign));
-                    args.push(chunk.source.as_bytes()[assignment.span.range()].to_vec());
+                    args.push(chunk.source[assignment.span.range()].to_vec());
                 }
             }
         }
@@ -1181,7 +1169,7 @@ impl Shell {
         for assignment in &simple.assignments {
             let assign = self.eval_assignment(chunk, assignment)?;
             if self.options.xtrace {
-                self.trace(&[chunk.source.as_bytes()[assignment.span.range()].to_vec()]);
+                self.trace(&[chunk.source[assignment.span.range()].to_vec()]);
             }
             if let Err(message) = self.apply_assign(assign) {
                 return self.fail(format_args!("{message}"));
@@ -1228,7 +1216,7 @@ impl Shell {
             return redirected.map(|_| ());
         };
         let mut launch = self.launch(Ground::Fore);
-        let text = || command.span.text(&chunk.source).to_owned();
+        let text = || lossy(command.span.bytes(&chunk.source)).into_owned();
         if spawn == Spawn::Fork && self.can_spawn(chunk, command, &launch) {
             let mut saved = Vec::new();
             let redirected = self.redirect(chunk, &command.redirects, Some(&mut saved));
@@ -1371,17 +1359,16 @@ impl Shell {
             };
             let chunk = &function.chunk;
             let body = ponsh_syntax::print_command(&function.body, &chunk.heredocs, &chunk.source);
-            let entry = format!("BASH_FUNC_{}%%=() {body}", lossy(name));
-            environment.push(&[entry.trim_end().as_bytes()]);
+            environment.push(&[b"BASH_FUNC_", name, b"%%=() ", body.trim_ascii_end()]);
         }
         environment
     }
 
     /// The definition of the function `name` as text that defines it again.
-    pub(crate) fn function_text(&self, name: &[u8]) -> Option<String> {
+    pub(crate) fn function_text(&self, name: &[u8]) -> Option<Bytes> {
         let function = self.functions.get(name)?;
         Some(ponsh_syntax::print_function(
-            &lossy(name),
+            name,
             &function.body,
             &function.chunk.heredocs,
             &function.chunk.source,
@@ -1392,7 +1379,7 @@ impl Shell {
     /// is its parameter list and body. Anything else than one function definition is left
     /// alone, so that nothing in the environment gets to run.
     pub(crate) fn import_function(&mut self, name: &[u8], definition: &[u8]) {
-        let source = format!("{} {}", lossy(name), lossy(definition));
+        let source = [name, b" ", definition].concat();
         let Some((_, script)) = self.parse(&source) else {
             return;
         };
@@ -1405,7 +1392,7 @@ impl Shell {
             return;
         };
         // The function that is defined is the one the environment names.
-        if alone && definition.name.text(&source).as_bytes() == name {
+        if alone && definition.name.bytes(&source) == name {
             let _ = self.run_text(&source);
             self.exported_functions.insert(name.to_vec());
         }
@@ -1534,7 +1521,7 @@ impl Shell {
 
     /// What the commands of `source` write to standard output, without the line breaks at
     /// its end.
-    pub(crate) fn capture(&mut self, source: &str) -> Exec<Bytes> {
+    pub(crate) fn capture(&mut self, source: &[u8]) -> Exec<Bytes> {
         let Some((chunk, script)) = self.parse(source) else {
             return Ok(Bytes::new());
         };
@@ -1910,7 +1897,7 @@ fn pipeline_text(chunk: &Chunk, pipeline: &Pipeline) -> String {
         .last()
         .map_or(&pipeline.first, |(_, command)| command);
     let range = pipeline.first.span.start as usize..last.span.end as usize;
-    chunk.source.get(range).unwrap_or_default().to_owned()
+    lossy(chunk.source.get(range).unwrap_or_default()).into_owned()
 }
 
 /// The source text of `list`.
@@ -1924,7 +1911,7 @@ fn list_text(chunk: &Chunk, and_or: &AndOrList) -> String {
         .last()
         .map_or(&pipeline.first, |(_, command)| command);
     let range = and_or.first.first.span.start as usize..end.span.end as usize;
-    chunk.source.get(range).unwrap_or_default().to_owned()
+    lossy(chunk.source.get(range).unwrap_or_default()).into_owned()
 }
 
 pub(crate) fn read_to_end(fd: Fd) -> Bytes {

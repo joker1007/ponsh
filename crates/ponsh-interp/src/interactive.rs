@@ -32,7 +32,7 @@ const DEFAULT_PROMPT: &str = "\\s\\$ ";
 
 impl Shell {
     /// Runs one command line that was typed. Returns whether the shell goes on.
-    pub fn run_line(&mut self, source: &str) -> ControlFlow<()> {
+    pub fn run_line(&mut self, source: &[u8]) -> ControlFlow<()> {
         // A signal that arrived while the line was typed is not about this command.
         let _ = self.run_pending_traps();
         match self.run_lines(source, true) {
@@ -118,7 +118,7 @@ impl Shell {
 
     /// The expansion of the one argument of the command `source`.
     pub(crate) fn expand_argument(&mut self, source: &str) -> Option<String> {
-        let (chunk, script) = self.parse(source)?;
+        let (chunk, script) = self.parse(source.as_bytes())?;
         let CommandKind::Simple(simple) = &script.items.first()?.list.first.first.kind else {
             return None;
         };

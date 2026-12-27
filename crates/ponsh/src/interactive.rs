@@ -69,7 +69,7 @@ impl Typing<'_> {
         let status = self.shell.status();
         let _ = self
             .shell
-            .run_line(&format!("${{VISUAL:-${{EDITOR:-vi}}}} '{quoted}'"));
+            .run_line(format!("${{VISUAL:-${{EDITOR:-vi}}}} '{quoted}'").as_bytes());
         self.shell.set_status(status);
         if let Ok(text) = std::fs::read_to_string(&path) {
             buffer.set(text.trim_end_matches('\n'));
@@ -244,7 +244,7 @@ fn startup_files(shell: &Shell) -> Vec<PathBuf> {
 /// Runs the startup files that are there.
 fn run_startup_files(shell: &mut Shell) -> ControlFlow<()> {
     for path in startup_files(shell) {
-        match std::fs::read_to_string(&path) {
+        match std::fs::read(&path) {
             Ok(source) => shell.run_line(&source)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => warn(&path.display().to_string(), &error),
@@ -326,7 +326,7 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
         }
         let started = SystemTime::now();
         let clock = Instant::now();
-        let next = shell.run_line(&line);
+        let next = shell.run_line(line.as_bytes());
         prompter.duration = Some(clock.elapsed());
         if kept && let Err(error) = shell.remember(&line, started) {
             warn("cannot write the history", &error);

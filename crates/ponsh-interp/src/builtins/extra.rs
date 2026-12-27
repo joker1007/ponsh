@@ -271,7 +271,7 @@ pub(super) fn eval_cached(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         output.stdout
     };
     shell.status = 0;
-    shell.run_text(&lossy(&text))?;
+    shell.run_text(&text)?;
     Ok(shell.status)
 }
 

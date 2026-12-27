@@ -41,6 +41,17 @@ impl Span {
         &source[self.range()]
     }
 
+    /// The bytes this span covers, of a source that need not be text.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `source` is not what the span was created from and the range does not fit
+    /// it.
+    #[must_use]
+    pub fn bytes(self, source: &[u8]) -> &[u8] {
+        &source[self.range()]
+    }
+
     /// Returns whether the span covers no bytes.
     #[must_use]
     pub fn is_empty(self) -> bool {

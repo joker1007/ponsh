@@ -127,10 +127,10 @@ pub(crate) struct Line {
     running: Vec<Hook>,
     pub(crate) session: Option<Session>,
     /// Commands put off until no key is waiting, oldest first.
-    pub(crate) deferred: VecDeque<String>,
+    pub(crate) deferred: VecDeque<Bytes>,
     /// Commands that were put off by one that had been put off itself. They wait for the
     /// next prompt: one that puts itself off again would else run without end.
-    pub(crate) deferred_again: VecDeque<String>,
+    pub(crate) deferred_again: VecDeque<Bytes>,
     /// Whether a command that was put off is running.
     pub(crate) running_deferred: bool,
 }
@@ -196,7 +196,7 @@ impl Shell {
     }
 
     /// Puts the command `source` off until no key is waiting.
-    pub(crate) fn defer(&mut self, source: String) {
+    pub(crate) fn defer(&mut self, source: Bytes) {
         if self.line.running_deferred {
             self.line.deferred_again.push_back(source);
         } else {
@@ -273,7 +273,7 @@ impl Shell {
         self.line.deferred.extend(again);
         let status = self.status;
         for command in self.elements("PROMPT_COMMAND") {
-            self.run_line(&lossy(&command))?;
+            self.run_line(&command)?;
             self.status = status;
         }
         self.hooks_from_outside(Hook::Precmd, &[])?;
@@ -364,7 +364,7 @@ impl Shell {
                 };
                 self.set("READLINE_LINE", text.clone().into_bytes());
                 self.set("READLINE_POINT", cursor.to_string().into_bytes());
-                let result = self.run_lines(command, true);
+                let result = self.run_lines(command.as_bytes(), true);
                 let line = self
                     .lookup("READLINE_LINE")
                     .map(|line| lossy(&line).into_owned());

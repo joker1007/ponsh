@@ -815,7 +815,7 @@ fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 fn eval(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let source = operands(args).join(&b' ');
     shell.status = 0;
-    shell.run_text(&lossy(&source))?;
+    shell.run_text(&source)?;
     Ok(shell.status)
 }
 
@@ -861,7 +861,7 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     shell.source_depth += 1;
     shell.sources.push(path.unwrap_or_default());
     shell.status = 0;
-    let mut result = shell.run_text(&lossy(&text));
+    let mut result = shell.run_text(&text);
     if matches!(result, Ok(()) | Err(Flow::Return)) {
         result = shell.run_trap("RETURN").and(result);
     }
@@ -1121,7 +1121,7 @@ enum Kind {
 fn every_kind(shell: &Shell, name: &[u8]) -> Vec<Kind> {
     let mut kinds = Vec::new();
     if shell.shopts.expand_aliases
-        && let Some(value) = shell.aliases.get(&*lossy(name))
+        && let Some(value) = shell.aliases.get(name)
     {
         kinds.push(Kind::Alias(value.clone()));
     }
@@ -1140,7 +1140,7 @@ fn every_kind(shell: &Shell, name: &[u8]) -> Vec<Kind> {
 
 fn classify(shell: &mut Shell, name: &[u8]) -> Option<Kind> {
     if shell.shopts.expand_aliases
-        && let Some(value) = shell.aliases.get(&*lossy(name))
+        && let Some(value) = shell.aliases.get(name)
     {
         return Some(Kind::Alias(value.clone()));
     }
@@ -1212,7 +1212,7 @@ fn describe_command(shell: &Shell, name: &[u8], kind: &Kind) -> Bytes {
             line.extend_from_slice(b" is a function");
             if let Some(definition) = shell.function_text(name) {
                 line.push(b'\n');
-                line.extend_from_slice(definition.trim_end().as_bytes());
+                line.extend_from_slice(definition.trim_ascii_end());
             }
         }
         Kind::Builtin => line.extend_from_slice(b" is a shell builtin"),
@@ -1513,8 +1513,8 @@ fn symbolic_umask(current: u32, mode: &str) -> Option<u32> {
 }
 
 fn alias(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
-    let line = |name: &str, value: &[u8]| {
-        let mut line = format!("alias {name}=").into_bytes();
+    let line = |name: &[u8], value: &[u8]| {
+        let mut line = [b"alias ", name, b"="].concat();
         line.extend_from_slice(&escape::quote_single(value));
         line.push(b'\n');
         line
@@ -1532,14 +1532,16 @@ fn alias(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut status = 0;
     let mut text = Bytes::new();
     for operand in operands {
-        let operand_text = lossy(operand);
-        if let Some((name, value)) = operand_text.split_once('=') {
+        // A name and a value are kept as they were written: neither need be text.
+        let named = operand.iter().position(|&byte| byte == b'=');
+        if let Some(at) = named.filter(|&at| at > 0) {
             shell
                 .aliases
-                .insert(name.to_owned(), value.as_bytes().to_vec());
-        } else if let Some(value) = shell.aliases.get(&*operand_text) {
-            text.extend_from_slice(&line(&operand_text, value));
+                .insert(operand[..at].to_vec(), operand[at + 1..].to_vec());
+        } else if let Some(value) = shell.aliases.get(operand).filter(|_| named.is_none()) {
+            text.extend_from_slice(&line(operand, value));
         } else {
+            let operand_text = lossy(operand);
             shell.report(format_args!("alias: {operand_text}: not found"));
             status = 1;
         }
@@ -1552,7 +1554,7 @@ fn unalias(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     for operand in operands(args) {
         if operand == b"-a" {
             shell.aliases.clear();
-        } else if shell.aliases.remove(&*lossy(operand)).is_none() {
+        } else if shell.aliases.remove(operand).is_none() {
             shell.report(format_args!("unalias: {}: not found", lossy(operand)));
             status = 1;
         }
@@ -1793,16 +1795,16 @@ enum FunctionListing {
 fn declare_functions(
     shell: &mut Shell,
     command: &[u8],
-    operands: &[Operand],
+    names: &[&[u8]],
     listing: FunctionListing,
     export: Export,
 ) -> i32 {
     let mut status = 0;
     let mut text = Bytes::new();
-    if operands.is_empty() {
-        let mut names: Vec<Bytes> = shell.functions.keys().cloned().collect();
-        names.sort_unstable();
-        for name in names {
+    if names.is_empty() {
+        let mut all: Vec<Bytes> = shell.functions.keys().cloned().collect();
+        all.sort_unstable();
+        for name in all {
             let exported = shell.exported_functions.contains(&name);
             if export == Export::Grant && !exported {
                 continue;
@@ -1810,7 +1812,7 @@ fn declare_functions(
             if listing == FunctionListing::Definitions
                 && let Some(definition) = shell.function_text(&name)
             {
-                text.extend_from_slice(definition.as_bytes());
+                text.extend_from_slice(&definition);
             }
             if listing == FunctionListing::Names || export == Export::Grant {
                 let flags = if exported { "-fx" } else { "-f" };
@@ -1819,12 +1821,11 @@ fn declare_functions(
             }
         }
     }
-    for operand in operands {
-        let name = operand.name.as_bytes();
+    for &name in names {
         if !shell.functions.contains_key(name) {
             if matches!(command, b"export" | b"readonly") {
                 let command = lossy(command);
-                shell.report(format_args!("{command}: {}: not a function", operand.name));
+                shell.report(format_args!("{command}: {}: not a function", lossy(name)));
             }
             status = 1;
             continue;
@@ -1845,7 +1846,7 @@ fn declare_functions(
             }
             Export::Keep => {
                 if let Some(definition) = shell.function_text(name) {
-                    text.extend_from_slice(definition.as_bytes());
+                    text.extend_from_slice(&definition);
                 }
             }
         }
@@ -1966,10 +1967,13 @@ pub(crate) fn declare(
     }
     let mut assigned = assigned.into_iter().peekable();
     let mut operands: Vec<Operand> = Vec::new();
+    // The operands as they were written: the name of a function need not be text.
+    let mut written: Vec<&[u8]> = Vec::new();
     let mut options_done = false;
     let mut names_only = false;
     for (index, arg) in args.iter().enumerate().skip(1) {
         if let Some((_, assign)) = assigned.next_if(|(position, _)| *position == index) {
+            written.push(assign.name.as_bytes());
             operands.push(Operand {
                 name: std::borrow::Cow::Borrowed(assign.name),
                 subscript: assign.subscript,
@@ -1985,6 +1989,7 @@ pub(crate) fn declare(
             _ => None,
         };
         let Some((enable, flags)) = option else {
+            written.push(arg);
             operands.push(word_operand(arg));
             continue;
         };
@@ -2034,9 +2039,7 @@ pub(crate) fn declare(
         } else {
             FunctionListing::Definitions
         };
-        return Ok(declare_functions(
-            shell, command, &operands, listing, export,
-        ));
+        return Ok(declare_functions(shell, command, &written, listing, export));
     }
     if operands.is_empty() || set.print {
         let mut lines: Vec<Bytes> = Vec::new();

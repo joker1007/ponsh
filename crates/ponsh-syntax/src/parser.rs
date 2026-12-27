@@ -35,11 +35,17 @@ pub struct ParseOptions {
 
 /// Parses `source` with the default options.
 ///
+/// The source is text or bytes: a script need not be valid UTF-8, since everything that
+/// has a meaning in the grammar is ASCII.
+///
 /// # Errors
 ///
 /// Returns an error if `source` is not a valid script. [`ParseError::is_incomplete`] tells
 /// whether more input could complete it.
-pub fn parse(source: &str) -> std::result::Result<Script, ParseError> {
+pub fn parse<S>(source: &S) -> std::result::Result<Script, ParseError>
+where
+    S: AsRef<[u8]> + ?Sized,
+{
     parse_with(source, ParseOptions::default())
 }
 
@@ -49,8 +55,11 @@ pub fn parse(source: &str) -> std::result::Result<Script, ParseError> {
 ///
 /// Returns an error if `source` is not a valid script. [`ParseError::is_incomplete`] tells
 /// whether more input could complete it.
-pub fn parse_with(source: &str, options: ParseOptions) -> std::result::Result<Script, ParseError> {
-    let mut parser = Parser::new(source, options)?;
+pub fn parse_with<S>(source: &S, options: ParseOptions) -> std::result::Result<Script, ParseError>
+where
+    S: AsRef<[u8]> + ?Sized,
+{
+    let mut parser = Parser::new(source.as_ref(), options)?;
     let items = parser.parse_list()?;
     if parser.peek()? != Peek::Eof {
         return parser.unexpected("a command");
@@ -76,15 +85,20 @@ pub fn parse_with(source: &str, options: ParseOptions) -> std::result::Result<Sc
 ///
 /// # Panics
 ///
-/// Panics if `start` is not a character boundary in `source`.
-pub fn parse_line(
-    source: &str,
+/// Panics if `start` is beyond the end of `source`.
+pub fn parse_line<S>(
+    source: &S,
     start: usize,
     options: ParseOptions,
-) -> std::result::Result<(Script, usize), ParseError> {
+) -> std::result::Result<(Script, usize), ParseError>
+where
+    S: AsRef<[u8]> + ?Sized,
+{
+    let source = source.as_ref();
     assert!(
-        source.is_char_boundary(start),
-        "offset {start} is not a character boundary"
+        start <= source.len(),
+        "offset {start} is beyond the {} bytes of the source",
+        source.len()
     );
     let mut parser = Parser::new(source, options)?;
     parser.pos = start;
@@ -104,7 +118,7 @@ pub fn parse_line(
     reason = "independent lexer contexts that can be active at the same time"
 )]
 pub(crate) struct Parser<'s> {
-    pub(crate) src: &'s str,
+    /// The source. It need not be text.
     pub(crate) bytes: &'s [u8],
     /// The offset of the next byte to lex.
     pub(crate) pos: usize,
@@ -160,15 +174,20 @@ enum Peek<'s> {
 /// The text of a word made of plain characters only, and the empty string for any other.
 ///
 /// Only such a word can be a reserved word: quoting any part of `if` makes it a command name.
-pub(crate) fn plain_text<'s>(word: &Word, source: &'s str) -> &'s str {
+///
+/// A word that is not text is none of the words that the grammar knows, so it counts as
+/// empty too.
+pub(crate) fn plain_text<'s>(word: &Word, source: &'s [u8]) -> &'s str {
     match word.parts.as_slice() {
-        [part] if part.kind == WordPartKind::Literal => part.span.text(source),
+        [part] if part.kind == WordPartKind::Literal => {
+            std::str::from_utf8(part.span.bytes(source)).unwrap_or_default()
+        }
         _ => "",
     }
 }
 
-pub(crate) fn is_name(text: &str) -> bool {
-    let mut bytes = text.bytes();
+pub(crate) fn is_name(text: &[u8]) -> bool {
+    let mut bytes = text.iter().copied();
     bytes
         .next()
         .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
@@ -199,7 +218,7 @@ fn is_binary_test(text: &str) -> bool {
 
 impl<'s> Parser<'s> {
     /// Starts a parse, unless `source` is too long for a [`Span`] to address.
-    fn new(source: &'s str, options: ParseOptions) -> Result<Self> {
+    fn new(source: &'s [u8], options: ParseOptions) -> Result<Self> {
         if u32::try_from(source.len()).is_err() {
             return Err(ParseError {
                 span: Span::default(),
@@ -208,8 +227,7 @@ impl<'s> Parser<'s> {
             });
         }
         Ok(Parser {
-            src: source,
-            bytes: source.as_bytes(),
+            bytes: source,
             pos: 0,
             end: source.len(),
             depth: 0,
@@ -243,7 +261,7 @@ impl<'s> Parser<'s> {
             None => self.lex_token()?,
         };
         let peek = match &token.kind {
-            TokenKind::Word(word, _) => Peek::Word(plain_text(word, self.src)),
+            TokenKind::Word(word, _) => Peek::Word(plain_text(word, self.bytes)),
             TokenKind::Op(op) => Peek::Op(*op),
             TokenKind::IoNumber(_) | TokenKind::IoVar(_) => Peek::Io,
             TokenKind::Newline => Peek::Newline,
@@ -611,7 +629,7 @@ impl<'s> Parser<'s> {
 
     /// Consumes `text` in the header of a C-style `for` that was opened at `open`.
     fn expect_text(&mut self, text: &'static str, open: usize) -> Result<()> {
-        if self.src[self.pos..self.end].starts_with(text) {
+        if self.bytes[self.pos..self.end].starts_with(text.as_bytes()) {
             self.pos += text.len();
             Ok(())
         } else if self.pos >= self.end {
@@ -624,7 +642,7 @@ impl<'s> Parser<'s> {
     /// Parses the part of `for` and `select` after the keyword.
     fn for_clause(&mut self) -> Result<ForCommand> {
         let (name, _) = self.expect_word("a variable name")?;
-        if !is_name(name.span.text(self.src)) {
+        if !is_name(name.span.bytes(self.bytes)) {
             return self.fail(name.span, ParseErrorKind::Unexpected("a variable name"));
         }
         let mut words = None;
@@ -810,7 +828,7 @@ impl<'s> Parser<'s> {
         let mut name = None;
         let body = match self.peek()? {
             // A word is the coprocess's name only when a compound command follows it.
-            Peek::Word(text) if is_name(text) && !RESERVED_WORDS.contains(&text) => {
+            Peek::Word(text) if is_name(text.as_bytes()) && !RESERVED_WORDS.contains(&text) => {
                 let start = self.next_start()?;
                 let first = self.expect_word("a command")?;
                 let compound = match self.peek()? {
@@ -889,7 +907,10 @@ impl<'s> Parser<'s> {
                 }
                 _ => {
                     if simple.args.is_empty() {
-                        declaration = DECLARATION_BUILTINS.contains(&word.span.text(self.src));
+                        let name = word.span.bytes(self.bytes);
+                        declaration = DECLARATION_BUILTINS
+                            .iter()
+                            .any(|builtin| builtin.as_bytes() == name);
                     }
                     simple.args.push(Arg::Word(word));
                 }

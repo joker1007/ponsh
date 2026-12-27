@@ -226,7 +226,7 @@ impl Shell {
         word: &Word,
         args: &mut Vec<Bytes>,
     ) -> Exec {
-        let source = chunk.source.as_bytes();
+        let source: &[u8] = &chunk.source;
         if let [part] = word.parts.as_slice()
             && is_literal(part)
             && !is_special_literal(&source[part.span.range()])
@@ -264,7 +264,7 @@ impl Shell {
     }
 
     fn brace_words(cx: Cx, word: &Word) -> Option<Vec<Vec<Unit>>> {
-        let source = cx.chunk.source.as_bytes();
+        let source: &[u8] = &cx.chunk.source;
         let mut units = Vec::new();
         for (index, part) in word.parts.iter().enumerate() {
             if is_literal(part) {
@@ -307,7 +307,7 @@ impl Shell {
     fn parts_into(&mut self, cx: Cx, parts: &[WordPart], out: &mut Fields) -> Exec {
         for (index, part) in parts.iter().enumerate() {
             if is_literal(part) {
-                let text = &cx.chunk.source.as_bytes()[part.span.range()];
+                let text = &cx.chunk.source[part.span.range()];
                 self.literal_into(cx, text, index == 0, index + 1 == parts.len(), out);
             } else {
                 self.part_into(cx, part, out)?;
@@ -391,7 +391,7 @@ impl Shell {
     }
 
     fn part_into(&mut self, cx: Cx, part: &WordPart, out: &mut Fields) -> Exec {
-        let text = &cx.chunk.source.as_bytes()[part.span.range()];
+        let text = &cx.chunk.source[part.span.range()];
         match &part.kind {
             WordPartKind::Literal => self.literal_into(cx, text, false, false, out),
             WordPartKind::Escaped => out.quoted(&text[1..]),
@@ -451,8 +451,7 @@ impl Shell {
                 text.push(byte);
             }
         }
-        let source = String::from_utf8_lossy(&text).into_owned();
-        let Some((chunk, script)) = self.parse(&source) else {
+        let Some((chunk, script)) = self.parse(&text) else {
             return Ok(Bytes::new());
         };
         self.command_subst(&chunk, &script.items)
@@ -480,7 +479,7 @@ impl Shell {
 
     /// Expands `word` to one string: no field splitting and no pathname expansion.
     pub(crate) fn expand_string(&mut self, chunk: &Chunk, word: &Word) -> Exec<Bytes> {
-        let source = chunk.source.as_bytes();
+        let source: &[u8] = &chunk.source;
         if let [part] = word.parts.as_slice()
             && is_literal(part)
             && source[part.span.start as usize] != b'~'
@@ -519,7 +518,7 @@ impl Shell {
         document: &HereDoc,
         tabs_stripped: bool,
     ) -> Exec<Bytes> {
-        let source = chunk.source.as_bytes();
+        let source: &[u8] = &chunk.source;
         let mut at_line_start = true;
         if document.quoted {
             let raw = &source[document.body.span.range()];
@@ -585,7 +584,7 @@ impl Shell {
         match word.parts.as_slice() {
             [] => Ok(0),
             [part] if is_literal(part) => {
-                let text = &chunk.source.as_bytes()[part.span.range()];
+                let text = &chunk.source[part.span.range()];
                 self.eval_arith(text)
             }
             _ => {
@@ -667,16 +666,14 @@ impl Shell {
                 Some(Subscript::Index(word)) => {
                     // The key of an associative array can be written in single quotes,
                     // which are then no part of it.
-                    let written = word.span.text(&cx.chunk.source);
+                    let written = word.span.bytes(&cx.chunk.source);
                     let quoted = written
-                        .strip_prefix('\'')
-                        .and_then(|rest| rest.strip_suffix('\''))
-                        .filter(|inner| !inner.contains('\''));
+                        .strip_prefix(b"'")
+                        .and_then(|rest| rest.strip_suffix(b"'"))
+                        .filter(|inner| !inner.contains(&b'\''));
                     let is_assoc = |var: &Var| matches!(var.value, Some(Value::Assoc(_)));
                     let key = match quoted {
-                        Some(inner) if self.array(name).is_some_and(is_assoc) => {
-                            inner.as_bytes().to_vec()
-                        }
+                        Some(inner) if self.array(name).is_some_and(is_assoc) => inner.to_vec(),
                         _ => self.expand_string(cx.chunk, word)?,
                     };
                     match self.element(name, &key) {
@@ -740,7 +737,7 @@ impl Shell {
     }
 
     fn param_into(&mut self, cx: Cx, param: &Param, out: &mut Fields) -> Exec {
-        let name = param.name.text(&cx.chunk.source);
+        let name = cx.chunk.word(param.name);
         let plain = param.op.is_none() && !param.indirect && param.subscript.is_none();
         if plain
             && name
@@ -996,7 +993,7 @@ impl Shell {
                 value.map(|text| change_case(text, *upper, *all, pattern.as_ref()))
             }
             ParamOp::Transform(operator) => {
-                let operator = operator.text(&cx.chunk.source);
+                let operator = cx.chunk.word(*operator);
                 match operator {
                     "Q" => match value {
                         Val::Scalar(None) => Val::Scalar(None),

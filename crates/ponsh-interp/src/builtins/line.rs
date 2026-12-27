@@ -470,12 +470,12 @@ pub(super) fn defer(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         _ if text => return usage(shell, args, USAGE),
         words => quoted(words),
     };
-    let mut source = format!("{{ {}\n}} < /dev/null", lossy(&body));
+    let mut source = [b"{ ".as_slice(), &body, b"\n} < /dev/null"].concat();
     if !keep_output {
-        source.push_str(" > /dev/null");
+        source.extend_from_slice(b" > /dev/null");
     }
     if !keep_errors {
-        source.push_str(" 2> /dev/null");
+        source.extend_from_slice(b" 2> /dev/null");
     }
     if shell.is_interactive() {
         shell.defer(source);

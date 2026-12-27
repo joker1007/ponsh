@@ -38,11 +38,11 @@ impl Shell {
         let Some(simple) = lone_simple(list) else {
             return Ok(None);
         };
-        let source: &str = &chunk.source;
+        let source: &[u8] = &chunk.source;
         let Some(Arg::Word(first)) = simple.args.first() else {
             return Ok(None);
         };
-        let name = first.span.text(source);
+        let name = chunk.word(first.span);
         let writes_only = match name {
             "echo" => true,
             // With -v it assigns. An option can only come first.
@@ -55,10 +55,7 @@ impl Shell {
         let [part] = first.parts.as_slice() else {
             return Ok(None);
         };
-        let purity = Purity {
-            shell: self,
-            source,
-        };
+        let purity = Purity { shell: self, chunk };
         if !writes_only
             || !matches!(part.kind, WordPartKind::Literal)
             || !self.runs_builtin(name)
@@ -93,7 +90,7 @@ impl Shell {
     /// Whether the word `name` runs the builtin of that name, and nothing shows or follows
     /// what the shell does around a command.
     fn runs_builtin(&self, name: &str) -> bool {
-        let aliased = self.shopts.expand_aliases && self.aliases.contains_key(name);
+        let aliased = self.shopts.expand_aliases && self.aliases.contains_key(name.as_bytes());
         !aliased
             && !self.functions.contains_key(name.as_bytes())
             && !self.disabled_builtins.contains(name.as_bytes())
@@ -127,18 +124,17 @@ fn lone_simple(list: &[ListItem]) -> Option<&SimpleCommand> {
 /// Whether `word`, which follows `printf`, is sure to expand to words of which the first
 /// starts with something else than `-`, and so is no option. That is known when the word
 /// starts with text that stands for itself.
-fn starts_as_operand(source: &str, word: &Word) -> bool {
+fn starts_as_operand(source: &[u8], word: &Word) -> bool {
     let Some(first) = word.parts.first() else {
         return false;
     };
-    let text = first.span.text(source).as_bytes();
+    let text = first.span.bytes(source);
     let stands = |text: &[u8]| text.first().is_some_and(|&byte| byte != b'-');
     match &first.kind {
         WordPartKind::Literal => stands(text) && !EXPANDING.contains(&text[0]),
         WordPartKind::SingleQuoted => stands(&text[1..]),
         WordPartKind::DoubleQuoted(parts) => parts.first().is_some_and(|inner| {
-            matches!(inner.kind, WordPartKind::Literal)
-                && stands(inner.span.text(source).as_bytes())
+            matches!(inner.kind, WordPartKind::Literal) && stands(inner.span.bytes(source))
         }),
         _ => false,
     }
@@ -149,17 +145,14 @@ fn starts_as_operand(source: &str, word: &Word) -> bool {
 #[derive(Clone, Copy)]
 struct Purity<'a> {
     shell: &'a Shell,
-    source: &'a str,
+    chunk: &'a Chunk,
 }
 
 impl Shell {
     /// Whether performing `redirects` leaves the shell as it was, but for the descriptors,
     /// and does what a subshell would do.
     pub(crate) fn redirects_are_pure(&self, chunk: &Chunk, redirects: &[Redirect]) -> bool {
-        let purity = Purity {
-            shell: self,
-            source: &chunk.source,
-        };
+        let purity = Purity { shell: self, chunk };
         redirects.iter().all(|redirect| {
             // With a name before it, the redirection assigns a descriptor to a variable.
             let numbered = !matches!(redirect.fd, Some(RedirectFd::Variable(_)));
@@ -210,7 +203,7 @@ impl Purity<'_> {
     }
 
     fn param(self, param: &Param) -> bool {
-        let name = param.name.text(self.source);
+        let name = self.chunk.word(param.name);
         // A reference may stand for any of the parameters that are left out here.
         let reference = self.shell.vars.get(name).is_some_and(|var| var.nameref);
         if param.indirect || reference || SUBSHELL_PARAMS.contains(&name) {
@@ -220,7 +213,7 @@ impl Purity<'_> {
             None | Some(Subscript::At | Subscript::Star) => true,
             // Any other index is arithmetic, which can assign.
             Some(Subscript::Index(index)) => {
-                let text = index.span.text(self.source);
+                let text = self.chunk.word(index.span);
                 !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
             }
         };
