@@ -586,6 +586,44 @@ fn functions_become_widgets_and_keys_run_them() {
 }
 
 #[test]
+fn a_function_takes_the_place_of_typing_a_character() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("typed() { if [[ $KEYS == x ]]; then LBUFFER+=X; else zle .self-insert; fi; }\r");
+    terminal.expect(PROMPT);
+    terminal.send("zle -N self-insert typed\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo axb-\u{3042}", "aXb-\u{3042}");
+    // What is typed in a row is still undone together.
+    terminal.send("echo gone");
+    terminal.send("\x1f");
+    terminal.run("kept", "kept");
+    // The character is in the text as soon as the function asks for it.
+    terminal.send("typed() { zle .self-insert; [[ $KEYS == [ab] ]] && LBUFFER+=_; }\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo ab", "a_b_");
+    // A function that asks for typing by its name gets the editor's own.
+    terminal.send("typed() { zle self-insert; }\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo same", "same");
+    // Without its function a widget is the editor's own again.
+    terminal.send("unset -f typed\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo ${KEYS-unset}", "unset");
+    // Of a key sequence the last key is what is typed.
+    terminal.send("bindkey '^Xj' self-insert\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo \x18j");
+    terminal.run("", "j");
+    // A widget that a key sequence leads to sees the sequence.
+    terminal
+        .send("keys() { BUFFER=\"echo ${#KEYS}:${KEYS:1}\"; }; zle -N keys; bindkey '^Xk' keys\r");
+    terminal.expect(PROMPT);
+    terminal.send("\x18k");
+    terminal.run("", "2:k");
+}
+
+#[test]
 fn what_is_put_off_runs_once_the_prompt_is_there() {
     let home = home();
     let marker = home.path().join("marker");

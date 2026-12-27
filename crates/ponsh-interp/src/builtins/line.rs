@@ -152,20 +152,41 @@ pub(super) fn zle(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             }
             let name = lossy(first).into_owned();
             // A dot before the name asks for the widget of the editor, not one that a
-            // function was made into under its name.
-            if let Some(action) = shell.line.widgets.get(&name).cloned() {
+            // function was made into under its name. So does a widget that asks for its
+            // own name: it would only call itself for ever.
+            let running = |shell: &Shell| {
+                let session = shell.line.session.as_ref();
+                session.is_some_and(|session| session.running.contains(&name))
+            };
+            if shell.has_widget(&name)
+                && !running(shell)
+                && let Some(action) = shell.line.widgets.get(&name).cloned()
+            {
                 shell.absorb_line();
-                let status = shell.run_action(&name, &action, rest.to_vec())?;
+                if let Some(session) = &mut shell.line.session {
+                    session.running.push(name.clone());
+                }
+                let status = shell.run_action(&name, &action, rest.to_vec());
+                if let Some(session) = &mut shell.line.session {
+                    session.running.pop();
+                }
                 shell.publish_line();
-                return Ok(status);
+                return status;
             }
             let name = name.trim_start_matches('.');
             shell.absorb_line();
-            if let Some(session) = &mut shell.line.session
-                && !widgets::edit(&mut session.buffer, name)
-            {
-                // The dot keeps the editor from handing the name back to a function.
-                session.requests.push(Request::Widget(format!(".{name}")));
+            if let Some(session) = &mut shell.line.session {
+                if name == "self-insert" {
+                    // The character goes in now, for the function to go on from there.
+                    session.buffer.end_yank();
+                    session.buffer.end_kill();
+                    if let Some(typed) = widgets::typed(&session.keys) {
+                        session.buffer.insert(typed.encode_utf8(&mut [0; 4]));
+                    }
+                } else if !widgets::edit(&mut session.buffer, name) {
+                    // The dot keeps the editor from handing the name back to a function.
+                    session.requests.push(Request::Widget(format!(".{name}")));
+                }
             }
             shell.publish_line();
             Ok(0)

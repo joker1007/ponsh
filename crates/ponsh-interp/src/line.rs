@@ -112,6 +112,11 @@ impl Abbreviations {
 pub(crate) struct Session {
     pub(crate) buffer: Buffer,
     pub(crate) requests: Vec<Request>,
+    /// The keys that led to the widget.
+    pub(crate) keys: Vec<u8>,
+    /// The widgets of the shell that are running, the innermost last. One that asks for
+    /// its own name gets the editor's widget of that name, not itself again.
+    pub(crate) running: Vec<String>,
     /// The values the variables of the line were given, to tell which of them changed.
     seen: [Bytes; 4],
 }
@@ -174,10 +179,15 @@ impl Shell {
         &self.line.keymap
     }
 
-    /// Whether a function or a command was made into the widget `name`.
+    /// Whether a function or a command was made into the widget `name`. A function that is
+    /// gone since does not count: the editor's own widget of that name is back then.
     #[must_use]
     pub fn has_widget(&self, name: &str) -> bool {
-        self.line.widgets.contains_key(name)
+        match self.line.widgets.get(name) {
+            Some(Action::Function(function)) => self.functions.contains_key(function),
+            Some(Action::Command(_)) => true,
+            None => false,
+        }
     }
 
     /// The abbreviation that `before` ends with: where it starts and what it stands for.
@@ -394,15 +404,20 @@ impl Shell {
     }
 
     /// Runs the widget `name`, if it is one that was made of a function or a command, on
-    /// `buffer`.
-    pub fn run_widget(&mut self, name: &str, buffer: &mut Buffer) -> Custom {
+    /// `buffer`. It sees the keys that led to it, `keys`, in the variable `KEYS`.
+    pub fn run_widget(&mut self, name: &str, keys: &[u8], buffer: &mut Buffer) -> Custom {
         let Some(action) = self.line.widgets.get(name).cloned() else {
             return Custom::Unknown;
         };
+        // The variable is the widget's: what it was before is what it is afterwards.
+        let outside = self.lookup("KEYS").map(std::borrow::Cow::into_owned);
+        self.set("KEYS", keys.to_vec());
         let status = self.status;
         self.line.session = Some(Session {
             buffer: std::mem::take(buffer),
             requests: Vec::new(),
+            keys: keys.to_vec(),
+            running: vec![name.to_owned()],
             seen: Default::default(),
         });
         // A widget that fails has done what it could. One that ends the shell ends the
@@ -410,6 +425,12 @@ impl Shell {
         let ended = matches!(self.run_action(name, &action, Vec::new()), Err(Flow::Exit));
         if !ended {
             self.status = status;
+        }
+        match outside {
+            Some(value) => self.set("KEYS", value),
+            None => {
+                let _ = self.unset("KEYS", None);
+            }
         }
         let Some(mut session) = self.line.session.take() else {
             return Custom::Done(Vec::new());

@@ -122,10 +122,11 @@ pub trait Context {
         None
     }
 
-    /// Runs the widget `name`, which the editor does not have itself, on `buffer`. The
-    /// terminal is in the modes that programs expect while it runs.
-    fn widget(&mut self, name: &str, buffer: &mut Buffer) -> Custom {
-        let _ = (name, buffer);
+    /// Runs the widget `name`, which the editor does not have itself or which takes the
+    /// place of its own, on `buffer`; `keys` are the keys that led to it. The terminal is
+    /// in the modes that programs expect while it runs.
+    fn widget(&mut self, name: &str, keys: &[u8], buffer: &mut Buffer) -> Custom {
+        let _ = (name, keys, buffer);
         Custom::Unknown
     }
 
@@ -268,6 +269,8 @@ pub struct Editor {
     menu: Vec<String>,
     /// The styles of the line that is being read.
     styles: Styles,
+    /// The keys that led to the widget that runs.
+    keys: Vec<u8>,
 }
 
 /// How a menu was left.
@@ -374,6 +377,7 @@ impl Editor {
             depth: 0,
             menu: Vec::new(),
             styles: Styles::default(),
+            keys: Vec::new(),
         }
     }
 
@@ -539,6 +543,9 @@ impl Editor {
     /// Takes the binding `binding` of the bytes read so far: a widget is returned, text is
     /// put before the input.
     fn take(&mut self, binding: Binding, unread: &[u8]) -> Option<Input> {
+        let used = self.pending.len().saturating_sub(unread.len());
+        self.keys.clear();
+        self.keys.extend_from_slice(&self.pending[..used]);
         self.pending.clear();
         for &byte in unread.iter().rev() {
             self.pushed.push_front(byte);
@@ -671,14 +678,12 @@ impl Editor {
         if !widgets::is_kill(name.trim_start_matches('.')) {
             self.buffer.end_kill();
         }
-        let step = match inserted {
-            Some(character) => {
-                self.buffer.end_yank();
-                self.buffer.insert(character.encode_utf8(&mut [0; 4]));
-                Step::Continue
-            }
-            None => self.widget(name, context, modes)?,
-        };
+        if let Some(character) = inserted {
+            self.keys.clear();
+            self.keys
+                .extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        let step = self.widget(name, context, modes)?;
         let typing = name == "self-insert" && self.last == "self-insert";
         if self.buffer.text() != before.0 && !matches!(name, "undo" | "redo") {
             if !typing {
@@ -708,6 +713,11 @@ impl Editor {
         let name = name.trim_start_matches('.');
         let at_end = self.buffer.cursor() == self.buffer.text().len();
         match name {
+            "self-insert" => {
+                if let Some(typed) = widgets::typed(&self.keys) {
+                    self.buffer.insert(typed.encode_utf8(&mut [0; 4]));
+                }
+            }
             "accept-line" => return Ok(self.accept(context)),
             "send-break" => return Ok(Step::Done(Outcome::Interrupted)),
             "delete-char-or-list" if self.buffer.text().is_empty() => {
@@ -977,12 +987,23 @@ impl Editor {
             self.message = Some(format!("ponsh: {name}: widgets call each other too deeply"));
             return Ok(Step::Continue);
         }
-        ponsh_sys::write_all(self.output, PASTE_OFF)?;
-        ponsh_sys::set_terminal_modes(self.input, cooked)?;
-        let custom = context.widget(name, &mut self.buffer);
+        // A function that stands for typing a character runs at every key, between keys
+        // that are still to be read: the terminal stays as the editor has it, so that it
+        // neither echoes those keys nor takes the ones that edit a line for itself. Only
+        // the keys that send signals do so, to stop a function that does not end.
+        let typing = name == "self-insert";
+        if typing {
+            ponsh_sys::set_terminal_modes(self.input, &editing.with_signals())?;
+        } else {
+            ponsh_sys::write_all(self.output, PASTE_OFF)?;
+            ponsh_sys::set_terminal_modes(self.input, cooked)?;
+        }
+        let custom = context.widget(name, &self.keys, &mut self.buffer);
         self.prompt_drawn = false;
         ponsh_sys::set_terminal_modes(self.input, editing)?;
-        ponsh_sys::write_all(self.output, PASTE_ON)?;
+        if !typing {
+            ponsh_sys::write_all(self.output, PASTE_ON)?;
+        }
         let Custom::Done(requests) = custom else {
             return Ok(Step::Continue);
         };

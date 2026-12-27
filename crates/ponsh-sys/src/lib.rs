@@ -1222,6 +1222,15 @@ impl TerminalModes {
         modes.c_cc[libc::VTIME] = 0;
         TerminalModes(modes)
     }
+
+    /// These modes with the keys that send signals sending them again: for code that runs
+    /// between two keys of a line editor and that the interrupt key is to stop.
+    #[must_use]
+    pub fn with_signals(&self) -> Self {
+        let mut modes = self.0;
+        modes.c_lflag |= libc::ISIG;
+        TerminalModes(modes)
+    }
 }
 
 /// The modes of the terminal `fd`.

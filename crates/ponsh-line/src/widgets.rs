@@ -49,6 +49,13 @@ pub fn edit(buffer: &mut Buffer, name: &str) -> bool {
     true
 }
 
+/// The character that `self-insert` puts into the text for the keys that led to it: the
+/// last of them, as a key sequence that is bound to it may start with other keys.
+#[must_use]
+pub fn typed(keys: &[u8]) -> Option<char> {
+    String::from_utf8_lossy(keys).chars().next_back()
+}
+
 /// Whether the widget `name` kills text, which goes on a kill before it.
 #[must_use]
 pub fn is_kill(name: &str) -> bool {

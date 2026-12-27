@@ -156,8 +156,8 @@ impl Context for Typing<'_> {
         self.shell.abbreviation(before)
     }
 
-    fn widget(&mut self, name: &str, buffer: &mut Buffer) -> Custom {
-        let custom = self.shell.run_widget(name, buffer);
+    fn widget(&mut self, name: &str, keys: &[u8], buffer: &mut Buffer) -> Custom {
+        let custom = self.shell.run_widget(name, keys, buffer);
         if custom == Custom::Unknown && name == "edit-command-line" {
             self.edit_elsewhere(buffer);
             return Custom::Done(Vec::new());
