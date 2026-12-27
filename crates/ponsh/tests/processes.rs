@@ -62,12 +62,56 @@ fn the_output_of_echo_and_printf_is_taken_without_a_process() {
 }
 
 #[test]
-fn a_program_alone_in_a_command_substitution_takes_the_place_of_the_subshell() {
+fn a_program_alone_in_a_command_substitution_is_started_without_a_copy_of_the_shell() {
     let home = home();
-    let Some(made) = processes(home.path(), "x=$(/bin/echo a); [ \"$x\" = a ]") else {
+    let script = "x=$(/bin/echo a) y=$(/bin/echo \"b $x\" 2>/dev/null; ); \
+                  z=$(ls /nonexistent 2>&1 >/dev/null); [ \"$x $y $?\" = 'a b a 0' ] && [ -n \"$z\" ]";
+    let Some(made) = processes(home.path(), script) else {
         return;
     };
-    assert_eq!(made.len(), 1, "{made:#?}");
+    assert_eq!(made.len(), 3, "{made:#?}");
+    for line in &made {
+        assert!(line.contains("CLONE_VFORK"), "{line}");
+    }
+}
+
+#[test]
+fn a_program_in_a_command_substitution_whose_words_change_the_shell_takes_a_subshell() {
+    let home = home();
+    let script = "x=$(/bin/echo $((n += 1))); f() { /bin/echo f; }; y=$(f); \
+                  [ \"$x $y\" = '1 f' ] && [ -z \"$n\" ]";
+    let Some(made) = processes(home.path(), script) else {
+        return;
+    };
+    // A copy of the shell that becomes the program, and one that starts the program of
+    // the function.
+    assert_eq!(made.len(), 3, "{made:#?}");
+    assert_eq!(
+        made.iter()
+            .filter(|line| line.contains("CLONE_VFORK"))
+            .count(),
+        1,
+        "{made:#?}"
+    );
+}
+
+#[test]
+fn the_programs_of_a_pipeline_are_started_without_copies_of_the_shell() {
+    let home = home();
+    let script = "/bin/echo a | /bin/cat | /bin/cat >out; echo b | /bin/cat >>out; \
+                  [ \"$(cat out)\" = \"a\nb\" ] || [ -s out ]";
+    let Some(made) = processes(home.path(), script) else {
+        return;
+    };
+    // Three programs, then a copy of the shell for echo and a program, then cat.
+    assert_eq!(made.len(), 6, "{made:#?}");
+    assert_eq!(
+        made.iter()
+            .filter(|line| line.contains("CLONE_VFORK"))
+            .count(),
+        5,
+        "{made:#?}"
+    );
 }
 
 #[test]

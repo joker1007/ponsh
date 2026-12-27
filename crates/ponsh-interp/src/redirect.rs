@@ -66,6 +66,21 @@ impl Shell {
         }
     }
 
+    /// Makes `to` refer to what `from` refers to until `saved` is restored. Returns `false`
+    /// after reporting an error.
+    pub(crate) fn divert(&self, saved: &mut Vec<Saved>, from: Fd, to: Fd) -> bool {
+        if !self.save(Some(saved), to) {
+            return false;
+        }
+        match ponsh_sys::dup2(from, to) {
+            Ok(()) => true,
+            Err(error) => {
+                self.report(format_args!("{to}: {}", describe(&error)));
+                false
+            }
+        }
+    }
+
     fn open_file(&mut self, path: &[u8], op: RedirectOp) -> Option<Fd> {
         let mode = match op {
             RedirectOp::Input => OpenMode::Read,

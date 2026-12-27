@@ -1,9 +1,10 @@
 //! Jobs: the commands the shell started and has not forgotten, and how it starts them,
 //! waits for them and hands them the terminal.
 
+use std::ffi::CStr;
 use std::io;
 
-use ponsh_sys::{Disposition, Fd, Fork, Pid, TerminalModes, Wait, WaitStatus};
+use ponsh_sys::{Disposition, Fd, Fork, Pid, Setup, Strings, TerminalModes, Wait, WaitStatus};
 
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Exec, Flow, Shell};
@@ -354,14 +355,27 @@ impl Launch {
         }
     }
 
-    /// Whether the processes get a process group of their own.
-    pub(crate) fn is_grouped(&self) -> bool {
-        self.grouped
+    /// The start of a command whose processes stay in the group of the shell, as those of
+    /// a command substitution do.
+    pub(crate) fn shared() -> Self {
+        Launch {
+            grouped: false,
+            ground: Ground::Fore,
+            group: 0,
+            pids: Vec::new(),
+        }
     }
 
-    /// Makes `pid`, a process started without [`Shell::fork_in`], the next of the command.
-    pub(crate) fn add(&mut self, pid: Pid) {
-        debug_assert!(!self.grouped, "a job's processes are started with fork_in");
+    /// Takes `pid`, a fresh process, as the next of the command. The shell puts it in its
+    /// group as the process itself does: whichever of the two runs first, it is there
+    /// before either goes on.
+    fn started(&mut self, pid: Pid) {
+        if self.grouped {
+            if self.group == 0 {
+                self.group = pid;
+            }
+            let _ = ponsh_sys::set_process_group(pid, self.group);
+        }
         self.pids.push(pid);
     }
 
@@ -421,17 +435,44 @@ impl Shell {
                 Ok(Fork::Child)
             }
             Ok(Fork::Parent(pid)) => {
-                if launch.grouped {
-                    if launch.group == 0 {
-                        launch.group = pid;
-                    }
-                    let _ = ponsh_sys::set_process_group(pid, launch.group);
-                }
-                launch.pids.push(pid);
+                launch.started(pid);
                 Ok(Fork::Parent(pid))
             }
             Err(error) => self.fail(format_args!("fork: {}", describe(&error))),
         }
+    }
+
+    /// Starts the program at `path` as the next process of `launch`, without a copy of the
+    /// shell: with the descriptors the shell has now, in the group and with the terminal
+    /// that a copy would have given itself, and taking signals the way a program does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the system's error when the program cannot be started; a copy of the shell
+    /// can then find out and say why.
+    pub(crate) fn start_program(
+        &self,
+        launch: &mut Launch,
+        path: &CStr,
+        args: &Strings,
+        environment: &Strings,
+    ) -> io::Result<Pid> {
+        let group = if launch.grouped {
+            Group::Own
+        } else {
+            Group::Shared
+        };
+        let defaults: Vec<i32> = self.released_signals(group).collect();
+        let setup = Setup {
+            defaults: &defaults,
+            group: launch.grouped.then_some(launch.group),
+            terminal: self
+                .terminal
+                .filter(|_| launch.grouped && launch.ground == Ground::Fore),
+        };
+        let pid = ponsh_sys::spawn(path, args, environment, &setup)?;
+        launch.started(pid);
+        Ok(pid)
     }
 
     /// Makes a fresh copy of an interactive shell take signals the way a program does.
@@ -439,30 +480,35 @@ impl Shell {
         if !self.interactive {
             return;
         }
+        // While the shell still counts as interactive: that is what holds signals back.
+        self.release_signals(group);
         self.interactive = false;
         self.terminal = None;
-        self.release_signals(group);
     }
 
     /// Gives the signals an interactive shell holds back their usual meaning, for a
     /// program. A process that stays in the group of the shell keeps ignoring the keys
     /// that stop a job: nobody could continue it.
     pub(crate) fn release_signals(&self, group: Group) {
-        for signal in SHELL_SIGNALS {
+        for signal in self.released_signals(group) {
+            let _ = ponsh_sys::set_disposition(signal, Disposition::Default);
+        }
+    }
+
+    /// The signals that an interactive shell holds back and a program started by it in
+    /// `group` takes as usual. None for a shell that is not interactive.
+    fn released_signals(&self, group: Group) -> impl Iterator<Item = i32> + '_ {
+        let held = self.interactive.then_some(SHELL_SIGNALS);
+        held.into_iter().flatten().filter(move |&signal| {
             let stops = matches!(
                 signal,
                 ponsh_sys::SIGTSTP | ponsh_sys::SIGTTIN | ponsh_sys::SIGTTOU
             );
-            if stops && group == Group::Shared {
-                continue;
-            }
             let trapped =
                 ponsh_sys::signal_name(signal).is_some_and(|name| self.traps.contains_key(name));
             // A trapped signal stays ignored, or is reset with the other traps.
-            if !trapped {
-                let _ = ponsh_sys::set_disposition(signal, Disposition::Default);
-            }
-        }
+            !(trapped || stops && group == Group::Shared)
+        })
     }
 
     /// What the shell itself does with `signal` when no trap is set for it.

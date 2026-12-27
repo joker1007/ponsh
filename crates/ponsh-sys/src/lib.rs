@@ -198,38 +198,156 @@ pub fn exec(path: &CStr, args: &Strings, env: &Strings) -> io::Error {
     io::Error::last_os_error()
 }
 
+/// What a program started with [`spawn`] gets that its caller does not have.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Setup<'a> {
+    /// The signals that get their usual meaning, where the caller ignores them.
+    pub defaults: &'a [i32],
+    /// The process group to put the program in: zero for a new one of its own.
+    pub group: Option<Pid>,
+    /// The terminal that the group of the program becomes the foreground group of.
+    pub terminal: Option<Fd>,
+}
+
+/// Turns what a function of the `posix_spawn` family returns into a result.
+fn spawned(error: c_int) -> io::Result<()> {
+    match error {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+/// The attributes of a program to start, which are destroyed with this.
+struct Attributes(libc::posix_spawnattr_t);
+
+impl Attributes {
+    /// Those that `setup` asks for, or `None` if it asks for none.
+    fn of(setup: &Setup) -> io::Result<Option<Self>> {
+        if setup.defaults.is_empty() && setup.group.is_none() {
+            return Ok(None);
+        }
+        let mut flags = 0;
+        // SAFETY: the attributes and the set of signals are plain data, for which all zeros
+        // is a value, and each is initialized by its function before anything reads it.
+        // Every pointer is to a value that lives through the call it is passed to.
+        unsafe {
+            let mut attributes: libc::posix_spawnattr_t = std::mem::zeroed();
+            spawned(libc::posix_spawnattr_init(&raw mut attributes))?;
+            let mut attributes = Attributes(attributes);
+            if !setup.defaults.is_empty() {
+                let mut signals: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&raw mut signals);
+                for &signal in setup.defaults {
+                    libc::sigaddset(&raw mut signals, signal);
+                }
+                spawned(libc::posix_spawnattr_setsigdefault(
+                    &raw mut attributes.0,
+                    &raw const signals,
+                ))?;
+                flags |= libc::POSIX_SPAWN_SETSIGDEF;
+            }
+            if let Some(group) = setup.group {
+                spawned(libc::posix_spawnattr_setpgroup(
+                    &raw mut attributes.0,
+                    group,
+                ))?;
+                flags |= libc::POSIX_SPAWN_SETPGROUP;
+            }
+            let flags = libc::c_short::try_from(flags).map_err(|_| io::ErrorKind::InvalidInput)?;
+            spawned(libc::posix_spawnattr_setflags(&raw mut attributes.0, flags))?;
+            Ok(Some(attributes))
+        }
+    }
+}
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: the attributes were initialized, and are not used again.
+        unsafe {
+            libc::posix_spawnattr_destroy(&raw mut self.0);
+        }
+    }
+}
+
+/// What a program to start does with its descriptors first, destroyed with this.
+struct FileActions(libc::posix_spawn_file_actions_t);
+
+impl FileActions {
+    /// Those that `setup` asks for, or `None` if it asks for none.
+    fn of(setup: &Setup) -> io::Result<Option<Self>> {
+        let Some(terminal) = setup.terminal else {
+            return Ok(None);
+        };
+        // SAFETY: the actions are plain data, for which all zeros is a value, and are
+        // initialized before anything reads them. The pointers are to a value that lives
+        // through the calls.
+        #[cfg(target_env = "gnu")]
+        unsafe {
+            let mut actions: libc::posix_spawn_file_actions_t = std::mem::zeroed();
+            spawned(libc::posix_spawn_file_actions_init(&raw mut actions))?;
+            let mut actions = FileActions(actions);
+            spawned(libc::posix_spawn_file_actions_addtcsetpgrp_np(
+                &raw mut actions.0,
+                terminal,
+            ))?;
+            Ok(Some(actions))
+        }
+        // Only the C library of GNU can hand over a terminal: elsewhere the caller copies
+        // itself, as it does when this fails.
+        #[cfg(not(target_env = "gnu"))]
+        {
+            let _ = terminal;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+}
+
+impl Drop for FileActions {
+    fn drop(&mut self) {
+        // SAFETY: the actions were initialized, and are not used again.
+        unsafe {
+            libc::posix_spawn_file_actions_destroy(&raw mut self.0);
+        }
+    }
+}
+
 /// Starts the program at `path` as a child process, without first copying this one.
 ///
 /// The child gets the descriptors, the signal mask, the ignored signals, the working
-/// directory and the process group of the caller, as after [`fork`] and [`exec`]. The caller
-/// waits until the program has started, which takes far less than copying the process
-/// does.
+/// directory and the process group of the caller, as after [`fork`] and [`exec`], but for
+/// what `setup` changes: the group and the terminal are set before the program starts, so
+/// that it never runs without them. The caller waits until the program has started, which
+/// takes far less than copying the process does.
 ///
 /// # Errors
 ///
 /// Returns the system's error when no process can be created or the program cannot be
 /// started: `ENOENT` when it is not there, `ENOEXEC` when it is no program.
-pub fn spawn(path: &CStr, args: &Strings, env: &Strings) -> io::Result<Pid> {
+pub fn spawn(path: &CStr, args: &Strings, env: &Strings, setup: &Setup) -> io::Result<Pid> {
     let (arguments, environment) = (args.pointers(), env.pointers());
+    let attributes = Attributes::of(setup)?;
+    let actions = FileActions::of(setup)?;
     let mut pid: Pid = 0;
     // SAFETY: `pid` is a valid place to write to. `path` and every element of both arrays
     // are NUL-terminated strings that outlive the call, and both arrays end in a null
     // pointer; posix_spawn does not write through them, though its signature says `*mut`.
-    // Null pointers for the file actions and the attributes ask for none.
+    // The file actions and the attributes are initialized and live until after the call;
+    // a null pointer for either asks for none.
     let error = unsafe {
         libc::posix_spawn(
             &raw mut pid,
             path.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
+            actions
+                .as_ref()
+                .map_or(std::ptr::null(), |actions| &raw const actions.0),
+            attributes
+                .as_ref()
+                .map_or(std::ptr::null(), |attributes| &raw const attributes.0),
             arguments.as_ptr().cast::<*mut libc::c_char>(),
             environment.as_ptr().cast::<*mut libc::c_char>(),
         )
     };
-    match error {
-        0 => Ok(pid),
-        error => Err(io::Error::from_raw_os_error(error)),
-    }
+    spawned(error).map(|()| pid)
 }
 
 /// Ends the process at once, without running destructors or flushing Rust's buffers.
@@ -1363,7 +1481,7 @@ mod tests {
         }
         let mut env = Strings::new();
         env.push(&[b"GREETING", b"=", b"hello"]);
-        let child = spawn(c"/bin/sh", &args, &env).expect("a child process");
+        let child = spawn(c"/bin/sh", &args, &env, &Setup::default()).expect("a child process");
         assert_eq!(wait(child).expect("its status"), WaitStatus::Exited(3));
     }
 
@@ -1371,7 +1489,12 @@ mod tests {
     fn spawning_reports_why_a_program_does_not_start() {
         let mut args = Strings::new();
         args.push(&[b"nothing"]);
-        let error = spawn(c"/nonexistent/program", &args, &Strings::new());
+        let error = spawn(
+            c"/nonexistent/program",
+            &args,
+            &Strings::new(),
+            &Setup::default(),
+        );
         let error = error.expect_err("no such program");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }

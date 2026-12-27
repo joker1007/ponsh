@@ -371,3 +371,71 @@ line 0/line 1
 line 0
 Xine 1
 ## END
+
+#### fast-paths 36
+x=$(ls /nonexistent-ponsh 2>/dev/null); echo "[$x] $?"
+x=$(/bin/echo out; ); echo "[$x] $?"
+x=$(/bin/sh -c 'echo err >&2; echo out; exit 3' 2>&1); echo "[$x] $?"
+x=$(no-such-program-ponsh 2>/dev/null); echo "[$x] $?"
+x=$(cat <no-such-file 2>/dev/null); echo "[$x] $?"
+x=$(seq 1 100000); echo "${#x} $?"
+echo in | { x=$(cat); echo "[$x]"; }
+f() { echo fn; }; x=$(f); echo "[$x]"; cat() { echo mine; }; x=$(cat /dev/null); echo "[$x]"; unset -f cat
+x=$(command cat /dev/null); echo "[$x] $?"
+a=1; x=$(/bin/echo "$a" ${a:-no} ${b:-yes} *nomatch*); echo "[$x]"
+x=$(/bin/echo $((a += 1))); echo "[$x] $a"
+x=$(/bin/sh -c 'echo $PPID'); [ "$x" = "$$" ] && echo parent
+x=$(printf '%s\n' one two | sort -r | head -n 1); echo "[$x]"
+## STDOUT:
+[] 2
+[out] 0
+[err
+out] 3
+[] 127
+[] 1
+588894 0
+[in]
+[fn]
+[mine]
+[] 0
+[1 1 yes *nomatch*]
+[2] 1
+parent
+[two]
+## END
+
+#### fast-paths 37
+printf 'b\na\n' | sort | tr a-z A-Z; echo "${PIPESTATUS[*]}"
+false | true | sh -c 'exit 3'; echo "$? ${PIPESTATUS[*]}"
+sh -c 'exit 2' | cat; echo "$? ${PIPESTATUS[*]}"
+no-such-program-ponsh 2>/dev/null | cat; echo "${PIPESTATUS[*]}"
+cat <no-such-file 2>/dev/null | wc -l | tr -d ' '; echo "${PIPESTATUS[*]}"
+sh -c 'echo out; echo err >&2' |& sort; echo "${PIPESTATUS[*]}"
+sh -c 'echo out; echo err >&2' 2>/dev/null | cat
+echo data | cat | { read x; echo "[$x]"; }
+n=0; /bin/echo $((n += 1)) | cat; echo "n=$n"
+set -o pipefail; sh -c 'exit 4' | cat; echo "$?"; set +o pipefail
+seq 1 100000 | wc -l | tr -d ' '
+/bin/echo a >p1 | cat; cat p1
+! /bin/true | /bin/false; echo "$?"
+## STDOUT:
+A
+B
+0 0 0
+3 1 0 3
+0 2 0
+127 0
+0
+1 0 0
+err
+out
+0 0
+out
+[data]
+1
+n=0
+4
+100000
+a
+0
+## END

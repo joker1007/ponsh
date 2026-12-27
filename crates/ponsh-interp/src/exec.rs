@@ -15,6 +15,7 @@ use ponsh_syntax::{ParseOptions, Script};
 use ponsh_sys::{Fd, Fork, Strings, Who};
 
 use crate::builtins;
+use crate::capture::Started;
 use crate::jobs::{Ground, Launch, wait_for};
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Chunk, Exec, Flow, Function, Shell};
@@ -448,7 +449,22 @@ impl Shell {
                 }
                 None => None,
             };
-            let fork = match self.fork_in(&mut launch) {
+            // A program is started from here, where that leaves the shell as it was.
+            let mut streams = Vec::with_capacity(3);
+            streams.extend(input.map(|input| (input, ponsh_sys::STDIN)));
+            if let Some((kind, (_, write))) = output {
+                streams.push((write, ponsh_sys::STDOUT));
+                if kind == Pipe::StdoutAndStderr {
+                    streams.push((write, ponsh_sys::STDERR));
+                }
+            }
+            let started = self.spawn_command(chunk, command, &mut launch, &streams);
+            let fork = match started {
+                Ok(Started::Program) => Ok(None),
+                Ok(started) => self.fork_in(&mut launch).map(|fork| Some((fork, started))),
+                Err(flow) => Err(flow),
+            };
+            let fork = match fork {
                 Ok(fork) => fork,
                 Err(flow) => {
                     // The commands that run already would wait for input that never comes.
@@ -465,7 +481,9 @@ impl Shell {
                 }
             };
             match fork {
-                Fork::Child => {
+                // What was wrong with its redirections has been said.
+                Some((Fork::Child, Started::Refused)) => ponsh_sys::exit(1),
+                Some((Fork::Child, _)) => {
                     if let Some(input) = input {
                         let _ = ponsh_sys::dup2(input, ponsh_sys::STDIN);
                         ponsh_sys::close(input);
@@ -483,7 +501,7 @@ impl Shell {
                     let result = self.run_command(chunk, command);
                     self.leave_subshell(result)
                 }
-                Fork::Parent(_) => {
+                Some((Fork::Parent(_), _)) | None => {
                     if let Some(input) = input.take() {
                         ponsh_sys::close(input);
                     }
@@ -1217,7 +1235,7 @@ impl Shell {
         };
         let mut launch = self.launch(Ground::Fore);
         let text = || lossy(command.span.bytes(&chunk.source)).into_owned();
-        if spawn == Spawn::Fork && self.can_spawn(chunk, command, &launch) {
+        if spawn == Spawn::Fork && self.can_spawn(chunk, command) {
             let mut saved = Vec::new();
             let redirected = self.redirect(chunk, &command.redirects, Some(&mut saved));
             let started = match redirected {
@@ -1254,14 +1272,12 @@ impl Shell {
 
     /// Whether `command`, a program, can be started without a copy of the shell to set
     /// things up in: its redirections are then done here and undone again, so nothing they
-    /// expand may change the shell or end it, and there is no job to make.
-    fn can_spawn(&self, chunk: &Chunk, command: &Command, launch: &Launch) -> bool {
-        !self.interactive
-            && !launch.is_grouped()
-            && (command.redirects.is_empty()
-                || (!self.options.nounset
-                    && !self.shopts.failglob
-                    && self.redirects_are_pure(chunk, &command.redirects)))
+    /// expand may change the shell or end it.
+    fn can_spawn(&self, chunk: &Chunk, command: &Command) -> bool {
+        command.redirects.is_empty()
+            || (!self.options.nounset
+                && !self.shopts.failglob
+                && self.redirects_are_pure(chunk, &command.redirects))
     }
 
     /// Starts the program at `path` as the next process of `launch`, with the descriptors
@@ -1273,11 +1289,8 @@ impl Shell {
         args: &[Bytes],
         environment: &Strings,
     ) -> Exec<bool> {
-        match ponsh_sys::spawn(&c_string(path), &strings(args), environment) {
-            Ok(pid) => {
-                launch.add(pid);
-                Ok(true)
-            }
+        match self.start_program(launch, &c_string(path), &strings(args), environment) {
+            Ok(_) => Ok(true),
             Err(_) => {
                 // A copy of the shell finds out what is wrong and says so, or runs the
                 // file as a script.
@@ -1320,7 +1333,7 @@ impl Shell {
 
     /// The environment a program started now gets: the exported variables. It is built
     /// again only after one of them may have changed.
-    fn environment(&self) -> Rc<Strings> {
+    pub(crate) fn environment(&self) -> Rc<Strings> {
         // The text of an exported function is not watched for changes.
         if !self.exported_functions.is_empty() {
             *self.environment.borrow_mut() = None;
@@ -1485,6 +1498,11 @@ impl Shell {
             return Ok(output);
         }
         if let Some(mut output) = self.capture_builtin(chunk, list)? {
+            self.substitution_status = Some(self.status);
+            finish_substitution(&mut output);
+            return Ok(output);
+        }
+        if let Some(mut output) = self.capture_program(chunk, list)? {
             self.substitution_status = Some(self.status);
             finish_substitution(&mut output);
             return Ok(output);
@@ -1725,7 +1743,7 @@ enum Spawn {
 }
 
 /// The arguments `args` as a program takes them.
-fn strings(args: &[Bytes]) -> Strings {
+pub(crate) fn strings(args: &[Bytes]) -> Strings {
     let mut strings = Strings::new();
     for arg in args {
         strings.push(&[arg]);
