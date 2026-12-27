@@ -1,4 +1,4 @@
-import Ponsh.Pattern
+import Ponsh.Affix
 
 open Ponsh.Pattern
 
@@ -22,7 +22,15 @@ partial def parse : List Char → List Node
   | '[' :: rest => let (found, rest) := ranges rest []; .set false found :: parse rest
   | c :: rest => .lit c.toNat :: parse rest
 
-/-- Answers each line `pattern<TAB>text` of the input with `1` or `0`. -/
+/-- An offset, or `-` for none. -/
+def offset : Option Nat → String
+  | some k => toString k
+  | none => "-"
+
+/-- Answers each line `pattern<TAB>text` of the input with a line of what the crate is asked
+for the same: whether the text matches as `1` or `0`, the shortest and the longest prefix,
+the shortest and the longest suffix, and the first part that matches as `start,end`.
+Offsets count characters. -/
 partial def main : IO Unit := do
   let input ← IO.getStdin
   let output ← IO.getStdout
@@ -32,8 +40,15 @@ partial def main : IO Unit := do
     let chars := line.toList.filter (· != '\n')
     let pattern := chars.takeWhile (· != '\t')
     let text := (chars.dropWhile (· != '\t')).drop 1
-    let answer := matchesFast (parse pattern) (text.map Char.toNat)
-    output.putStrLn (if answer then "1" else "0")
+    let p := parse pattern
+    let t := text.map Char.toNat
+    let found := match find p t with
+      | some (start, stop) => s!"{start},{stop}"
+      | none => "-"
+    output.putStrLn (" ".intercalate [
+      if matchesFast p t then "1" else "0",
+      offset (shortestPrefix p t), offset (longestPrefix p t),
+      offset (shortestSuffix p t), offset (longestSuffix p t), found])
     loop
   loop
   output.flush

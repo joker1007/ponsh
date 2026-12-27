@@ -1,7 +1,8 @@
 //! The matcher against the model of it that is proved correct in Lean (`formal/`).
 //!
-//! The proof is about the model, so these tests are what ties it to this crate: both are
-//! asked about the same patterns and texts, and must agree. They need the program that
+//! The proofs are about the model: that its matcher decides what matching means, and that
+//! its shortcuts for literal text give what the matcher gives. These tests are what ties
+//! the model to this crate: both are asked about the same patterns and texts, and must agree. They need the program that
 //! `lake build` makes in `formal/`, and are skipped where it has not been built.
 
 use std::io::Write as _;
@@ -13,8 +14,70 @@ use proptest::prelude::*;
 use proptest::strategy::ValueTree as _;
 use proptest::test_runner::TestRunner;
 
+/// The answers to what a pattern is asked about a text, with offsets counted in characters.
+#[derive(Debug, PartialEq, Eq)]
+struct Answers {
+    matches: bool,
+    shortest_prefix: Option<usize>,
+    longest_prefix: Option<usize>,
+    shortest_suffix: Option<usize>,
+    longest_suffix: Option<usize>,
+    find: Option<(usize, usize)>,
+}
+
+impl Answers {
+    /// Reads a line of the model: `1 3 5 - 0 2,4`, with `-` for none.
+    fn of_model(line: &str) -> Self {
+        let offset =
+            |field: &str| (field != "-").then(|| field.parse().expect("an offset is a number"));
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [
+            matches,
+            shortest_prefix,
+            longest_prefix,
+            shortest_suffix,
+            longest_suffix,
+            find,
+        ] = fields.as_slice()
+        else {
+            panic!("the model wrote {line:?}");
+        };
+        Answers {
+            matches: *matches == "1",
+            shortest_prefix: offset(shortest_prefix),
+            longest_prefix: offset(longest_prefix),
+            shortest_suffix: offset(shortest_suffix),
+            longest_suffix: offset(longest_suffix),
+            find: find.split_once(',').map(|(start, end)| {
+                (
+                    offset(start).expect("a start"),
+                    offset(end).expect("an end"),
+                )
+            }),
+        }
+    }
+
+    /// Asks the crate.
+    fn of_crate(pattern: &str, text: &str) -> Self {
+        // The crate counts bytes.
+        let characters = |offset: usize| text[..offset].chars().count();
+        let pattern = Pattern::new(pattern.as_bytes(), MatchOptions::default());
+        let text = text.as_bytes();
+        Answers {
+            matches: pattern.matches(text),
+            shortest_prefix: pattern.shortest_prefix(text).map(characters),
+            longest_prefix: pattern.longest_prefix(text).map(characters),
+            shortest_suffix: pattern.shortest_suffix(text).map(characters),
+            longest_suffix: pattern.longest_suffix(text).map(characters),
+            find: pattern
+                .find(text)
+                .map(|(start, end)| (characters(start), characters(end))),
+        }
+    }
+}
+
 /// What the model says about each pattern and text. `None` if the model is not built.
-fn model(cases: &[(String, String)]) -> Option<Vec<bool>> {
+fn model(cases: &[(String, String)]) -> Option<Vec<Answers>> {
     let program = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../formal/.lake/build/bin/pattern-model");
     if !program.exists() {
@@ -42,12 +105,8 @@ fn model(cases: &[(String, String)]) -> Option<Vec<bool>> {
         .expect("the writer does not panic")
         .expect("the model reads its input");
     assert!(output.status.success(), "{output:?}");
-    let answers: Vec<bool> = output
-        .stdout
-        .split(|&byte| byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| line == b"1")
-        .collect();
+    let output = String::from_utf8(output.stdout).expect("the model writes text");
+    let answers: Vec<Answers> = output.lines().map(Answers::of_model).collect();
     assert_eq!(answers.len(), cases.len(), "one answer for each case");
     Some(answers)
 }
@@ -59,9 +118,8 @@ fn agree(cases: &[(String, String)]) {
         return;
     };
     for ((pattern, text), expected) in cases.iter().zip(expected) {
-        let actual = Pattern::new(pattern.as_bytes(), MatchOptions::default());
         assert_eq!(
-            actual.matches(text.as_bytes()),
+            Answers::of_crate(pattern, text),
             expected,
             "pattern {pattern:?}, text {text:?}"
         );
@@ -85,7 +143,9 @@ fn strings(pieces: &[&str], longest: usize) -> Vec<String> {
 
 #[test]
 fn the_matcher_agrees_with_the_model_on_every_small_case() {
-    let patterns = strings(&["a", "b", "*", "?", "[ab]", "[!a]"], 4);
+    // Most of the patterns of only `a`, `b` and `*` have a shortcut.
+    let mut patterns = strings(&["a", "b", "*", "?", "[ab]", "[!a]"], 4);
+    patterns.extend(strings(&["a", "b", "*"], 5));
     let texts = strings(&["a", "b", "c"], 5);
     let mut cases = Vec::with_capacity(patterns.len() * texts.len());
     for pattern in &patterns {
