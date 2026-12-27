@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use ponsh_line::keymap::{Binding, Keymap, parse_keys, show_keys};
+use ponsh_line::keymap::{Binding, parse_keys, show_keys};
 use ponsh_line::{Request, widgets};
 
 use super::{print, usage};
@@ -22,10 +22,9 @@ pub(super) fn bindkey(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let (mut remove, mut text, mut as_commands) = (false, false, false);
     while let Some((first, rest)) = operands.split_first() {
         match first.as_slice() {
-            b"-e" => {
-                shell.line.keymap = Keymap::emacs();
-                return Ok(0);
-            }
+            // The keymap of emacs is the one there is: choosing it changes nothing, and
+            // what is bound stays bound, as in zsh.
+            b"-e" => return Ok(0),
             b"-l" => return Ok(print(shell, b"emacs\nmain\n")),
             b"-M" => {
                 // There is one keymap. What is bound in another is left out.

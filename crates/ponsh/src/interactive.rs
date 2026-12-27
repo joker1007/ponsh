@@ -202,7 +202,7 @@ fn warn(what: &str, error: &std::io::Error) {
 }
 
 /// The files of commands a user keeps for every interactive shell, in the order they are
-/// read: `config.ponsh` and then the files of `conf.d` in the directory of ponsh under
+/// read: `env.ponsh`, `config.ponsh` and then the files of `conf.d` in the directory of ponsh under
 /// `XDG_CONFIG_HOME`, and `~/.ponshrc`.
 fn startup_files(shell: &Shell) -> Vec<PathBuf> {
     let path = |bytes: Vec<u8>| PathBuf::from(std::ffi::OsString::from_vec(bytes));
@@ -215,6 +215,7 @@ fn startup_files(shell: &Shell) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if let Some(config) = config {
         let directory = config.join("ponsh");
+        files.push(directory.join("env.ponsh"));
         files.push(directory.join("config.ponsh"));
         let mut parts: Vec<PathBuf> = std::fs::read_dir(directory.join("conf.d"))
             .into_iter()

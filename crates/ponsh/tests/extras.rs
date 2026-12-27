@@ -112,6 +112,13 @@ fn what_others_could_have_written_is_not_read_back() {
 }
 
 #[test]
+fn choosing_the_keymap_keeps_what_is_bound() {
+    let home = home();
+    let script = "bindkey '\\ee' edit-command-line; bindkey -e; bindkey | grep -c -F '\"^[e\" edit-command-line'";
+    assert_eq!(output(home.path(), script), "1\n");
+}
+
+#[test]
 fn the_options_of_zsh_for_directories_are_taken() {
     let home = home();
     for name in ["a/b", "c"] {

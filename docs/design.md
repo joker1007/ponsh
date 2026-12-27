@@ -248,7 +248,7 @@ M3 のレビューで見つかり、直さずに残したもの。
 - **略語** (`abbr`)。zsh-abbr の `user-abbreviations` ファイルがそのまま読める書式にした。通常の略語はコマンドの位置でだけ、`-g` の略語はどこでも、スペースと Return で展開する。
 - **フック** (`hook add precmd|preexec|chpwd|addhistory 関数`)。`add-zsh-hook` も同じ意味で受け付ける。bash の `PROMPT_COMMAND` も実行する。フックの中で `$?` は直前のコマンドのものが見え、フックの終了コードは `$?` を変えない。
 - **プロンプトを描くプログラム** (`ponsh-prompt`)。`PONSH_PROMPT=starship` で、プロンプトごとに `starship prompt` を子プロセスとして起動する。`PONSH_PROMPT_WAIT` ミリ秒 (既定 50) だけ待ち、間に合わなければ前回のプロンプトを出して入力を受け付け、届いたら差し替える。エディタはキー入力とプロンプトのパイプを `poll` で同時に待つ。starship の所要時間は約 9 ms なので、普段は待つだけで済む。プロセス内への組み込みは見送った (下記)。
-- **設定ファイル**は `$XDG_CONFIG_HOME/ponsh/config.ponsh`、`conf.d/*.ponsh` (名前順)、`~/.ponshrc` の順に読む。
+- **設定ファイル**は `$XDG_CONFIG_HOME/ponsh/env.ponsh`、`config.ponsh`、`conf.d/*.ponsh` (名前順)、`~/.ponshrc` の順に読む。
 - **その他**: undo と redo、kill ring と `yank-pop`、`WORDCHARS`、`insert-last-word`、`copy-prev-shell-word`、`edit-command-line` (`$VISUAL` か `$EDITOR`)、`quoted-insert`、`bindkey -s`。
 
 starship をプロセス内に組み込む案は採らなかった。外部プロセスで 1 プロンプト約 9 ms、待ち時間の上限つきで入力を妨げないので、依存を増やして得られる差が小さい。M7 でプロンプトの所要時間を計測し、問題になれば再検討する。
@@ -345,7 +345,7 @@ M6 の時点で未対応のもの。
 
 ### 6.1 起動
 
-- 設定は `~/.config/ponsh/` に置く。`env.ponsh` (全モード)、`config.ponsh` (対話)、`conf.d/*.ponsh`。実体は dotfiles に置く。
+- 設定は `~/.config/ponsh/` に置く。対話シェルが `env.ponsh`、`config.ponsh`、`conf.d/*.ponsh` (名前順) の順に読む。スクリプトの実行では何も読まない (bash と同じ)。ログインシェルとして `env.ponsh` を読むことは未対応。実体は dotfiles に置く。
 - `eval-cached <コマンド>`: 外部ツールの出力をキャッシュして読む。実行ファイルの更新時刻と引数をキーにする。`rbenv init` の 19 ms や `vivid generate` が 0 に近づく。
 - `PONSH_TRACE=startup` で段階ごとの所要時間を出す。
 

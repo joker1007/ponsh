@@ -4,7 +4,7 @@
 
 | ファイル | 読まれるとき | 元の設定 |
 |---|---|---|
-| `env.ponsh` | いつも (スクリプトを実行するときも) | `zshenv` |
+| `env.ponsh` | 対話シェル。最初に読まれる (スクリプトの実行では読まない) | `zshenv` |
 | `config.ponsh` | 対話シェル | `zsh/conf.d/sync/main.zsh`、`aliases.zsh` |
 | `conf.d/*.ponsh` | 対話シェル。名前の順 | `zsh/conf.d/defer/*.zsh` |
 
