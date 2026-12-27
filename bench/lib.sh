@@ -3,7 +3,7 @@
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 # The shells that take part: names in shell_names, command lines in shell_commands.
-# zsh and bash are required. dash and ponsh join when they are available.
+# zsh and bash are required. dash and the builds of ponsh join when they are available.
 shell_names=(zsh bash)
 shell_commands=("zsh -f" "bash --norc --noprofile")
 if command -v dash >/dev/null; then
@@ -13,6 +13,11 @@ fi
 if [[ -x $root/target/release/ponsh ]]; then
   shell_names+=(ponsh)
   shell_commands+=("$root/target/release/ponsh")
+fi
+# The build of bench/build-pgo.sh, beside the plain one.
+if [[ -x $root/target/pgo/release/ponsh ]]; then
+  shell_names+=(ponsh-pgo)
+  shell_commands+=("$root/target/pgo/release/ponsh")
 fi
 
 # results_dir LABEL: creates and prints the directory for one set of results.

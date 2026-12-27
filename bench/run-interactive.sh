@@ -36,9 +36,15 @@ isolate=(--unset-env HERDR_ENV --unset-env HERDR_TAB_ID --unset-env HERDR_PANE_I
   --prompt-marker '$ ' \
   --output "$out/bash-norc.json" -- bash --norc --noprofile -i
 
-if [[ -x $root/target/release/ponsh ]]; then
-  "$ptybench" --label ponsh --runs "$runs" "${isolate[@]}" \
-    --prompt-marker "${PONSH_PROMPT_MARKER:-└>}" \
-    --completion-input "git checko" \
-    --output "$out/ponsh.json" -- "$root/target/release/ponsh" -i
-fi
+# ponsh adds every line that does not start with a blank to its history, so set
+# PONSH_HISTFILE to a copy of the history to keep the real one as it is.
+for build in ponsh:release ponsh-pgo:pgo/release; do
+  name=${build%%:*}
+  binary=$root/target/${build#*:}/ponsh
+  if [[ -x $binary ]]; then
+    "$ptybench" --label "$name" --runs "$runs" "${isolate[@]}" \
+      --prompt-marker "${PONSH_PROMPT_MARKER:-└>}" \
+      --completion-input "git checko" \
+      --output "$out/$name.json" -- "$binary" -i
+  fi
+done

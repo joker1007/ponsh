@@ -115,20 +115,117 @@ pub fn fork() -> io::Result<Fork> {
     }
 }
 
+/// The strings a program is started with: its arguments, or its environment.
+///
+/// They lie end to end in one allocation, each with the NUL that ends it, so that building
+/// the environment of a program costs two allocations and not one for each variable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Strings {
+    bytes: Vec<u8>,
+    /// Where each string starts in `bytes`.
+    starts: Vec<usize>,
+}
+
+impl Strings {
+    /// No strings.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds the string that `parts` make when joined. It is cut at its first NUL, which a C
+    /// string cannot hold.
+    pub fn push(&mut self, parts: &[&[u8]]) {
+        self.starts.push(self.bytes.len());
+        for part in parts {
+            // The search for a single byte is the fast one; hardly any string has a NUL.
+            if part.contains(&0) {
+                let end = part.iter().position(|&byte| byte == 0);
+                self.bytes
+                    .extend_from_slice(&part[..end.unwrap_or(part.len())]);
+                break;
+            }
+            self.bytes.extend_from_slice(part);
+        }
+        self.bytes.push(0);
+    }
+
+    /// How many strings there are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// Whether there is no string.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+    }
+
+    /// The strings in order, without the NUL that ends each. One that was cut at a NUL
+    /// when it was added comes back as it was cut.
+    pub fn slices(&self) -> impl Iterator<Item = &[u8]> {
+        let ends = self.starts.iter().skip(1).copied();
+        let ends = ends.chain([self.bytes.len()]);
+        let ranges = self.starts.iter().zip(ends);
+        ranges.map(|(&start, end)| &self.bytes[start..end - 1])
+    }
+
+    /// A pointer to each string and a null pointer after the last, as `execve` takes them.
+    /// The pointers are good for as long as `self` is neither changed nor dropped.
+    fn pointers(&self) -> Vec<*const libc::c_char> {
+        let pointers = self.starts.iter().map(|&start| {
+            // SAFETY: `start` is an offset into `bytes`, where `push` put a string.
+            unsafe { self.bytes.as_ptr().add(start) }.cast::<libc::c_char>()
+        });
+        pointers.chain([std::ptr::null()]).collect()
+    }
+}
+
 /// Replaces the process with the program at `path`. Returns only on failure.
 ///
 /// `args` and `env` are the argument and environment strings.
 #[must_use]
-pub fn exec(path: &CStr, args: &[&CStr], env: &[&CStr]) -> io::Error {
-    let null_terminated = |strings: &[&CStr]| -> Vec<*const libc::c_char> {
-        let pointers = strings.iter().map(|string| string.as_ptr());
-        pointers.chain([std::ptr::null()]).collect()
-    };
-    let (arguments, environment) = (null_terminated(args), null_terminated(env));
+pub fn exec(path: &CStr, args: &Strings, env: &Strings) -> io::Error {
+    let (arguments, environment) = (args.pointers(), env.pointers());
     // SAFETY: `path` and every element of both arrays are NUL-terminated strings that
     // outlive the call, and both arrays end in a null pointer.
     unsafe { libc::execve(path.as_ptr(), arguments.as_ptr(), environment.as_ptr()) };
     io::Error::last_os_error()
+}
+
+/// Starts the program at `path` as a child process, without first copying this one.
+///
+/// The child gets the descriptors, the signal mask, the ignored signals, the working
+/// directory and the process group of the caller, as after [`fork`] and [`exec`]. The caller
+/// waits until the program has started, which takes far less than copying the process
+/// does.
+///
+/// # Errors
+///
+/// Returns the system's error when no process can be created or the program cannot be
+/// started: `ENOENT` when it is not there, `ENOEXEC` when it is no program.
+pub fn spawn(path: &CStr, args: &Strings, env: &Strings) -> io::Result<Pid> {
+    let (arguments, environment) = (args.pointers(), env.pointers());
+    let mut pid: Pid = 0;
+    // SAFETY: `pid` is a valid place to write to. `path` and every element of both arrays
+    // are NUL-terminated strings that outlive the call, and both arrays end in a null
+    // pointer; posix_spawn does not write through them, though its signature says `*mut`.
+    // Null pointers for the file actions and the attributes ask for none.
+    let error = unsafe {
+        libc::posix_spawn(
+            &raw mut pid,
+            path.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            arguments.as_ptr().cast::<*mut libc::c_char>(),
+            environment.as_ptr().cast::<*mut libc::c_char>(),
+        )
+    };
+    match error {
+        0 => Ok(pid),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
 }
 
 /// Ends the process at once, without running destructors or flushing Rust's buffers.
@@ -1210,6 +1307,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn strings_are_cut_at_a_nul_and_come_back_in_order() {
+        let mut strings = Strings::new();
+        assert!(strings.is_empty());
+        strings.push(&[b"NAME", b"=", b"value"]);
+        strings.push(&[b""]);
+        strings.push(&[b"cut\0here", b"gone"]);
+        assert_eq!(strings.len(), 3);
+        let all: Vec<&[u8]> = strings.slices().collect();
+        assert_eq!(all, [b"NAME=value".as_slice(), b"", b"cut"]);
+    }
+
+    #[test]
+    fn a_spawned_program_gets_its_arguments_and_environment() {
+        let script = b"test \"$1 $GREETING\" = 'one hello' && exit 3";
+        let mut args = Strings::new();
+        for arg in [b"sh".as_slice(), b"-c", script, b"sh", b"one"] {
+            args.push(&[arg]);
+        }
+        let mut env = Strings::new();
+        env.push(&[b"GREETING", b"=", b"hello"]);
+        let child = spawn(c"/bin/sh", &args, &env).expect("a child process");
+        assert_eq!(wait(child).expect("its status"), WaitStatus::Exited(3));
+    }
+
+    #[test]
+    fn spawning_reports_why_a_program_does_not_start() {
+        let mut args = Strings::new();
+        args.push(&[b"nothing"]);
+        let error = spawn(c"/nonexistent/program", &args, &Strings::new());
+        let error = error.expect_err("no such program");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

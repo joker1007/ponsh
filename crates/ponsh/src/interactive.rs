@@ -163,7 +163,7 @@ impl Context for Typing<'_> {
     }
 
     fn prompt(&mut self) -> Option<String> {
-        let (prompt, pending) = self.prompter.next(self.shell);
+        let (prompt, pending) = self.prompter.next(self.shell, |_| {});
         self.pending = pending;
         Some(prompt)
     }
@@ -273,9 +273,6 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
     // The signal itself does nothing; it ends the wait for a key, and the line is drawn
     // again for the new size.
     let _ = ponsh_sys::catch_signal(ponsh_sys::SIGWINCH);
-    if let Err(error) = shell.history() {
-        warn("cannot read the history", &error);
-    }
     if startup == Startup::File && run_startup_files(shell).is_break() {
         return;
     }
@@ -285,13 +282,16 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
     let mut warned_of_jobs = false;
     loop {
         shell.report_jobs();
-        if let Err(error) = shell.history().and_then(History::sync) {
-            warn("cannot read the history", &error);
-        }
         if shell.before_prompt().is_break() {
             return;
         }
-        let (prompt, pending) = prompter.next(shell);
+        // The history is read, the first time, and what other shells added to it is taken
+        // in, while the prompt is being drawn.
+        let (prompt, pending) = prompter.next(shell, |shell| {
+            if let Err(error) = shell.history().and_then(History::sync) {
+                warn("cannot read the history", &error);
+            }
+        });
         let mut typing = Typing {
             shell: &mut *shell,
             prompter: &mut prompter,

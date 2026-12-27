@@ -308,8 +308,13 @@ fn is_keyword(name: &[u8]) -> bool {
     KEYWORDS.iter().any(|keyword| keyword.as_bytes() == name)
 }
 
-/// Writes `text` to standard output and returns the exit status of the builtin.
+/// Writes `text` to standard output, or to the command substitution that collects it, and
+/// returns the exit status of the builtin.
 pub(crate) fn print(shell: &Shell, text: &[u8]) -> i32 {
+    if let Some(captured) = shell.captured.borrow_mut().as_mut() {
+        captured.extend_from_slice(text);
+        return 0;
+    }
     match ponsh_sys::write_all(ponsh_sys::STDOUT, text) {
         Ok(()) => 0,
         Err(error) => {
@@ -2114,6 +2119,7 @@ pub(crate) fn declare(
         var.nameref = (var.nameref || set.nameref) && !clear.nameref;
         var.exported = (var.exported || set.exported) && !clear.exported && !unexport;
         let nameref = var.nameref;
+        shell.vars.exports_changed();
         let assigned = match operand.value {
             None => Ok(()),
             Some(Rhs::Scalar(value)) if nameref && operand.subscript.is_none() => {

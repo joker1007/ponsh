@@ -1,7 +1,7 @@
 //! The state of a shell and access to its variables.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -202,6 +202,12 @@ pub struct Shell {
     /// Whether the next simple command, if it is a program, takes the place of this
     /// process, which is a subshell made to run nothing else.
     pub(crate) replace_next: bool,
+    /// What the builtin of a command substitution that runs without a subshell has
+    /// written; `None` while builtins write to standard output.
+    pub(crate) captured: RefCell<Option<Bytes>>,
+    /// The environment of the programs the shell starts, as it was when the exported
+    /// variables had the stamp beside it.
+    pub(crate) environment: RefCell<Option<(u64, Rc<ponsh_sys::Strings>)>>,
     /// The last processes of jobs that are gone from the table, with their status.
     pub(crate) finished: Vec<(Pid, i32)>,
     /// How many children run with nothing waiting for them; see `reap`.
@@ -251,6 +257,7 @@ impl Shell {
                 let var = vars.entry(&String::from_utf8_lossy(&key));
                 var.value = Some(Value::Scalar(value.into_vec()));
                 var.exported = true;
+                vars.exports_changed();
             }
         }
         let pid = ponsh_sys::pid();
@@ -299,6 +306,8 @@ impl Shell {
             other_shopts: crate::builtins::OTHER_SHOPTS.iter().copied().collect(),
             modes: None,
             replace_next: false,
+            captured: RefCell::new(None),
+            environment: RefCell::new(None),
             finished: Vec::new(),
             unreaped: 0,
             command_paths: FastMap::default(),
@@ -365,7 +374,7 @@ impl Shell {
         let level = self.vars.get("SHLVL").and_then(Var::scalar);
         let level = level.and_then(parse_int).unwrap_or(0).saturating_add(1);
         set(self, "SHLVL", int_bytes(level));
-        self.vars.entry("SHLVL").exported = true;
+        self.vars.set_exported("SHLVL", true);
         // PWD is trusted only if it names the current directory, as a logical path may.
         let actual = std::env::current_dir().ok();
         let inherited = self
@@ -383,6 +392,7 @@ impl Shell {
         let var = self.vars.entry("PWD");
         var.value = Some(Value::Scalar(pwd));
         var.exported = true;
+        self.vars.exports_changed();
     }
 
     /// The exit status of the last command.
@@ -716,6 +726,9 @@ impl Shell {
         let integer = self.vars.get(&name).is_some_and(|var| var.integer);
         let mut value = self.convert(&name, value)?;
         let allexport = self.options.allexport;
+        if allexport {
+            self.vars.exports_changed();
+        }
         let var = self.vars.entry(&name);
         var.exported |= allexport;
         // Without a subscript, an array is assigned at its element zero.

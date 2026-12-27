@@ -4,6 +4,7 @@
 //! commands and builtins, and applies redirections.
 
 mod builtins;
+mod capture;
 mod complete;
 mod escape;
 mod exec;

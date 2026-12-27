@@ -1,7 +1,6 @@
 //! Running commands: lists, pipelines, compound commands, simple commands and functions.
 
 use std::borrow::Cow;
-use std::ffi::CString;
 use std::io;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -13,10 +12,10 @@ use ponsh_syntax::ast::{
     SimpleCommand, TimeFormat, WordPartKind,
 };
 use ponsh_syntax::{ParseOptions, Script};
-use ponsh_sys::{Fd, Fork, Who};
+use ponsh_sys::{Fd, Fork, Strings, Who};
 
 use crate::builtins;
-use crate::jobs::{Ground, wait_for};
+use crate::jobs::{Ground, Launch, wait_for};
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Chunk, Exec, Flow, Function, Shell};
 use crate::util::{Bytes, c_string, describe, lossy, parse_int};
@@ -932,13 +931,21 @@ impl Shell {
     ) -> Exec<Vec<(String, Option<Var>)>> {
         let mut hidden = Vec::with_capacity(assignments.len());
         for assignment in assignments {
-            let assign = self.eval_assignment(chunk, assignment)?;
+            let assign = match self.eval_assignment(chunk, assignment) {
+                Ok(assign) => assign,
+                Err(flow) => {
+                    // The ones before it do not stay.
+                    self.pop_temporary(hidden);
+                    return Err(flow);
+                }
+            };
             let name = assign.name;
             hidden.push((name.to_owned(), self.vars.get(name).cloned()));
-            if let Err(message) = self.apply_assign(assign) {
-                self.report(format_args!("{message}"));
+            match self.apply_assign(assign) {
+                Ok(()) => self.vars.set_exported(name, true),
+                // The command runs without it.
+                Err(message) => self.report(format_args!("{message}")),
             }
-            self.vars.entry(name).exported = true;
         }
         Ok(hidden)
     }
@@ -946,7 +953,10 @@ impl Shell {
     fn pop_temporary(&mut self, hidden: Vec<(String, Option<Var>)>) {
         for (name, var) in hidden.into_iter().rev() {
             match var {
-                Some(var) => *self.vars.entry(&name) = var,
+                Some(var) => {
+                    *self.vars.entry(&name) = var;
+                    self.vars.exports_changed();
+                }
                 None => {
                     self.vars.remove(&name);
                 }
@@ -1201,7 +1211,13 @@ impl Shell {
             let command = [b"cd".to_vec(), b"--".to_vec(), args[0].clone()];
             return self.run_argv(&command);
         }
-        let Some(path) = self.find_command(&args[0]) else {
+        // The assignments are the shell's to expand: what that changes stays. They are
+        // there while the program is looked for, and in the environment it gets.
+        let hidden = self.push_temporary(chunk, &simple.assignments)?;
+        let path = self.find_command(&args[0]);
+        let environment = self.environment();
+        self.pop_temporary(hidden);
+        let Some(path) = path else {
             let mut saved = Vec::new();
             let redirected = self.redirect(chunk, &command.redirects, Some(&mut saved));
             if redirected == Ok(true) {
@@ -1212,29 +1228,78 @@ impl Shell {
             return redirected.map(|_| ());
         };
         let mut launch = self.launch(Ground::Fore);
+        let text = || command.span.text(&chunk.source).to_owned();
+        if spawn == Spawn::Fork && self.can_spawn(chunk, command, &launch) {
+            let mut saved = Vec::new();
+            let redirected = self.redirect(chunk, &command.redirects, Some(&mut saved));
+            let started = match redirected {
+                Ok(true) => self.spawn_in(&mut launch, &path, args, &environment),
+                Ok(false) => Ok(false),
+                Err(flow) => Err(flow),
+            };
+            self.restore(saved);
+            if started? {
+                let statuses = self.wait_launch(launch, text)?;
+                self.status = statuses.last().copied().unwrap_or(0);
+            }
+            return Ok(());
+        }
         let fork = match spawn {
             Spawn::Replace => Fork::Child,
             Spawn::Fork => self.fork_in(&mut launch)?,
         };
         match fork {
             Fork::Child => {
-                let ready = self
-                    .redirect(chunk, &command.redirects, None)
-                    .and_then(|redirected| {
-                        self.push_temporary(chunk, &simple.assignments)
-                            .map(|_| redirected)
-                    });
-                if ready != Ok(true) {
+                if self.redirect(chunk, &command.redirects, None) != Ok(true) {
                     ponsh_sys::exit(1);
                 }
-                let status = self.exec_program(&path, args);
+                let status = self.exec_with(&path, args, &environment);
                 ponsh_sys::exit(status)
             }
             Fork::Parent(_) => {
-                let text = || command.span.text(&chunk.source).to_owned();
                 let statuses = self.wait_launch(launch, text)?;
                 self.status = statuses.last().copied().unwrap_or(0);
                 Ok(())
+            }
+        }
+    }
+
+    /// Whether `command`, a program, can be started without a copy of the shell to set
+    /// things up in: its redirections are then done here and undone again, so nothing they
+    /// expand may change the shell or end it, and there is no job to make.
+    fn can_spawn(&self, chunk: &Chunk, command: &Command, launch: &Launch) -> bool {
+        !self.interactive
+            && !launch.is_grouped()
+            && (command.redirects.is_empty()
+                || (!self.options.nounset
+                    && !self.shopts.failglob
+                    && self.redirects_are_pure(chunk, &command.redirects)))
+    }
+
+    /// Starts the program at `path` as the next process of `launch`, with the descriptors
+    /// the shell has now. Returns `false`, with the status set, if it could not be started.
+    fn spawn_in(
+        &mut self,
+        launch: &mut Launch,
+        path: &[u8],
+        args: &[Bytes],
+        environment: &Strings,
+    ) -> Exec<bool> {
+        match ponsh_sys::spawn(&c_string(path), &strings(args), environment) {
+            Ok(pid) => {
+                launch.add(pid);
+                Ok(true)
+            }
+            Err(_) => {
+                // A copy of the shell finds out what is wrong and says so, or runs the
+                // file as a script.
+                match self.fork_in(launch)? {
+                    Fork::Child => {
+                        let status = self.exec_with(path, args, environment);
+                        ponsh_sys::exit(status)
+                    }
+                    Fork::Parent(_) => Ok(true),
+                }
             }
         }
     }
@@ -1265,25 +1330,51 @@ impl Shell {
         None
     }
 
-    /// The environment a program started now gets: the exported variables.
-    fn environment(&self) -> Vec<CString> {
-        let exported = self.vars.iter().filter(|(_, var)| var.exported);
-        let variables = exported.filter_map(|(name, var)| {
-            let mut entry = name.as_bytes().to_vec();
-            entry.push(b'=');
-            entry.extend_from_slice(var.scalar()?);
-            Some(c_string(&entry))
-        });
+    /// The environment a program started now gets: the exported variables. It is built
+    /// again only after one of them may have changed.
+    fn environment(&self) -> Rc<Strings> {
+        // The text of an exported function is not watched for changes.
+        if !self.exported_functions.is_empty() {
+            *self.environment.borrow_mut() = None;
+            return Rc::new(self.build_environment());
+        }
+        let stamp = self.vars.export_changes();
+        let cached = self.environment.borrow().clone();
+        if let Some((_, environment)) = cached.filter(|(cached, _)| *cached == stamp) {
+            debug_assert_eq!(
+                sorted(&environment),
+                sorted(&self.build_environment()),
+                "an exported variable changed unseen"
+            );
+            return environment;
+        }
+        let environment = Rc::new(self.build_environment());
+        *self.environment.borrow_mut() = Some((stamp, Rc::clone(&environment)));
+        environment
+    }
+
+    fn build_environment(&self) -> Strings {
+        let mut environment = Strings::new();
+        for (name, var) in self.vars.iter() {
+            // Arrays stay behind: the environment has no form for them.
+            if var.exported
+                && let Some(Value::Scalar(value)) = &var.value
+            {
+                environment.push(&[name.as_bytes(), b"=", value]);
+            }
+        }
         // Functions go the way bash sends them, so that it and this shell read each
         // other's.
-        let functions = self.exported_functions.iter().filter_map(|name| {
-            let function = self.functions.get(name)?;
+        for name in &self.exported_functions {
+            let Some(function) = self.functions.get(name) else {
+                continue;
+            };
             let chunk = &function.chunk;
             let body = ponsh_syntax::print_command(&function.body, &chunk.heredocs, &chunk.source);
             let entry = format!("BASH_FUNC_{}%%=() {body}", lossy(name));
-            Some(c_string(entry.trim_end().as_bytes()))
-        });
-        variables.chain(functions).collect()
+            environment.push(&[entry.trim_end().as_bytes()]);
+        }
+        environment
     }
 
     /// The definition of the function `name` as text that defines it again.
@@ -1324,16 +1415,23 @@ impl Shell {
     /// that fails, after reporting why.
     pub(crate) fn exec_program(&mut self, path: &[u8], args: &[Bytes]) -> i32 {
         let environment = self.environment();
-        let environment: Vec<&std::ffi::CStr> = environment.iter().map(CString::as_c_str).collect();
+        self.exec_with(path, args, &environment)
+    }
+
+    /// Replaces the process with the program at `path`, which gets `environment`. Returns
+    /// only on failure, after a message, with the exit status that stands for it.
+    fn exec_with(&mut self, path: &[u8], args: &[Bytes], environment: &Strings) -> i32 {
         let path_c = c_string(path);
-        let args_c: Vec<CString> = args.iter().map(|arg| c_string(arg)).collect();
-        let mut arguments: Vec<&std::ffi::CStr> = args_c.iter().map(CString::as_c_str).collect();
-        let mut error = ponsh_sys::exec(&path_c, &arguments, &environment);
+        let mut error = ponsh_sys::exec(&path_c, &strings(args), environment);
         if error.raw_os_error() == Some(8) {
             // ENOEXEC: a script without an interpreter line is run by a shell.
-            arguments[0] = &path_c;
-            arguments.insert(0, c"sh");
-            error = ponsh_sys::exec(c"/bin/sh", &arguments, &environment);
+            let mut arguments = Strings::new();
+            arguments.push(&[b"sh"]);
+            arguments.push(&[path]);
+            for arg in args.iter().skip(1) {
+                arguments.push(&[arg]);
+            }
+            error = ponsh_sys::exec(c"/bin/sh", &arguments, environment);
         }
         self.report(format_args!("{}: {}", lossy(path), describe(&error)));
         match error.kind() {
@@ -1399,6 +1497,11 @@ impl Shell {
         if let Some(output) = self.read_file_subst(chunk, list)? {
             return Ok(output);
         }
+        if let Some(mut output) = self.capture_builtin(chunk, list)? {
+            self.substitution_status = Some(self.status);
+            finish_substitution(&mut output);
+            return Ok(output);
+        }
         let (read, write) = self.pipe()?;
         match self.fork()? {
             Fork::Child => {
@@ -1409,6 +1512,10 @@ impl Shell {
                 if !self.shopts.inherit_errexit {
                     self.options.errexit = false;
                 }
+                // A lone program takes the place of the subshell.
+                self.replace_next = matches!(list, [item] if !item.background
+                    && item.list.rest.is_empty()
+                    && is_plain(&item.list.first));
                 let result = self.run_list(chunk, list);
                 self.leave_subshell(result)
             }
@@ -1628,6 +1735,23 @@ impl Shell {
 enum Spawn {
     Fork,
     Replace,
+}
+
+/// The arguments `args` as a program takes them.
+fn strings(args: &[Bytes]) -> Strings {
+    let mut strings = Strings::new();
+    for arg in args {
+        strings.push(&[arg]);
+    }
+    strings
+}
+
+/// The strings of `environment` in an order that does not depend on how the variables are
+/// stored.
+fn sorted(environment: &Strings) -> Vec<&[u8]> {
+    let mut strings: Vec<&[u8]> = environment.slices().collect();
+    strings.sort_unstable();
+    strings
 }
 
 /// Whether `pipeline` is one simple command and nothing else, so that a subshell made to

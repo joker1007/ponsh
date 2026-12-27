@@ -31,8 +31,17 @@ impl Prompter {
     }
 
     /// The prompt to show now, and the one still being made that is to take its place.
-    pub(crate) fn next(&mut self, shell: &mut Shell) -> (String, Option<Pending>) {
+    ///
+    /// `meanwhile` is work that has to be done before the prompt is shown and has no part
+    /// in what it shows. It runs while a program draws the prompt, so that the time it
+    /// takes is not added to the time the program takes.
+    pub(crate) fn next(
+        &mut self,
+        shell: &mut Shell,
+        meanwhile: impl FnOnce(&mut Shell),
+    ) -> (String, Option<Pending>) {
         let Some(program) = Self::program(shell) else {
+            meanwhile(shell);
             return (shell.prompt("PS1"), None);
         };
         let columns =
@@ -46,7 +55,9 @@ impl Prompter {
             columns: usize::from(columns),
             environment: &environment,
         };
-        let pending = match ponsh_prompt::request(program.as_ref(), Part::Main, &facts) {
+        let requested = ponsh_prompt::request(program.as_ref(), Part::Main, &facts);
+        meanwhile(shell);
+        let pending = match requested {
             Ok(pending) => pending,
             Err(error) => return (self.failed(shell, &error), None),
         };

@@ -354,6 +354,17 @@ impl Launch {
         }
     }
 
+    /// Whether the processes get a process group of their own.
+    pub(crate) fn is_grouped(&self) -> bool {
+        self.grouped
+    }
+
+    /// Makes `pid`, a process started without [`Shell::fork_in`], the next of the command.
+    pub(crate) fn add(&mut self, pid: Pid) {
+        debug_assert!(!self.grouped, "a job's processes are started with fork_in");
+        self.pids.push(pid);
+    }
+
     /// The process group the processes are in, if it is one of their own.
     pub(crate) fn group(&self) -> Option<Pid> {
         (self.grouped && self.group != 0).then_some(self.group)

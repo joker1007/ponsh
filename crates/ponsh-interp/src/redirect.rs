@@ -221,7 +221,17 @@ impl Shell {
             // What stays is the script's own from here on.
             self.release_coprocess_fd(target);
         }
-        if !self.save(saved.as_deref_mut(), target) {
+        // A descriptor that was opened for this and got the number of the target tells that
+        // the target was closed, which is what undoing the redirection goes back to.
+        let was_closed = matches!(source, Source::Opened(fd) if fd == target);
+        if was_closed {
+            if let Some(saved) = saved.as_deref_mut() {
+                saved.push(Saved {
+                    fd: target,
+                    backup: None,
+                });
+            }
+        } else if !self.save(saved.as_deref_mut(), target) {
             return Ok(false);
         }
         let done = match source {

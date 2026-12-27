@@ -1,0 +1,336 @@
+# What the shell does without a subshell or a copy of itself gives what bash gives with one
+
+## dialect: bash
+
+#### fast-paths 1
+x=$(echo a); echo "[$x] $?"
+x=$(printf '%s-%s\n' a b); echo "[$x]"
+x=$(printf 'a\n\n\n'); echo "[$x]"
+x=$(echo -n "a b"   c); echo "[$x]"
+## STDOUT:
+[a] 0
+[a-b]
+[a]
+[a b c]
+## END
+
+#### fast-paths 2
+x=$(printf -v y hi); echo "[$x][$y]"
+f='-v'; x=$(printf $f z hi); echo "[$x][$z]"
+x=$(printf "-v" w hi); echo "[$x][$w]"
+## STDOUT:
+[][]
+[][]
+[][]
+## END
+
+#### fast-paths 3
+echo() { builtin echo "fn:$*"; }
+x=$(echo a); builtin echo "[$x]"
+unset -f echo
+enable -n echo; x=$(echo a 2>/dev/null); enable echo; printf '[%s]\n' "$x"
+## STDOUT:
+[fn:a]
+[a]
+## END
+
+#### fast-paths 4
+i=1; x=$(echo $((i++))); echo "[$x] $i"
+x=$(echo ${y:=set}); echo "[$x] [$y]"
+x=$(echo ${y:-def} ${i:+alt}); echo "[$x] [$y]"
+## STDOUT:
+[1] 1
+[set] []
+[def alt] []
+## END
+
+#### fast-paths 5
+set -- a b c; x=$(echo "$@" $# ${2}); echo "[$x]"
+a=(1 2 3); x=$(echo "${a[@]}" ${a[1]} ${#a[@]}); echo "[$x]"
+p=/a/b/c.txt; x=$(echo ${p##*/} ${p%.*} ${p//\//_} ${p^^}); echo "[$x]"
+## STDOUT:
+[a b c 3 b]
+[1 2 3 2 3]
+[c.txt /a/b/c _a_b_c.txt /A/B/C.TXT]
+## END
+
+#### fast-paths 6
+x=$(echo $(echo inner) `echo bq`); echo "[$x]"
+false; x=$(echo $?); echo "[$x] $?"
+x=$(printf '%d\n' abc 2>/dev/null); echo "[$x] $?"
+echo "$(echo "$(printf '%s' "deep")")"
+## STDOUT:
+[inner bq]
+[1] 0
+[0] 1
+deep
+## END
+
+#### fast-paths 7
+x=$(echo $BASHPID); [ "$x" != "$$" ] && echo differs
+x=$(echo $BASH_SUBSHELL); echo "[$x]"
+x=$(echo ${nope?msg} 2>/dev/null); echo "[$x] $? alive"
+## STDOUT:
+differs
+[1]
+[] 1 alive
+## END
+
+#### fast-paths 8
+set -u; x=$(echo $nope 2>/dev/null); echo "[$x] $? alive"
+## STDOUT:
+[] 1 alive
+## END
+
+#### fast-paths 9
+set -e; x=$(printf '%d' zz 2>/dev/null); echo not-reached
+## status: 1
+
+#### fast-paths 10
+x=$(printf '%s\0%s' a b 2>/dev/null); echo "[$x]"
+for i in 1 2 3; do s=$s$(printf '%02d,' $i); done; echo $s
+x=$(echo a) y=$(printf b); echo "$x$y $?"
+## STDOUT:
+[ab]
+01,02,03,
+ab 0
+## END
+
+#### fast-paths 11
+x=$(/bin/echo ext); echo "[$x] $?"
+x=$(/bin/false); echo "$?"
+x=$(trap 'echo t' EXIT; /bin/echo run); echo "[$x]"
+x=$(FOO=1 /bin/sh -c 'echo $FOO'); echo "[$x]"
+## STDOUT:
+[ext] 0
+1
+[run
+t]
+[1]
+## END
+
+#### fast-paths 12
+i=0; FOO=$((i++)) /bin/true; echo $i
+BAR=${z:=zz} /bin/true; echo $z
+/bin/true > "f$((n++))"; echo "[$n]"; ls
+## STDOUT:
+1
+zz
+[]
+f0
+## END
+
+#### fast-paths 13
+mkdir d; printf '#!/bin/sh\necho hi\n' > d/foo; chmod +x d/foo
+PATH=$PWD/d foo; foo 2>/dev/null; echo $?
+## STDOUT:
+hi
+127
+## END
+
+#### fast-paths 14
+FOO=bar; FOO=baz /bin/sh -c 'echo $FOO'; echo "[$FOO]"
+readonly R=1; R=2 /bin/sh -c 'echo "[$R]"' 2>/dev/null; echo $?
+## STDOUT:
+baz
+[bar]
+[]
+0
+## END
+
+#### fast-paths 15
+/bin/echo out > o.txt 2> e.txt; cat o.txt; /bin/sh -c 'echo err >&2' 2> e.txt; cat e.txt
+/bin/cat <<EOF
+heredoc $((1+2)) $(echo sub)
+EOF
+i=0; /bin/cat <<EOF
+side $((i++))
+EOF
+echo $i
+## STDOUT:
+out
+err
+heredoc 3 sub
+side 0
+0
+## END
+
+#### fast-paths 16
+/bin/echo x > /nonexistent/dir/file 2>/dev/null; echo $?
+v='a b'; /bin/echo x > $v 2>/dev/null; echo $?
+/bin/sh -c 'echo to3 >&3' 3>&1; /bin/sh -c 'echo closed >&3' 3>&- 2>/dev/null; echo $?
+## STDOUT:
+1
+1
+to3
+1
+## END
+
+#### fast-paths 17
+printf 'echo no-interpreter-line $1\n' > s; chmod +x s; ./s arg; echo $?
+touch noexec; ./noexec 2>/dev/null; echo $?
+mkdir dd; ./dd 2>/dev/null; echo $?
+/nonexistent/prog 2>/dev/null; echo $?
+## STDOUT:
+no-interpreter-line arg
+0
+126
+126
+127
+## END
+
+#### fast-paths 18
+/bin/echo x {fd}> named; echo "${fd:+set}"; cat named
+trap '' INT; /bin/sh -c 'kill -INT $$; echo survived'
+## STDOUT:
+x
+
+survived
+## END
+
+#### fast-paths 19
+show() { /bin/sh -c 'echo "A=[${A-unset}]"'; }
+export A=1; show; A=2; show; unset A; show; A=3; show; export A; show
+declare +x A; show; export A=5; export -n A; show
+## STDOUT:
+A=[1]
+A=[2]
+A=[unset]
+A=[unset]
+A=[3]
+A=[unset]
+A=[unset]
+## END
+
+#### fast-paths 20
+show() { /bin/sh -c 'echo "A=[${A-unset}]"'; }
+show; set -a; A=auto; show; set +a; export A=g
+f() { local A=loc; show; A=loc2; show; }; f; show
+A=t show; show; A=t2 /bin/sh -c 'echo $A'; show
+## STDOUT:
+A=[unset]
+A=[auto]
+A=[loc]
+A=[loc2]
+A=[g]
+A=[t]
+A=[g]
+t2
+A=[g]
+## END
+
+#### fast-paths 21
+show() { /bin/sh -c 'echo "A=[${A-unset}]"'; }
+export A=1; declare -n R=A; R=viaref; show; A+=2; show; read A <<< fromread; show
+printf -v A '%s' pv; show; for A in l1 l2; do show; done; : $((A=7)); show; (A=sub; show); show
+## STDOUT:
+A=[viaref]
+A=[viaref2]
+A=[fromread]
+A=[pv]
+A=[l1]
+A=[l2]
+A=[7]
+A=[sub]
+A=[7]
+## END
+
+#### fast-paths 22
+export LC_ALL=POSIX; f() { local LC_ALL=C; /bin/sh -c 'echo $LC_ALL'; }; f; /bin/sh -c 'echo $LC_ALL'
+a=(x y); export a; /bin/sh -c 'echo "[${a-unset}]"'
+cd /; cd /tmp; /bin/sh -c 'echo $OLDPWD'
+## STDOUT:
+C
+POSIX
+[unset]
+/
+## END
+
+#### fast-paths 23
+g() { echo fn; }; export -f g; bash -c g; export A=1; /bin/sh -c 'echo $A'
+export -n -f g; bash -c 'g 2>/dev/null; echo $?'; A=2; /bin/sh -c 'echo $A'
+## STDOUT:
+fn
+1
+127
+2
+## END
+
+#### fast-paths 24
+unset x; y=$(printf {-v,x} hi); echo "y=[$y] x=[${x-unset}]"
+## STDOUT:
+y=[] x=[unset]
+## END
+
+#### fast-paths 25
+HOME=-v; unset x; y=$(printf ~ x hi); echo "y=[$y] x=[${x-unset}]"
+## STDOUT:
+y=[] x=[unset]
+## END
+
+#### fast-paths 26
+mkdir g; cd g; touch -- -v x zz; unset x; y=$(printf *); echo "y=[$y] x=[${x-unset}]"
+## STDOUT:
+y=[] x=[unset]
+## END
+
+#### fast-paths 27
+shopt -s extglob
+mkdir g; cd g; touch -- -v x zz; unset x; y=$(printf +(-v) x hi); echo "y=[$y] x=[${x-unset}]"
+## STDOUT:
+y=[] x=[unset]
+## END
+
+#### fast-paths 28
+/bin/echo a >/dev/null 3>f3; if (: >&3) 2>/dev/null; then echo fd3-open; else echo fd3-closed; fi
+echo a 3>f4; if (: >&3) 2>/dev/null; then echo fd3-open; else echo fd3-closed; fi
+f() { :; }; f 3>f5; if (: >&3) 2>/dev/null; then echo fd3-open; else echo fd3-closed; fi
+## STDOUT:
+fd3-closed
+a
+fd3-closed
+fd3-closed
+## END
+
+#### fast-paths 29
+FOO=1 BAR=$((1/0)) /bin/true 2>/dev/null
+echo "s=$? FOO=${FOO-unset}"
+/usr/bin/env | grep -c '^FOO='
+## STDOUT:
+s=1 FOO=unset
+0
+## END
+## status: 1
+
+#### fast-paths 30
+echo "$(echo "$(echo $BASH_SUBSHELL)")"
+echo "$(echo $BASH_SUBSHELL $(echo $BASH_SUBSHELL))" $BASH_SUBSHELL
+## STDOUT:
+2
+1 2 0
+## END
+
+#### fast-paths 31
+y=$(echo "$BASH_COMMAND"); echo "$y" | cut -c1-6
+## STDOUT:
+echo "
+## END
+
+#### fast-paths 32
+x=$(printf "%s\n" a); echo "[$x]"; x=$(printf '%s' b); echo "[$x]"; f=%s; x=$(printf $f c); echo "[$x]"; x=$(printf a/*); echo "[$x]"
+## STDOUT:
+[a]
+[b]
+[c]
+[a/*]
+## END
+
+#### fast-paths 33
+exec 3>&-; { echo in; } 3>g1 >&3; cat g1; if (: >&3) 2>/dev/null; then echo open; else echo closed; fi
+exec 4>g2; echo x 4>g3; echo still >&4; cat g2 g3
+## STDOUT:
+in
+closed
+x
+still
+## END

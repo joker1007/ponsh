@@ -67,6 +67,8 @@ fn change_dir(shell: &mut Shell, target: &[u8], physical: bool) -> bool {
         logical
     };
     shell.set("OLDPWD", old);
+    // Like bash, so that a program can go back to where the shell was.
+    shell.vars.set_exported("OLDPWD", true);
     shell.set("PWD", new);
     true
 }

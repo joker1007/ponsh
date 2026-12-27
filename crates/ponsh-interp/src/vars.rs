@@ -56,6 +56,8 @@ pub(crate) struct Vars {
     scopes: Vec<Vec<(String, Option<Var>)>>,
     /// Bumped whenever a variable changes that the shell caches something about.
     watched_changes: u64,
+    /// Bumped whenever the environment of a program started now may have changed.
+    export_changes: u64,
 }
 
 /// Variables the shell derives cached state from.
@@ -76,9 +78,34 @@ impl Vars {
         if !self.table.contains_key(name) {
             self.table.insert(name.to_owned(), Var::default());
         }
-        self.table
+        let var = self
+            .table
             .get_mut(name)
-            .expect("the variable was just inserted")
+            .expect("the variable was just inserted");
+        // Whoever asks for it may change it. Making it exported is not seen here: that
+        // goes through `set_exported`, or is followed by `exports_changed`.
+        if var.exported {
+            self.export_changes += 1;
+        }
+        var
+    }
+
+    /// Exports `name` to the programs the shell starts, or stops exporting it. The variable
+    /// is created empty if it does not exist.
+    pub(crate) fn set_exported(&mut self, name: &str, exported: bool) {
+        self.entry(name).exported = exported;
+        self.export_changes += 1;
+    }
+
+    /// Tells that a variable was made exported, or an exported one put in place, by other
+    /// means than `set_exported`.
+    pub(crate) fn exports_changed(&mut self) {
+        self.export_changes += 1;
+    }
+
+    /// A number that changes when an exported variable may have changed, come or gone.
+    pub(crate) fn export_changes(&self) -> u64 {
+        self.export_changes
     }
 
     /// Removes `name` and returns whether it existed.
@@ -86,7 +113,11 @@ impl Vars {
         if is_watched(name) {
             self.watched_changes += 1;
         }
-        self.table.remove(name).is_some()
+        let removed = self.table.remove(name);
+        if removed.as_ref().is_some_and(|var| var.exported) {
+            self.export_changes += 1;
+        }
+        removed.is_some()
     }
 
     /// Unsets `name` the way the builtin does. A variable that a calling function made
@@ -103,6 +134,7 @@ impl Vars {
                 Some(hidden.remove(at).1)
             });
             if let Some(Some(var)) = hidden {
+                self.export_changes += u64::from(var.exported);
                 self.table.insert(name.to_owned(), var);
             }
         }
@@ -127,13 +159,15 @@ impl Vars {
             if is_watched(&name) {
                 self.watched_changes += 1;
             }
-            match var {
+            let local = match var {
                 Some(var) => {
-                    self.table.insert(name, var);
+                    self.export_changes += u64::from(var.exported);
+                    self.table.insert(name, var)
                 }
-                None => {
-                    self.table.remove(&name);
-                }
+                None => self.table.remove(&name),
+            };
+            if local.is_some_and(|local| local.exported) {
+                self.export_changes += 1;
             }
         }
     }
@@ -160,9 +194,18 @@ impl Vars {
             self.watched_changes += 1;
         }
         let outer = self.table.remove(name);
+        if outer.as_ref().is_some_and(|outer| outer.exported) {
+            self.export_changes += 1;
+        }
         let local = match &outer {
             Some(outer) if inherit => outer.clone(),
-            _ => Var::default(),
+            // What is exported stays exported, as in bash: `local LC_ALL=C` is meant for
+            // the programs the function starts.
+            Some(outer) => Var {
+                exported: outer.exported,
+                ..Var::default()
+            },
+            None => Var::default(),
         };
         self.table.insert(name.to_owned(), local);
         if let Some(hidden) = self.scopes.last_mut() {
@@ -175,6 +218,7 @@ impl Vars {
         for var in self.table.values_mut() {
             var.exported = false;
         }
+        self.export_changes += 1;
     }
 
     /// Every variable, in no particular order.

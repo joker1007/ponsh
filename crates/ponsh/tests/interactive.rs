@@ -270,6 +270,37 @@ fn the_history_outlives_the_shell() {
 }
 
 #[test]
+fn the_history_is_there_while_a_program_draws_the_prompt() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.run("echo kept:$((7))", "kept:7");
+    terminal.send("exit\r");
+    let closed = terminal.session.wait_for(b"never printed", 0, TIMEOUT);
+    assert!(matches!(closed, Err(WaitError::Closed)), "{closed:?}");
+
+    // The shell reads the history while the program works, not before it starts it.
+    let program = script(
+        home.path(),
+        "slowprompt",
+        "#!/bin/sh\nsleep 0.3\nprintf 'drawn> '\n",
+    );
+    let environment = [
+        ("PONSH_PROMPT", program.as_str()),
+        ("PONSH_PROMPT_WAIT", "10"),
+    ];
+    let mut terminal = Terminal::start_with(home.path(), &environment, "drawn> ");
+    terminal.send(UP);
+    terminal.send(UP);
+    terminal.send("\r");
+    terminal.expect("\r\nkept:7\r\n");
+    // The prompt of before is shown at once; the keys do not wait for the new one.
+    terminal.expect("drawn> ");
+    terminal.send(UP);
+    terminal.send("\r");
+    terminal.expect("\r\nkept:7\r\n");
+}
+
+#[test]
 fn the_end_of_file_key_ends_the_shell() {
     let home = home();
     let mut terminal = Terminal::start(home.path());
