@@ -140,6 +140,15 @@ pub trait Context {
     fn ready(&mut self) -> Option<String> {
         None
     }
+
+    /// Whether there is work that was put off for when no key is waiting.
+    fn has_idle_work(&self) -> bool {
+        false
+    }
+
+    /// Does one piece of the work that was put off. The terminal is in the modes that
+    /// programs expect while it runs, and the line is drawn again after it.
+    fn idle(&mut self) {}
 }
 
 /// How reading a line ended.
@@ -375,6 +384,27 @@ impl Editor {
         let outcome = loop {
             self.suggest(context);
             self.draw(context)?;
+            // What was put off is done between keys, once the line is on the screen and
+            // while nobody types: a key that waits is read before the next piece of work.
+            // The terminal is as programs expect it meanwhile, so that the interrupt key
+            // stops a piece of work that does not end.
+            let between_keys = self.pushed.is_empty() && self.pending.is_empty();
+            let mut worked = false;
+            while between_keys
+                && context.watch().is_none()
+                && context.has_idle_work()
+                && !self.key_waits()
+            {
+                ponsh_sys::set_terminal_modes(self.input, &restore.modes)?;
+                context.idle();
+                ponsh_sys::set_terminal_modes(self.input, &editing)?;
+                worked = true;
+            }
+            if worked {
+                // The work may have written, and may have changed what the line shows.
+                self.prompt_drawn = false;
+                continue;
+            }
             let step = match self.next_input(context)? {
                 Input::Widget(name) => {
                     self.message = None;
@@ -414,6 +444,12 @@ impl Editor {
         restore.paste_marked = false;
         self.leave(&[mark, PASTE_OFF].concat())?;
         Ok(outcome)
+    }
+
+    /// Whether a key can be read without waiting. An error counts as one, for the read
+    /// that follows to report.
+    fn key_waits(&self) -> bool {
+        ponsh_sys::wait_readable(&[self.input], Some(Duration::ZERO)).map_or(true, |ready| ready[0])
     }
 
     /// Reads one byte, from what was pushed back or from the terminal, for which it waits

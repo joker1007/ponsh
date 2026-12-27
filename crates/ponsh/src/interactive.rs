@@ -193,7 +193,24 @@ impl Context for Typing<'_> {
     }
 
     fn complete(&mut self, before: &str) -> Option<Completion> {
+        // What was put off may be what knows how to complete.
+        if self.shell.has_deferred() {
+            self.shell.run_all_deferred();
+            self.commands.clear();
+            self.files.clear();
+        }
         self.completer.complete(self.shell, before)
+    }
+
+    fn has_idle_work(&self) -> bool {
+        self.shell.has_deferred()
+    }
+
+    fn idle(&mut self) {
+        self.shell.run_deferred();
+        // The commands and files there are may have changed.
+        self.commands.clear();
+        self.files.clear();
     }
 }
 
@@ -307,6 +324,8 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
         if line.trim().is_empty() {
             continue;
         }
+        // A line typed faster than the shell got ready still finds everything set up.
+        shell.run_all_deferred();
         let kept = shell.wants_in_history(&line);
         if shell.before_command(&line).is_break() {
             return;

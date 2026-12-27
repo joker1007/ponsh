@@ -112,6 +112,22 @@ fn what_others_could_have_written_is_not_read_back() {
 }
 
 #[test]
+fn a_shell_nobody_types_to_runs_what_is_put_off_at_once() {
+    let home = home();
+    let script = "defer -c 'x=1; echo hidden'; echo \"x=$x\"; defer -1 echo 'a  b'; \
+                  defer echo quiet; f() { echo \"f:$1\"; }; zsh-defer -12 f 'c d'";
+    assert_eq!(output(home.path(), script), "x=1\na  b\nf:c d\n");
+    // The words are a command and its arguments, whatever they look like.
+    let words = "defer if x; echo \"if:$?\"; alias g='echo alias'; g() { echo \"g:$1\"; }; \
+                 defer -1 g y; defer -1 printf '%s\\n' A=b; defer -c ''; defer -1 -c 'echo end # said'";
+    assert_eq!(output(home.path(), words), "if:127\ng:y\nA=b\nend\n");
+    let wrong = shell(home.path(), "defer -x true");
+    assert_eq!(wrong.status.code(), Some(2));
+    let nothing = shell(home.path(), "defer");
+    assert_eq!(nothing.status.code(), Some(2));
+}
+
+#[test]
 fn choosing_the_keymap_keeps_what_is_bound() {
     let home = home();
     let script = "bindkey '\\ee' edit-command-line; bindkey -e; bindkey | grep -c -F '\"^[e\" edit-command-line'";

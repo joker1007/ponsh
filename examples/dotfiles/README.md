@@ -24,6 +24,7 @@ ponsh は bash 互換なので、zsh だけの書き方は直す。`ponsh --lint
 | `zshaddhistory() { ... }` | 関数を `hook add addhistory 関数` で登録する |
 | `zle -N 関数; bindkey '\eg' 関数` | そのまま書ける |
 | `fc -l -n 1` | `history` の出力から番号を取る |
-| `コマンド &!` | `コマンド & disown` |
+| `コマンド &!` | `{ コマンド & } 2> /dev/null; disown` (波括弧ごと標準エラーを捨てないと「[1] PID」が出る) |
+| `zsh-defer source ファイル` | そのまま書ける (`defer` と同じ。プロンプトの後、キー入力の合間に実行する) |
 | `$var` (分割されない) | `"$var"` (bash は空白で分割する) |
 | `${(z)var}`、`*(N-/)`、`print -r` | `read -ra`、`[[ -d ]]`、`printf` |

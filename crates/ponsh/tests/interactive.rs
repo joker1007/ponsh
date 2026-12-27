@@ -410,6 +410,100 @@ fn functions_become_widgets_and_keys_run_them() {
 }
 
 #[test]
+fn what_is_put_off_runs_once_the_prompt_is_there() {
+    let home = home();
+    let marker = home.path().join("marker");
+    let startup = "defer -c 'echo ran > \"$HOME/marker\"; echo unseen'\n\
+                   [ -e \"$HOME/marker\" ] || echo not-yet\n";
+    std::fs::write(home.path().join(".ponshrc"), startup).expect("the home can be written");
+    let mut terminal = Terminal::start(home.path());
+    assert!(terminal.session.output().starts_with(b"not-yet"));
+    // Nothing is typed: the shell does the work on its own.
+    let started = std::time::Instant::now();
+    while !marker.exists() {
+        assert!(started.elapsed() < TIMEOUT, "the command never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    terminal.run("echo status:$?", "status:0");
+    assert!(
+        !terminal
+            .session
+            .output()
+            .windows(6)
+            .any(|part| part == b"unseen")
+    );
+}
+
+#[test]
+fn a_line_typed_early_finds_the_work_done() {
+    let home = home();
+    let startup = "defer -c 'sleep 0.3; first=1'\ndefer -c 'second=$first-2'\n\
+                   defer -c 'complete -W alphabet mycommand'\nshow() { echo \"shown:$1\"; }\n\
+                   defer -1 show 'a  b'\n";
+    std::fs::write(home.path().join(".ponshrc"), startup).expect("the home can be written");
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("echo \"got:$second\"\r");
+    terminal.expect("shown:a  b\r\n");
+    terminal.expect("got:1-2\r\n");
+    terminal.expect(PROMPT);
+    terminal.send("mycommand al\t");
+    terminal.expect(" alphabet ");
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    // One that is put off from the prompt runs before the next line does.
+    terminal.send("defer -c 'late=yes'\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo \"late:$late\"", "late:yes");
+}
+
+#[test]
+fn keys_typed_during_work_that_was_put_off_are_kept() {
+    let home = home();
+    let startup = "defer sleep 0.5\n";
+    std::fs::write(home.path().join(".ponshrc"), startup).expect("the home can be written");
+    let mut terminal = Terminal::start(home.path());
+    std::thread::sleep(Duration::from_millis(100));
+    // Half a line arrives while the work runs, the rest after it.
+    terminal.send("echo key");
+    std::thread::sleep(Duration::from_millis(800));
+    terminal.send("s:kept\r");
+    terminal.expect("\r\nkeys:kept\r\n");
+    terminal.expect(PROMPT);
+}
+
+#[test]
+fn work_that_is_put_off_leaves_the_terminal_and_the_shell_usable() {
+    let home = home();
+    // A program, one that does not end, and one that puts itself off again.
+    let startup = "defer /bin/true\ndefer sleep 30\n\
+                   again() { count=$((count + 1)); defer again; }\ndefer again\n";
+    std::fs::write(home.path().join(".ponshrc"), startup).expect("the home can be written");
+    let mut terminal = Terminal::start(home.path());
+    // The shell is in the middle of the sleep, which the interrupt key ends.
+    std::thread::sleep(Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    terminal.send(CTRL_C);
+    terminal.run("echo alive", "alive");
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "the key did not end the wait"
+    );
+    // The one that puts itself off runs once for a prompt, not without end.
+    terminal.send("echo \"count:$((count < 5))\"\r");
+    terminal.expect("count:1\r\n");
+    terminal.expect(PROMPT);
+    // A program that is interrupted gets the terminal back as a person left it.
+    terminal.send("sleep 30\r");
+    std::thread::sleep(Duration::from_millis(300));
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    terminal.run(
+        "stty -a | tr ' ;' '\\n\\n' | grep -c -x -e icanon -e echo -e isig",
+        "3",
+    );
+}
+
+#[test]
 fn functions_are_called_around_commands() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

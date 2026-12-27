@@ -61,6 +61,7 @@ pub(crate) fn find(name: &[u8]) -> Option<Builtin> {
         b"completer" => complete::completer,
         b"bindkey" => line::bindkey,
         b"zle" => line::zle,
+        b"defer" | b"zsh-defer" => line::defer,
         b"bind" => line::bind,
         b"abbr" => line::abbr,
         b"hook" => line::hook,
@@ -165,6 +166,7 @@ pub(crate) const NAMES: &[&str] = &[
     "compopt",
     "continue",
     "declare",
+    "defer",
     "dirs",
     "disown",
     "echo",
@@ -213,6 +215,7 @@ pub(crate) const NAMES: &[&str] = &[
     "unsetopt",
     "wait",
     "zle",
+    "zsh-defer",
 ];
 
 /// The reserved words.

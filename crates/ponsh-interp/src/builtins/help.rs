@@ -46,6 +46,7 @@ const USAGE: &[(&str, &str)] = &[
         "declare",
         "declare [-aAfFgiIlnrtux] [name[=value] ...] or declare -p [-aAfFilnrtux] [name ...]",
     ),
+    ("defer", "defer [-12] [-c command | name [arg ...]]"),
     ("dirs", "dirs [-clpv] [+N] [-N]"),
     ("disown", "disown [-h] [-ar] [jobspec ... | pid ...]"),
     ("echo", "echo [-neE] [arg ...]"),
@@ -127,6 +128,7 @@ const USAGE: &[(&str, &str)] = &[
     ("unset", "unset [-f] [-v] [-n] [name ...]"),
     ("wait", "wait [-fn] [-p var] [id ...]"),
     ("zle", "zle [-N widget [function]] [-l] [widget [args]]"),
+    ("zsh-defer", "zsh-defer [-12] [-c command | name [arg ...]]"),
 ];
 
 /// `help [-dms] [pattern ...]`: prints how the builtins that match are called.

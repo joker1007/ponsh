@@ -1,7 +1,7 @@
 //! What the shell keeps for the line editor: the keys, the widgets that are functions, the
 //! abbreviations and the functions to call at certain moments.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
 
 use ponsh_line::buffer::Buffer;
@@ -126,6 +126,13 @@ pub(crate) struct Line {
     /// The hooks whose functions are running, which are not called from themselves.
     running: Vec<Hook>,
     pub(crate) session: Option<Session>,
+    /// Commands put off until no key is waiting, oldest first.
+    pub(crate) deferred: VecDeque<String>,
+    /// Commands that were put off by one that had been put off itself. They wait for the
+    /// next prompt: one that puts itself off again would else run without end.
+    pub(crate) deferred_again: VecDeque<String>,
+    /// Whether a command that was put off is running.
+    pub(crate) running_deferred: bool,
 }
 
 impl Default for Line {
@@ -137,6 +144,9 @@ impl Default for Line {
             hooks: BTreeMap::new(),
             running: Vec::new(),
             session: None,
+            deferred: VecDeque::new(),
+            deferred_again: VecDeque::new(),
+            running_deferred: false,
         }
     }
 }
@@ -179,6 +189,48 @@ impl Shell {
         Ok(self.status)
     }
 
+    /// Whether commands are put off that have not run yet.
+    #[must_use]
+    pub fn has_deferred(&self) -> bool {
+        !self.line.deferred.is_empty()
+    }
+
+    /// Puts the command `source` off until no key is waiting.
+    pub(crate) fn defer(&mut self, source: String) {
+        if self.line.running_deferred {
+            self.line.deferred_again.push_back(source);
+        } else {
+            self.line.deferred.push_back(source);
+        }
+    }
+
+    /// Runs the oldest of the commands that were put off. Returns whether the next one can
+    /// follow: there is none to follow, and after an interrupt none does.
+    fn run_one_deferred(&mut self) -> bool {
+        let Some(source) = self.line.deferred.pop_front() else {
+            return false;
+        };
+        let status = self.status;
+        self.line.running_deferred = true;
+        let ended = self.run_lines(&source, false);
+        self.line.running_deferred = false;
+        self.status = status;
+        // A command that ends the shell does not end it from here.
+        !matches!(ended, Err(Flow::Abort))
+    }
+
+    /// Runs the oldest of the commands that were put off, if there is one. The status of
+    /// the last command stays what it was.
+    pub fn run_deferred(&mut self) {
+        self.run_one_deferred();
+    }
+
+    /// Runs all the commands that were put off, for what comes next to find their work
+    /// done. The interrupt key stops the one that runs and leaves the rest for later.
+    pub fn run_all_deferred(&mut self) {
+        while self.run_one_deferred() {}
+    }
+
     /// Calls the functions of `hook`. Returns the last status that was not zero. The status
     /// of the last command stays what it was.
     pub(crate) fn run_hook(&mut self, hook: Hook, args: &[Bytes]) -> Exec<i32> {
@@ -217,6 +269,8 @@ impl Shell {
     /// What is done before each prompt: the commands of `PROMPT_COMMAND` and the functions
     /// for that moment. Returns whether the shell goes on.
     pub fn before_prompt(&mut self) -> ControlFlow<()> {
+        let again = std::mem::take(&mut self.line.deferred_again);
+        self.line.deferred.extend(again);
         let status = self.status;
         for command in self.elements("PROMPT_COMMAND") {
             self.run_line(&lossy(&command))?;

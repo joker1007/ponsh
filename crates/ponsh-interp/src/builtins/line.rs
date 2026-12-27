@@ -6,6 +6,7 @@ use ponsh_line::keymap::{Binding, parse_keys, show_keys};
 use ponsh_line::{Request, widgets};
 
 use super::{print, usage};
+use crate::escape;
 use crate::line::{Action, Hook};
 use crate::shell::{Exec, Shell};
 use crate::util::{Bytes, lossy};
@@ -420,6 +421,68 @@ pub(super) fn hook(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         }
         _ => usage(shell, args, USAGE),
     }
+}
+
+/// `defer [-12] [-c command | name [arg ...]]`: puts a command off until the editor has
+/// shown the prompt and no key is waiting, so that a slow part of the configuration does
+/// not hold up the first prompt. The commands run in the order they were put off, all of
+/// them before the next command line runs or a word is completed. One that is put off by a
+/// command that was put off itself waits for the next prompt. Their input is empty and
+/// their output is dropped, as they run while a line is being typed: `-1` keeps what they
+/// write and `-2` what they complain of. A shell that nobody types to runs the command at
+/// once. `zsh-defer` is the same, as configuration written for zsh calls it.
+pub(super) fn defer(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    const USAGE: &str = "usage: defer [-12] [-c command | name [arg ...]]";
+    let mut operands = &args[1..];
+    let (mut keep_output, mut keep_errors, mut text) = (false, false, false);
+    while let Some((first, rest)) = operands.split_first() {
+        let Some(letters) = first
+            .strip_prefix(b"-")
+            .filter(|letters| !letters.is_empty())
+        else {
+            break;
+        };
+        operands = rest;
+        if letters == b"-" {
+            break;
+        }
+        for letter in letters {
+            match letter {
+                b'1' => keep_output = true,
+                b'2' => keep_errors = true,
+                b'c' => text = true,
+                _ => return usage(shell, args, USAGE),
+            }
+        }
+    }
+    // Every word is quoted, so that what runs is the command with these arguments and
+    // nothing of them is read as syntax again; the text of `-c` is read by `eval`.
+    let quoted = |words: &[Bytes]| -> Bytes {
+        let words: Vec<Bytes> = words
+            .iter()
+            .map(|word| escape::quote_single(word))
+            .collect();
+        words.join(&b' ')
+    };
+    let body = match operands {
+        [] => return usage(shell, args, USAGE),
+        [command] if text => [b"eval ".as_slice(), &quoted(std::slice::from_ref(command))].concat(),
+        _ if text => return usage(shell, args, USAGE),
+        words => quoted(words),
+    };
+    let mut source = format!("{{ {}\n}} < /dev/null", lossy(&body));
+    if !keep_output {
+        source.push_str(" > /dev/null");
+    }
+    if !keep_errors {
+        source.push_str(" 2> /dev/null");
+    }
+    if shell.is_interactive() {
+        shell.defer(source);
+        return Ok(0);
+    }
+    shell.run_lines(&source, false)?;
+    Ok(shell.status)
 }
 
 /// `add-zsh-hook`, as configuration written for zsh calls [`hook`].
