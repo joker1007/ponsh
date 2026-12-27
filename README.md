@@ -3,6 +3,9 @@
 A shell that runs bash scripts and bash configuration as they are, with the interactive
 comfort of a tuned zsh setup built in, and that is much faster than either.
 
+The name comes from two Japanese words: *ponshu* (ポン酒), a casual word for sake, and
+*ponzu* (ポン酢), the citrus and soy sauce seasoning. It ends in `sh`, as a shell should.
+
 ponsh is written in Rust. It was started to replace a zsh configuration with syntax
 highlighting, autosuggestions, a completion menu, abbreviations and a starship prompt, which
 took 90 ms to show its first prompt and 200 ms until everything was loaded.
