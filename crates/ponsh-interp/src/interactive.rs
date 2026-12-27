@@ -290,10 +290,31 @@ impl Shell {
 
     /// What the variables say about the history. `HISTSIZE` is how many commands are
     /// remembered: all of them if it is negative, and as many as the shell sees fit if it is
-    /// not set or no number. `HISTCONTROL` names, between colons, what is left out:
+    /// not set or no number. `HISTFILESIZE` is how many the file is left with when it is
+    /// tidied. `HISTCONTROL` names, between colons, what is left out:
     /// `ignorespace` a line that starts with a blank, `ignoredups` a command that is the
     /// same as the one before it, `ignoreboth` both, and `erasedups` every earlier run of a
     /// command. Not set, it is `ignorespace:erasedups`.
+    /// Writes the history file anew if it has much that nobody reads any more: the runs of
+    /// commands that were run again since, and what is beyond `HISTFILESIZE`. This is for a
+    /// shell that has read the startup files of its user, and so knows what the user wants
+    /// kept. Other shells are busy with the file at times: another start will do as well.
+    pub fn tidy_history(&mut self) {
+        let tidied = self.history().and_then(|history| {
+            if history.is_worth_tidying() {
+                history.tidy()
+            } else {
+                Ok(())
+            }
+        });
+        match tidied {
+            Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
+                self.report(format_args!("cannot tidy the history: {error}"));
+            }
+            _ => {}
+        }
+    }
+
     /// Whether `HISTCONTROL` keeps `line` out of the history, as it stands now: a line
     /// that starts with a blank, where the variable says so.
     pub(crate) fn hides_from_history(&self, line: &str) -> bool {
@@ -302,10 +323,19 @@ impl Shell {
 
     fn history_rules(&self) -> HistoryRules {
         let mut keeping = Keeping::default();
+        let count = |size: i64| usize::try_from(size).unwrap_or(usize::MAX);
         let size = self.variable("HISTSIZE");
-        if let Some(size) = size.as_deref().and_then(parse_int) {
-            keeping.limit = usize::try_from(size).unwrap_or(usize::MAX);
+        let size = size.as_deref().and_then(parse_int).map(count);
+        if let Some(size) = size {
+            keeping.limit = size;
         }
+        // The file keeps as many commands as the shell was told to remember, unless it is
+        // told how many itself; a value that is no count of commands means all of them, as
+        // it does for bash. A shell that was told nothing cuts nothing from the file.
+        keeping.file_limit = match self.variable("HISTFILESIZE") {
+            Some(size) => parse_int(&size).map_or(usize::MAX, count),
+            None => size.unwrap_or(usize::MAX),
+        };
         let Some(control) = self.variable("HISTCONTROL") else {
             return HistoryRules {
                 keeping,

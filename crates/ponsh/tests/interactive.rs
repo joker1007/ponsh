@@ -315,6 +315,47 @@ fn a_line_that_starts_with_a_blank_is_kept_out_unless_the_variable_says_otherwis
     );
 }
 
+/// A history file with the same two commands run over and over, and its size.
+fn crowded_history(home: &Path) -> (String, u64) {
+    let path = home.join("history");
+    let mut history = ponsh_history::History::open(&path, 1).expect("the history opens");
+    for started in 1..=3000 {
+        let command = if started % 2 == 0 {
+            "make"
+        } else {
+            "make test"
+        };
+        let entry = ponsh_history::Entry {
+            started,
+            ..ponsh_history::Entry::new(command)
+        };
+        history.add(entry).expect("the entry is written");
+    }
+    let size = std::fs::metadata(&path).expect("the file is there").len();
+    (path.display().to_string(), size)
+}
+
+#[test]
+fn a_shell_someone_types_to_tidies_a_crowded_history_file() {
+    let home = home();
+    let (path, before) = crowded_history(home.path());
+    let mut terminal = Terminal::start_with(home.path(), &[("PONSH_HISTFILE", &path)], PROMPT);
+    terminal.run("history | wc -l", "2");
+    let after = std::fs::metadata(&path).expect("the file is there").len();
+    assert!(after * 100 < before, "{after} bytes are left of {before}");
+}
+
+#[test]
+fn a_shell_that_remembers_nothing_leaves_the_history_file_alone() {
+    let home = home();
+    let (path, before) = crowded_history(home.path());
+    let environment = [("PONSH_HISTFILE", path.as_str()), ("HISTSIZE", "0")];
+    let mut terminal = Terminal::start_with(home.path(), &environment, PROMPT);
+    terminal.run("history | wc -l", "0");
+    let after = std::fs::metadata(&path).expect("the file is there").len();
+    assert_eq!(after, before);
+}
+
 #[test]
 fn what_fc_runs_is_remembered_in_its_place() {
     let home = home();

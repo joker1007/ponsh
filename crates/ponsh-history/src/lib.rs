@@ -12,6 +12,7 @@ pub mod zsh;
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use expand::{ExpandError, Expansion};
 pub use record::Entry;
@@ -19,6 +20,10 @@ pub use store::{Found, Store};
 
 /// How many commands a history keeps unless told otherwise.
 const DEFAULT_LIMIT: usize = 100_000;
+
+/// How many records a file may have beyond those it would have if it were written anew,
+/// before that is worth doing. Beyond a quarter of what would be left it is worth it too.
+const SURPLUS_WORTH_TIDYING: usize = 1024;
 
 /// What becomes of a command that the history has already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,6 +46,8 @@ pub struct Keeping {
     pub limit: usize,
     /// What becomes of a command that is there already.
     pub duplicates: Duplicates,
+    /// How many commands the file is left with when it is written anew.
+    pub file_limit: usize,
 }
 
 impl Default for Keeping {
@@ -48,6 +55,7 @@ impl Default for Keeping {
         Keeping {
             limit: DEFAULT_LIMIT,
             duplicates: Duplicates::default(),
+            file_limit: usize::MAX,
         }
     }
 }
@@ -59,6 +67,13 @@ pub struct History {
     store: Option<Store>,
     session: u64,
     keeping: Keeping,
+    /// How many records the file would have, when it was last read whole, if it were
+    /// written anew, and how many it had beyond those.
+    left: usize,
+    surplus: usize,
+    /// When the commands were last forgotten: what the file has from before is not taken
+    /// back from it.
+    cleared: Option<i64>,
 }
 
 impl History {
@@ -70,6 +85,9 @@ impl History {
             store: None,
             session: 0,
             keeping: Keeping::default(),
+            left: 0,
+            surplus: 0,
+            cleared: None,
         }
     }
 
@@ -97,6 +115,9 @@ impl History {
             store: Some(store),
             session,
             keeping,
+            left: 0,
+            surplus: 0,
+            cleared: None,
         };
         history.load(entries);
         Ok(history)
@@ -159,32 +180,113 @@ impl History {
             // Another shell wrote the file anew, without what it wanted forgotten: what the
             // file has now is what there is.
             Found::Whole(entries) => {
-                self.load(entries);
+                self.reload(entries);
                 Ok(self.entries.len())
             }
         }
     }
 
+    /// Makes `entries`, which are what a file that another shell wrote anew has, what is
+    /// remembered, but for what this shell was told to forget.
+    fn reload(&mut self, mut entries: Vec<Entry>) {
+        if let Some(cleared) = self.cleared {
+            entries.retain(|entry| entry.started >= cleared);
+        }
+        self.load(entries);
+    }
+
     /// Makes `entries`, which are what the file has, what is remembered.
-    fn load(&mut self, mut entries: Vec<Entry>) {
-        // Imported commands are at the end of the file and older than what is before them.
-        entries.sort_by_key(|entry| entry.started);
-        self.entries = match self.keeping.duplicates {
-            Duplicates::Keep => entries,
-            Duplicates::Adjacent => {
-                // Of commands in a row that are the same, the last one stays.
-                entries.dedup_by(|later, earlier| {
-                    let same = later.command == earlier.command;
-                    if same {
-                        std::mem::swap(later, earlier);
-                    }
-                    same
-                });
-                entries
-            }
-            Duplicates::Erase => keep_last_of_each(entries),
-        };
+    fn load(&mut self, entries: Vec<Entry>) {
+        let read = entries.len();
+        self.entries = tidied(entries, self.keeping.duplicates, usize::MAX);
+        self.left = self.entries.len().min(self.keeping.file_limit);
+        self.surplus = read - self.left;
         self.trim();
+    }
+
+    /// Whether the file had, when it was last read whole, so much that nobody reads any
+    /// more that it is worth writing anew: runs of commands that were run again since, and
+    /// what is beyond the limit. It is not for a history that keeps nothing, which says
+    /// nothing about what the file is to keep, nor where the file has records of a newer
+    /// version, which writing it anew would lose.
+    #[must_use]
+    pub fn is_worth_tidying(&self) -> bool {
+        self.keeping.limit > 0
+            && self.surplus >= SURPLUS_WORTH_TIDYING.max(self.left / 4)
+            && self
+                .store
+                .as_ref()
+                .is_some_and(|store| store.unreadable() == 0)
+    }
+
+    /// Writes the file anew with what a shell that keeps commands as this one does would
+    /// read from it: without the duplicates it would drop, and with no more commands than
+    /// the limit of the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of writing the file anew, which is then as it was, and
+    /// [`io::ErrorKind::Unsupported`] for a file with records of a newer version, which
+    /// would be lost.
+    pub fn tidy(&mut self) -> io::Result<()> {
+        let Some(store) = &mut self.store else {
+            return Ok(());
+        };
+        if store.unreadable() > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the file has records of a newer version",
+            ));
+        }
+        let keeping = self.keeping;
+        let found =
+            store.replace(|entries, _| tidied(entries, keeping.duplicates, keeping.file_limit))?;
+        self.surplus = 0;
+        self.settle(found);
+        Ok(())
+    }
+
+    /// Writes the file anew with the commands that are remembered here, and with what other
+    /// shells have added to it that this one has not read yet, up to the limit of the file.
+    /// What was forgotten here, as by [`History::clear`], is then gone from the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of writing the file anew, which is then as it was.
+    pub fn write(&mut self) -> io::Result<()> {
+        // What another shell has made of the file meanwhile comes first: what it deleted
+        // is not written back.
+        self.sync()?;
+        let Some(store) = &mut self.store else {
+            return Ok(());
+        };
+        let (session, remembered) = (self.session, &self.entries);
+        let limit = self.keeping.file_limit;
+        let found = store.replace(|entries, read_before| {
+            // A file that took the place of the one just read has nothing that is known to
+            // be new: what is remembered is what there is.
+            let others = entries.into_iter().skip(read_before.unwrap_or(usize::MAX));
+            let mut all = remembered.clone();
+            all.extend(others.filter(|entry| entry.session != session));
+            let excess = all.len().saturating_sub(limit);
+            all.drain(..excess);
+            all
+        })?;
+        self.surplus = 0;
+        // The file has nothing from before the commands were forgotten any more.
+        self.cleared = None;
+        self.settle(found);
+        Ok(())
+    }
+
+    /// Takes in what writing the file anew found in it that this shell had not read.
+    fn settle(&mut self, found: Found) {
+        match found {
+            Found::Added(unseen) => {
+                self.take_in(unseen);
+            }
+            Found::Whole(entries) => self.reload(entries),
+        }
     }
 
     /// Remembers those of `entries` that other shells ran, and returns how many.
@@ -219,7 +321,7 @@ impl History {
         }
         let stays = |entry: &Entry| !gone.contains(&entry.command);
         let found = match &mut self.store {
-            Some(store) => store.replace(|mut entries| {
+            Some(store) => store.replace(|mut entries, _| {
                 entries.retain(stays);
                 entries
             })?,
@@ -232,7 +334,7 @@ impl History {
                 self.entries.retain(stays);
                 self.take_in(unseen.into_iter().filter(stays).collect());
             }
-            Found::Whole(entries) => self.load(entries),
+            Found::Whole(entries) => self.reload(entries),
         }
         Ok(())
     }
@@ -271,9 +373,14 @@ impl History {
         Ok(added)
     }
 
-    /// Forgets every command. The file keeps them.
+    /// Forgets every command. The file keeps them, until [`History::write`], but this
+    /// history does not take them back from it.
     pub fn clear(&mut self) {
         self.entries.clear();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        self.cleared = Some(i64::try_from(now.as_secs()).unwrap_or(i64::MAX));
     }
 
     /// Writes the commands in the format of bash's history file: a line with `#` and the
@@ -347,6 +454,31 @@ impl History {
         let excess = self.entries.len().saturating_sub(self.keeping.limit);
         self.entries.drain(..excess);
     }
+}
+
+/// What a history that keeps duplicates as `duplicates` says makes of `entries`: in the
+/// order they were run in, and the newest `limit` of them.
+fn tidied(mut entries: Vec<Entry>, duplicates: Duplicates, limit: usize) -> Vec<Entry> {
+    // Imported commands are at the end of the file and older than what is before them.
+    entries.sort_by_key(|entry| entry.started);
+    let mut entries = match duplicates {
+        Duplicates::Keep => entries,
+        Duplicates::Adjacent => {
+            // Of commands in a row that are the same, the last one stays.
+            entries.dedup_by(|later, earlier| {
+                let same = later.command == earlier.command;
+                if same {
+                    std::mem::swap(later, earlier);
+                }
+                same
+            });
+            entries
+        }
+        Duplicates::Erase => keep_last_of_each(entries),
+    };
+    let excess = entries.len().saturating_sub(limit);
+    entries.drain(..excess);
+    entries
 }
 
 /// Drops every entry whose command occurs again later.

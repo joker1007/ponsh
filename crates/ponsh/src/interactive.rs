@@ -271,6 +271,8 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
     let mut prompter = Prompter::default();
     let mut completer = Completer::default();
     let mut warned_of_jobs = false;
+    // A shell that has read what its user wants kept of the history tidies the file.
+    let mut tidies = startup == Startup::File;
     loop {
         shell.report_jobs();
         if shell.before_prompt().is_break() {
@@ -279,6 +281,9 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
         // The history is read, the first time, and what other shells added to it is taken
         // in, while the prompt is being drawn.
         let (prompts, pending) = prompter.next(shell, |shell| {
+            if std::mem::take(&mut tidies) {
+                shell.tidy_history();
+            }
             if let Err(error) = shell.history().and_then(History::sync) {
                 warn("cannot read the history", &error);
             }

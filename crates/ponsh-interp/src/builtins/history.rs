@@ -3,13 +3,13 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 
-use ponsh_history::Entry;
+use ponsh_history::{Entry, History};
 
 use super::{print, usage};
 use crate::shell::{Exec, Shell};
 use crate::util::{Bytes, describe, lossy, os_str, parse_int};
 
-const USAGE: &str = "usage: history [-c] [-d offset|start-end] [n] | history -p arg ... | \
+const USAGE: &str = "usage: history [-cw] [-d offset|start-end] [n] | history -p arg ... | \
                      history -s arg ... | history import --zsh file | \
                      history export --bash [file]";
 
@@ -37,8 +37,19 @@ pub(super) fn history(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             [positions] => delete(shell, positions),
             _ => usage(shell, args, USAGE),
         },
-        // The file is appended to as commands run: there is nothing to read or write.
-        Some(b"-a" | b"-n" | b"-r" | b"-w") => Ok(0),
+        // The file is appended to as commands run: there is nothing to read or append.
+        Some(b"-a" | b"-n" | b"-r") => Ok(0),
+        Some(b"-w") => {
+            let written = shell.history().and_then(History::write);
+            if let Err(error) = written {
+                shell.report(format_args!(
+                    "history: cannot write the file anew: {}",
+                    describe(&error)
+                ));
+                return Ok(1);
+            }
+            Ok(0)
+        }
         Some(b"-s") => {
             // Without a time the command would be the oldest of all in the next shell.
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);

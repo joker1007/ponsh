@@ -33,6 +33,8 @@ pub struct Store {
     offset: u64,
     /// Which file was read from: its device and its number there.
     identity: Option<(u64, u64)>,
+    /// How many records of a newer version were passed over in what was read of the file.
+    foreign: usize,
 }
 
 /// What a read of the file found.
@@ -98,7 +100,15 @@ impl Store {
             path: path.into(),
             offset: 0,
             identity: None,
+            foreign: 0,
         }
+    }
+
+    /// How many records there are, in what was read of the file, that a newer version of
+    /// this code wrote and this one cannot read. Writing the file anew loses them.
+    #[must_use]
+    pub fn unreadable(&self) -> usize {
+        self.foreign
     }
 
     /// The file this store reads and writes.
@@ -149,6 +159,7 @@ impl Store {
             self.identity.is_some_and(|known| known != open) || metadata.len() < self.offset;
         if replaced {
             self.offset = 0;
+            self.foreign = 0;
         }
         self.identity = Some(open);
         let mut entries = Vec::new();
@@ -158,6 +169,7 @@ impl Store {
             file.read_to_end(&mut bytes)?;
             let decoded = decode(&bytes);
             self.offset += decoded.consumed as u64;
+            self.foreign += decoded.foreign;
             entries = decoded.entries;
         }
         Ok(if replaced {
@@ -205,7 +217,9 @@ impl Store {
         open()?.write_all(&record)
     }
 
-    /// Writes the file anew with the entries that `keep` makes of those it has. Returns
+    /// Writes the file anew with the entries that `keep` makes of those it has; `keep` is
+    /// also told how many of them, from the first, this shell has read before, or `None` if
+    /// the file is another one than it read. Returns
     /// what this shell had not read of the old file: the entries that were added to it
     /// since the last read, which `keep` has seen as well, or, if the file was another one
     /// than was read before, all that is written.
@@ -218,7 +232,10 @@ impl Store {
     /// Returns the error of locking or reading the old file or of writing the new one, and
     /// [`io::ErrorKind::WouldBlock`] if other shells kept the file to themselves. The old
     /// file is then as it was.
-    pub fn replace(&mut self, keep: impl FnOnce(Vec<Entry>) -> Vec<Entry>) -> io::Result<Found> {
+    pub fn replace(
+        &mut self,
+        keep: impl FnOnce(Vec<Entry>, Option<usize>) -> Vec<Entry>,
+    ) -> io::Result<Found> {
         let busy = || io::Error::new(io::ErrorKind::WouldBlock, "other shells hold the file");
         let mut locked = None;
         for _ in 0..OPEN_TRIES {
@@ -248,7 +265,9 @@ impl Store {
         let unseen = seen
             .filter(|&seen| same && seen <= bytes.len())
             .map(|seen| decode(&bytes[seen..]).entries);
-        let kept = keep(decode(&bytes).entries);
+        let entries = decode(&bytes).entries;
+        let read_before = unseen.as_ref().map(|unseen| entries.len() - unseen.len());
+        let kept = keep(entries, read_before);
         let mut records = Vec::new();
         for entry in &kept {
             entry.encode(&mut records);
@@ -259,6 +278,7 @@ impl Store {
         let written = fs::metadata(&path)?;
         self.identity = Some((written.dev(), written.ino()));
         self.offset = records.len() as u64;
+        self.foreign = 0;
         Ok(match unseen {
             Some(unseen) => Found::Added(unseen),
             None => Found::Whole(kept),

@@ -92,6 +92,8 @@ pub struct Decoded {
     pub consumed: usize,
     /// How many bytes were skipped because they were not part of any record.
     pub skipped: usize,
+    /// How many records were passed over because a newer version of this code wrote them.
+    pub foreign: usize,
 }
 
 enum Step {
@@ -170,6 +172,7 @@ pub fn decode(bytes: &[u8]) -> Decoded {
     while decoded.consumed < bytes.len() {
         match step(&bytes[decoded.consumed..]) {
             Step::Record(entry, length) => {
+                decoded.foreign += usize::from(entry.is_none());
                 decoded.entries.extend(entry);
                 decoded.consumed += length;
             }

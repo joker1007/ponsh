@@ -92,7 +92,8 @@ fn a_store_tells_a_new_file_from_more_of_the_old_one() {
         .append(&Entry::new("second"))
         .expect("the entry is written");
     let unseen = writer
-        .replace(|mut entries| {
+        .replace(|mut entries, read_before| {
+            assert_eq!(read_before, None);
             entries.retain(|entry| entry.command != "first");
             entries
         })
@@ -281,4 +282,188 @@ fn a_history_that_keeps_nothing_writes_nothing() {
         .expect("nothing is written");
     assert!(history.is_empty());
     assert!(!path.exists());
+}
+
+#[test]
+fn a_file_is_written_anew_without_what_nobody_reads() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut history = History::open(&path, 1).expect("the history opens");
+    // Two commands, run over and over.
+    for started in 0..3000 {
+        let command = if started % 2 == 0 {
+            "make"
+        } else {
+            "make test"
+        };
+        history
+            .add(at(started, command))
+            .expect("the entry is written");
+    }
+    history
+        .add(at(3000, "echo last"))
+        .expect("the entry is written");
+    assert!(
+        !history.is_worth_tidying(),
+        "what it wrote itself is not counted"
+    );
+    let before = std::fs::metadata(&path).expect("the file is there").len();
+
+    let mut other = History::open(&path, 2).expect("the history opens");
+    let mut reader = History::open(&path, 3).expect("the history opens");
+    assert!(other.is_worth_tidying());
+    other.tidy().expect("the file is written anew");
+    assert!(!other.is_worth_tidying());
+    let after = std::fs::metadata(&path).expect("the file is there").len();
+    assert!(after * 100 < before, "{after} bytes are left of {before}");
+    let left = ["make", "make test", "echo last"];
+    assert_eq!(commands(&other), left);
+    assert_eq!(
+        commands(&History::open(&path, 4).expect("the history opens")),
+        left
+    );
+    // The shells that had the old file go on with the new one.
+    history
+        .add(at(3001, "echo more"))
+        .expect("the entry is written");
+    reader.sync().expect("the file is read");
+    assert_eq!(
+        commands(&reader),
+        ["make", "make test", "echo last", "echo more"]
+    );
+}
+
+#[test]
+fn a_few_duplicates_are_not_worth_writing_the_file_anew() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut history = History::open(&path, 1).expect("the history opens");
+    for started in 0..100 {
+        history
+            .add(at(started, "make"))
+            .expect("the entry is written");
+    }
+    assert!(
+        !History::open(&path, 2)
+            .expect("the history opens")
+            .is_worth_tidying()
+    );
+}
+
+#[test]
+fn the_file_is_left_with_no_more_than_its_limit() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut history = History::open(&path, 1).expect("the history opens");
+    for started in 0..2000 {
+        let command = format!("echo {started}");
+        history
+            .add(at(started, &command))
+            .expect("the entry is written");
+    }
+    let mut keeping = Keeping::default();
+    keeping.file_limit = 10;
+    let mut limited = History::open_with(&path, 2, keeping).expect("the history opens");
+    // The shell remembers more than the file is to keep.
+    assert_eq!(limited.len(), 2000);
+    assert!(limited.is_worth_tidying());
+    limited.tidy().expect("the file is written anew");
+    let reopened = History::open(&path, 3).expect("the history opens");
+    assert_eq!(reopened.len(), 10);
+    assert_eq!(reopened.entries()[0].command, "echo 1990");
+}
+
+#[test]
+fn writing_the_history_puts_what_is_remembered_in_the_file() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut one = History::open(&path, 1).expect("the history opens");
+    let mut two = History::open(&path, 2).expect("the history opens");
+    one.add(at(1, "echo old")).expect("the entry is written");
+    one.add(at(2, "echo older")).expect("the entry is written");
+    // What another shell added, and this one has not read, stays in the file.
+    two.add(at(3, "echo other")).expect("the entry is written");
+    one.clear();
+    one.add(at(4, "echo new")).expect("the entry is written");
+    one.write().expect("the file is written anew");
+    assert_eq!(commands(&one), ["echo new", "echo other"]);
+    let reopened = History::open(&path, 3).expect("the history opens");
+    assert_eq!(commands(&reopened), ["echo other", "echo new"]);
+}
+
+#[test]
+fn what_was_forgotten_is_not_taken_back_from_a_file_another_shell_wrote_anew() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut one = History::open(&path, 1).expect("the history opens");
+    for (started, command) in (1..).zip(["secret", "b", "c"]) {
+        one.add(at(started, command)).expect("the entry is written");
+    }
+    let mut two = History::open(&path, 2).expect("the history opens");
+    // The other shell writes the file anew while this one waits for a line.
+    one.delete(0..1).expect("the file is written anew");
+    two.clear();
+    // A time after the commands were forgotten, as a command that runs then has.
+    two.add(at(i64::MAX, "new")).expect("the entry is written");
+    two.write().expect("the file is written anew");
+    assert_eq!(commands(&two), ["new"]);
+    let reopened = History::open(&path, 3).expect("the history opens");
+    assert_eq!(commands(&reopened), ["new"]);
+}
+
+#[test]
+fn writing_does_not_put_back_what_another_shell_deleted() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut one = History::open(&path, 1).expect("the history opens");
+    for (started, command) in (1..).zip(["secret", "b", "c"]) {
+        one.add(at(started, command)).expect("the entry is written");
+    }
+    let mut keeping = Keeping::default();
+    keeping.duplicates = Duplicates::Keep;
+    let mut two = History::open_with(&path, 2, keeping).expect("the history opens");
+    one.delete(0..1).expect("the file is written anew");
+    two.write().expect("the file is written anew");
+    assert_eq!(commands(&two), ["b", "c"]);
+    let reopened = History::open_with(&path, 3, keeping).expect("the history opens");
+    assert_eq!(commands(&reopened), ["b", "c"]);
+}
+
+#[test]
+fn a_file_with_records_of_a_newer_version_is_not_tidied() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut records = Vec::new();
+    for started in 0..3000 {
+        at(started, "make").encode(&mut records);
+    }
+    // A record whose version this code does not know: the byte after the mark and the
+    // length.
+    let mut newer = Vec::new();
+    at(3000, "from the future").encode(&mut newer);
+    newer[6] = 0xff;
+    records.extend(newer);
+    std::fs::write(&path, &records).expect("the file is written");
+    let mut history = History::open(&path, 1).expect("the history opens");
+    assert_eq!(history.len(), 1);
+    assert!(!history.is_worth_tidying());
+    assert!(history.tidy().is_err());
+    assert_eq!(std::fs::read(&path).expect("the file is read"), records);
+}
+
+#[test]
+fn a_history_that_keeps_nothing_does_not_tidy_the_file() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut history = History::open(&path, 1).expect("the history opens");
+    for started in 0..3000 {
+        history
+            .add(at(started, "make"))
+            .expect("the entry is written");
+    }
+    let mut keeping = Keeping::default();
+    keeping.limit = 0;
+    keeping.file_limit = 0;
+    let nothing = History::open_with(&path, 2, keeping).expect("the history opens");
+    assert!(!nothing.is_worth_tidying());
 }

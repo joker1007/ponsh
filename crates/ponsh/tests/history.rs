@@ -212,3 +212,21 @@ fn the_variables_of_bash_say_what_the_history_keeps() {
         "2\n    1  a\n"
     );
 }
+
+#[test]
+fn history_w_writes_what_is_remembered_to_the_file() {
+    let home = home();
+    output(home.path(), "history -s echo a; history -s echo b");
+    // Cleared and written, the history is gone for the next shell too.
+    assert_eq!(
+        output(
+            home.path(),
+            "history -c; history -s echo c; history -w; history"
+        ),
+        "    1  echo c\n"
+    );
+    assert_eq!(output(home.path(), "history"), "    1  echo c\n");
+    // The file keeps no more than it is told to when it is written.
+    output(home.path(), "HISTFILESIZE=1; history -s echo d; history -w");
+    assert_eq!(output(home.path(), "history"), "    1  echo d\n");
+}
