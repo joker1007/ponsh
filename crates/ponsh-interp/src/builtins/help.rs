@@ -63,6 +63,10 @@ const USAGE: &[(&str, &str)] = &[
         "export [-fn] [name[=value] ...] or export -p [-f]",
     ),
     ("false", "false"),
+    (
+        "fc",
+        "fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]",
+    ),
     ("fg", "fg [job_spec]"),
     ("getopts", "getopts optstring name [arg ...]"),
     ("hash", "hash [-lr] [-p pathname] [-dt] [name ...]"),

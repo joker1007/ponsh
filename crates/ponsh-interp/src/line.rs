@@ -133,6 +133,11 @@ pub(crate) struct Line {
     pub(crate) deferred_again: VecDeque<Bytes>,
     /// Whether a command that was put off is running.
     pub(crate) running_deferred: bool,
+    /// The commands that `fc` ran, which the history takes in the place of the line that
+    /// asked for them.
+    pub(crate) reran: Vec<String>,
+    /// Whether a command that `fc` runs is running.
+    pub(crate) rerunning: bool,
 }
 
 impl Default for Line {
@@ -147,6 +152,8 @@ impl Default for Line {
             deferred: VecDeque::new(),
             deferred_again: VecDeque::new(),
             running_deferred: false,
+            reran: Vec::new(),
+            rerunning: false,
         }
     }
 }

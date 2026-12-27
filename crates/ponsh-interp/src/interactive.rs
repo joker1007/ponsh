@@ -35,6 +35,8 @@ impl Shell {
     pub fn run_line(&mut self, source: &[u8]) -> ControlFlow<()> {
         // A signal that arrived while the line was typed is not about this command.
         let _ = self.run_pending_traps();
+        // Nor is what `fc` ran for a line that was kept out of the history.
+        self.line.reran.clear();
         match self.run_lines(source, true) {
             Err(Flow::Exit) => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
@@ -279,20 +281,31 @@ impl Shell {
     ///
     /// Returns the error of reading or writing the history file.
     pub fn remember(&mut self, command: &str, started: SystemTime) -> io::Result<()> {
-        let command = command.trim_end();
-        if command.is_empty() || command.starts_with([' ', '\t']) {
-            return Ok(());
-        }
-        let seconds = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap_or_default();
-        let entry = Entry {
-            command: command.to_owned(),
-            started: i64::try_from(seconds(started).as_secs()).unwrap_or(i64::MAX),
-            duration_ms: u64::try_from(started.elapsed().unwrap_or_default().as_millis())
-                .unwrap_or(u64::MAX),
-            status: self.status,
-            cwd: self.variable("PWD").unwrap_or_default(),
-            session: 0,
+        // What `fc` ran is remembered, not the line that asked for it.
+        let reran = std::mem::take(&mut self.line.reran);
+        let commands = if reran.is_empty() {
+            vec![command]
+        } else {
+            reran.iter().map(String::as_str).collect()
         };
-        self.history()?.add(entry)
+        let seconds = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let mut written = Ok(());
+        for command in commands {
+            let command = command.trim_end();
+            if command.is_empty() || command.starts_with([' ', '\t']) {
+                continue;
+            }
+            let entry = Entry {
+                command: command.to_owned(),
+                started: i64::try_from(seconds(started).as_secs()).unwrap_or(i64::MAX),
+                duration_ms: u64::try_from(started.elapsed().unwrap_or_default().as_millis())
+                    .unwrap_or(u64::MAX),
+                status: self.status,
+                cwd: self.variable("PWD").unwrap_or_default(),
+                session: 0,
+            };
+            written = self.history()?.add(entry).and(written);
+        }
+        written
     }
 }

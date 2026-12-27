@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 mod complete;
 mod dirs;
 mod extra;
+mod fc;
 mod help;
 mod history;
 mod jobs;
@@ -55,6 +56,7 @@ pub(crate) fn find(name: &[u8]) -> Option<Builtin> {
         b"wait" => jobs::wait,
         b"jobs" => jobs::jobs,
         b"history" => history::history,
+        b"fc" => fc::fc,
         b"complete" => complete::complete,
         b"compgen" => complete::compgen,
         b"compopt" => complete::compopt,
@@ -177,6 +179,7 @@ pub(crate) const NAMES: &[&str] = &[
     "exit",
     "export",
     "false",
+    "fc",
     "fg",
     "getopts",
     "hash",

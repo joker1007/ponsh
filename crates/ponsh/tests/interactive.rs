@@ -252,6 +252,16 @@ fn a_background_job_is_announced_and_waited_for() {
 }
 
 #[test]
+fn what_fc_runs_is_remembered_in_its_place() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.run("echo one", "one");
+    terminal.run("fc -s one=two", "echo two\r\ntwo");
+    terminal.run("fc -l", "1\t echo one\r\n2\t echo two");
+    terminal.run("history 2", "    2  echo two\r\n    3  fc -l");
+}
+
+#[test]
 fn the_history_outlives_the_shell() {
     let home = home();
     let mut terminal = Terminal::start(home.path());
