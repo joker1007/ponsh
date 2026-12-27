@@ -72,6 +72,9 @@ pub enum Quoting {
     Shell,
     /// The same, but a tilde at its start stays the home directory it was typed as.
     ShellAfterTilde,
+    /// The same, but this many bytes at its start are a reference to a variable, which
+    /// stays the reference it was typed as.
+    ShellAfterReference(usize),
     /// As it is: whoever made the candidates has quoted them.
     Plain,
 }
@@ -94,6 +97,12 @@ impl Completion {
         match self.quoting {
             Quoting::Shell => parse::quote(value, parse::Tilde::Literal),
             Quoting::ShellAfterTilde => parse::quote(value, parse::Tilde::Home),
+            Quoting::ShellAfterReference(length) => match value.split_at_checked(length) {
+                Some((reference, rest)) => {
+                    format!("{reference}{}", parse::quote(rest, parse::Tilde::Literal))
+                }
+                None => parse::quote(value, parse::Tilde::Literal),
+            },
             Quoting::Plain => value.to_owned(),
         }
     }

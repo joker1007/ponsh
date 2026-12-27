@@ -1129,6 +1129,41 @@ fn tab_completes_files_and_opens_a_menu_for_several() {
 }
 
 #[test]
+fn tab_completes_a_path_after_a_variable() {
+    let (home, tools) = (home(), home());
+    std::fs::create_dir_all(home.path().join("store/my dir")).expect("a directory");
+    std::fs::write(home.path().join("store/my dir/leaf"), "").expect("a file");
+    std::fs::write(home.path().join("store/plain"), "").expect("a file");
+    let store = home.path().join("store").display().to_string();
+    let mut terminal = completing(home.path(), tools.path());
+    terminal.send("base=$PWD/store; cd /\r");
+    terminal.expect(PROMPT);
+    // The variable is looked into, and stays a variable in the line.
+    terminal.send("echo $base/pl\t");
+    terminal.expect("/plain");
+    terminal.run("", &format!("{store}/plain"));
+    // What follows the reference is quoted, the reference is not.
+    terminal.send("echo ${base}/my\t");
+    terminal.expect("my\\ dir/");
+    terminal.send("le\t");
+    terminal.run("", &format!("{store}/my dir/leaf"));
+    // A command that carapace knows is not asked about such a word.
+    terminal.send("mytool $base/pl\t");
+    terminal.expect("/plain");
+    terminal.send("\u{3}");
+    terminal.expect(PROMPT);
+    // Only directories follow cd.
+    terminal.send("cd $base/\t\r");
+    terminal.expect(PROMPT);
+    terminal.run("pwd", &format!("{store}/my dir"));
+    // A dollar sign that was quoted is a character of the name.
+    terminal.send("cd \"$base\"; mkdir '$base'; touch '$base/odd'\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo \\$base/o\t");
+    terminal.run("", "$base/odd");
+}
+
+#[test]
 fn tab_completes_commands_variables_and_redirections() {
     let (home, tools) = (home(), home());
     std::fs::write(home.path().join("target-file"), "").expect("a file");

@@ -7,7 +7,7 @@ use ponsh_complete::json::{self, Value};
 use ponsh_complete::matcher::{self, Fit};
 use ponsh_complete::menu::{Menu, MenuStyles, drawn_width};
 use ponsh_complete::parse::{Role, Tilde, parse, quote};
-use ponsh_complete::{Candidate, End, common_prefix};
+use ponsh_complete::{Candidate, Completion, End, Quoting, common_prefix};
 use proptest::prelude::*;
 
 const BREAKS: &str = " \t\n\"'><=;|&(:";
@@ -111,6 +111,35 @@ fn candidates_fit_in_order_of_closeness() {
         common_prefix(["\u{3042}\u{3044}", "\u{3042}\u{3046}"].into_iter()),
         "\u{3042}"
     );
+}
+
+#[test]
+fn a_reference_that_starts_a_word_is_told_apart() {
+    let reference = |text: &str| {
+        let line = parse(text);
+        (line.current, line.reference)
+    };
+    assert_eq!(reference("ls $HOME/do"), ("$HOME/do".to_owned(), 5));
+    assert_eq!(reference("ls ${HOME}/do"), ("${HOME}/do".to_owned(), 7));
+    assert_eq!(reference("ls \"$HOME/do"), ("$HOME/do".to_owned(), 5));
+    assert_eq!(reference("cat <$HOME/do"), ("$HOME/do".to_owned(), 5));
+    // Not a reference to a variable, or not at the start.
+    assert_eq!(reference("ls \\$HOME/do").1, 0);
+    assert_eq!(reference("ls '$HOME'/do").1, 0);
+    assert_eq!(reference("ls x$HOME/do").1, 0);
+    assert_eq!(reference("ls ${HOME:-x}/do").1, 0);
+    assert_eq!(reference("ls $(pwd)/do").1, 0);
+    assert_eq!(reference("ls $/do").1, 0);
+    let written = |value: &str, length: usize| {
+        let completion = Completion {
+            quoting: Quoting::ShellAfterReference(length),
+            ..Completion::default()
+        };
+        completion.written(value)
+    };
+    assert_eq!(written("$HOME/my dir/$x", 5), "$HOME/my\\ dir/\\$x");
+    // A length that is not one of the value quotes all of it.
+    assert_eq!(written("$H", 5), "\\$H");
 }
 
 #[test]

@@ -31,6 +31,9 @@ pub struct Line {
     pub start: usize,
     /// What kind of word it is.
     pub role: Role,
+    /// How much of [`Line::current`] is a reference to a variable that the word starts
+    /// with, such as `$HOME` or `${HOME}`; zero if it starts with none.
+    pub reference: usize,
 }
 
 /// The words after which a command starts.
@@ -66,10 +69,13 @@ struct Scanner<'a> {
 
 /// A word that was read: where it starts, what it says without its quoting, and where
 /// the name of a variable that it ends with starts.
+#[derive(Default)]
 struct Word {
     start: usize,
     text: String,
     variable: Option<usize>,
+    /// How much of the text is a reference to a variable that the word starts with.
+    reference: usize,
 }
 
 impl Scanner<'_> {
@@ -115,6 +121,8 @@ impl Scanner<'_> {
     /// as the line.
     fn dollar(&mut self, word: &mut Word) -> bool {
         let dollar = self.at;
+        let leading = word.text.is_empty();
+        let mut named = false;
         self.at += 1;
         match self.peek(0) {
             Some(b'(') => {
@@ -128,7 +136,10 @@ impl Scanner<'_> {
             Some(b'{') => {
                 self.at += 1;
                 let name = self.at;
-                if !self.skip_to_close(b'{', b'}') {
+                if self.skip_to_close(b'{', b'}') {
+                    let inside = &self.bytes[name..self.at - 1];
+                    named = !inside.is_empty() && inside.iter().all(|&byte| is_name_byte(byte));
+                } else {
                     let named = self.bytes[name..].iter().all(|&byte| is_name_byte(byte));
                     word.variable = named.then_some(name);
                 }
@@ -139,9 +150,13 @@ impl Scanner<'_> {
                     self.at += 1;
                 }
                 word.variable = (self.at == self.bytes.len()).then_some(name);
+                named = self.at > name;
             }
         }
         word.text.push_str(&self.text[dollar..self.at]);
+        if leading && named {
+            word.reference = word.text.len();
+        }
         false
     }
 
@@ -152,6 +167,7 @@ impl Scanner<'_> {
             start: self.at,
             text: String::new(),
             variable: None,
+            reference: 0,
         };
         while let Some(byte) = self.peek(0) {
             match byte {
@@ -283,10 +299,9 @@ pub fn parse(before: &str) -> Line {
             }
         }
     }
-    let word = last.unwrap_or(Word {
+    let word = last.unwrap_or_else(|| Word {
         start: before.len(),
-        text: String::new(),
-        variable: None,
+        ..Word::default()
     });
     let command_start = scanner.command_start.min(word.start);
     let words_start = scanner.first.unwrap_or(word.start);
@@ -298,6 +313,7 @@ pub fn parse(before: &str) -> Line {
             current: before[name..].to_owned(),
             start: name,
             role: Role::Variable,
+            reference: 0,
         };
     }
     let typed = &before[word.start..];
@@ -315,6 +331,7 @@ pub fn parse(before: &str) -> Line {
             current: word.text[name_length..].to_owned(),
             start: word.start + value,
             role: Role::Redirect,
+            reference: 0,
         };
     } else {
         Role::Command
@@ -323,6 +340,7 @@ pub fn parse(before: &str) -> Line {
         command_start,
         words_start,
         words: scanner.words,
+        reference: word.reference,
         current: word.text,
         start: word.start,
         role,

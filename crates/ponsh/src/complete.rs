@@ -32,6 +32,39 @@ enum Wanted {
     Directories,
 }
 
+/// A word that is completed, as far as it is typed.
+#[derive(Debug, Clone, Copy)]
+struct Typed<'a> {
+    /// The word without its quoting.
+    text: &'a str,
+    /// Where in the line the text starts that a candidate takes the place of.
+    start: usize,
+    /// How much of the text is a reference to a variable that the word starts with.
+    reference: usize,
+}
+
+impl<'a> Typed<'a> {
+    fn of(line: &'a parse::Line) -> Self {
+        Typed {
+            text: &line.current,
+            start: line.start,
+            reference: line.reference,
+        }
+    }
+
+    /// The value of the variable that the word starts with a reference to, if a path
+    /// follows the reference and the variable holds something.
+    fn referred(self, shell: &Shell) -> Option<String> {
+        let (reference, rest) = self.text.split_at_checked(self.reference)?;
+        let name = reference.strip_prefix('$')?;
+        let braced = name
+            .strip_prefix('{')
+            .and_then(|name| name.strip_suffix('}'));
+        let value = text_of(shell, braced.unwrap_or(name))?;
+        (rest.starts_with('/') && !value.is_empty()).then_some(value)
+    }
+}
+
 /// Where the words for a command are looked for, in turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum From {
@@ -186,11 +219,21 @@ impl Completer {
         }
     }
 
-    /// The files that `current` can become.
-    fn files(&mut self, shell: &Shell, current: &str, start: usize, wanted: Wanted) -> Completion {
+    /// The files that `word` can become. A variable that it starts with a reference to is
+    /// looked into, and stays a reference in what is written.
+    fn files(&mut self, shell: &Shell, word: Typed, wanted: Wanted) -> Completion {
+        let Typed {
+            text: current,
+            start,
+            reference,
+        } = word;
         let cut = current.rfind('/').map_or(0, |slash| slash + 1);
         let (typed, prefix) = current.split_at(cut);
-        let directory = Self::directory(shell, typed);
+        let referred = word.referred(shell);
+        let directory = match &referred {
+            Some(value) => PathBuf::from(format!("{value}{}", &typed[reference..])),
+            None => Self::directory(shell, typed),
+        };
         let mut names: Vec<String> = std::fs::read_dir(&directory)
             .into_iter()
             .flatten()
@@ -207,7 +250,9 @@ impl Completer {
             candidates.filter(|candidate| wanted == Wanted::Any || candidate.end == End::Open);
         Completion {
             start,
-            quoting: if typed.starts_with('~') {
+            quoting: if referred.is_some() {
+                Quoting::ShellAfterReference(reference)
+            } else if typed.starts_with('~') {
                 Quoting::ShellAfterTilde
             } else {
                 Quoting::Shell
@@ -233,9 +278,14 @@ impl Completer {
     }
 
     /// The commands that `current` can become.
-    fn commands(&mut self, shell: &mut Shell, current: &str, start: usize) -> Completion {
+    fn commands(&mut self, shell: &mut Shell, word: Typed) -> Completion {
+        let Typed {
+            text: current,
+            start,
+            ..
+        } = word;
         if current.contains('/') {
-            return self.files(shell, current, start, Wanted::Any);
+            return self.files(shell, word, Wanted::Any);
         }
         let names = shell.command_names();
         let fitting = matcher::best(names.iter().map(|(name, _)| name.as_str()), current);
@@ -277,16 +327,15 @@ impl Completer {
     }
 
     /// What the shell knows itself about the arguments of the command `name`.
-    fn of_shell(
-        &mut self,
-        shell: &mut Shell,
-        name: &str,
-        current: &str,
-        start: usize,
-    ) -> Option<Completion> {
+    fn of_shell(&mut self, shell: &mut Shell, name: &str, word: Typed) -> Option<Completion> {
+        let Typed {
+            text: current,
+            start,
+            ..
+        } = word;
         Some(match name {
-            "cd" | "pushd" | "rmdir" => self.files(shell, current, start, Wanted::Directories),
-            "." | "source" => self.files(shell, current, start, Wanted::Any),
+            "cd" | "pushd" | "rmdir" => self.files(shell, word, Wanted::Directories),
+            "." | "source" => self.files(shell, word, Wanted::Any),
             "fg" | "bg" | "disown" | "wait" => {
                 let jobs = shell.job_names().into_iter();
                 let jobs: Vec<(String, String)> = jobs
@@ -311,7 +360,7 @@ impl Completer {
                 let aliases: Vec<(String, String)> = aliases.collect();
                 Self::names(&aliases, current, start, "alias")
             }
-            "type" | "which" | "hash" => self.commands(shell, current, start),
+            "type" | "which" | "hash" => self.commands(shell, word),
             _ => return None,
         })
     }
@@ -375,11 +424,14 @@ impl Completer {
         let made = shell.complete_programmed(command)?;
         let behavior = made.behavior;
         if made.replies.is_empty() {
-            let offset = line.start.saturating_sub(line.words_start);
+            let word = Typed {
+                start: line.start.saturating_sub(line.words_start),
+                ..Typed::of(line)
+            };
             return Some(if behavior.default || behavior.bashdefault {
-                self.files(shell, &line.current, offset, Wanted::Any)
+                self.files(shell, word, Wanted::Any)
             } else if behavior.dirnames {
-                self.files(shell, &line.current, offset, Wanted::Directories)
+                self.files(shell, word, Wanted::Directories)
             } else {
                 Completion::default()
             });
@@ -440,8 +492,11 @@ impl Completer {
             completion.start += cut;
             return Some(completion);
         }
+        let word = Typed::of(line);
         let origin = shell.completion_origin(name);
         let sources: &[From] = match (shell.completion_source(name), origin) {
+            // Only the shell can look into a variable.
+            _ if word.referred(shell).is_some() => &[From::Shell, From::Files],
             (Some(Source::Carapace), _) => &[From::Carapace, From::Files],
             (Some(Source::Bash), _) | (None, Some(Origin::User)) => {
                 &[From::Programmed, From::Files]
@@ -451,7 +506,7 @@ impl Completer {
         };
         for source in sources {
             let found = match source {
-                From::Shell => self.of_shell(shell, name, &line.current, line.start),
+                From::Shell => self.of_shell(shell, name, word),
                 From::Carapace => self.of_carapace(shell, &line.words, &line.current, line.start),
                 From::Programmed => {
                     let found = self.of_programmed(shell, &text[line.words_start..], line);
@@ -460,7 +515,7 @@ impl Completer {
                         completion
                     })
                 }
-                From::Files => Some(self.files(shell, &line.current, line.start, Wanted::Any)),
+                From::Files => Some(self.files(shell, word, Wanted::Any)),
             };
             // Whoever knows the command has the last word on it, even if that is none.
             if found.is_some() {
@@ -475,9 +530,9 @@ impl Completer {
         let line = parse::parse(text);
         match line.role {
             Role::Variable => Some(Self::variables(shell, &line.current, line.start)),
-            Role::Redirect => Some(self.files(shell, &line.current, line.start, Wanted::Any)),
+            Role::Redirect => Some(self.files(shell, Typed::of(&line), Wanted::Any)),
             Role::Command if line.current.is_empty() && depth == 0 => None,
-            Role::Command => Some(self.commands(shell, &line.current, line.start)),
+            Role::Command => Some(self.commands(shell, Typed::of(&line))),
             Role::Argument => {
                 // An alias is completed as the command it stands for.
                 let name = &line.words[0];
