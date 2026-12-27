@@ -456,7 +456,7 @@ zsh の補完関数は動かさない。その代わり、次の層で同等の�
 - pty ハーネスは同じシナリオを zsh (実際の設定) と ponsh の両方に流す。「起動直後に打った `echo ok`」は zsh-defer の遅延分も含めて測れるので、公平な比較になる。
 - 時間の計測は揺れるので、CI の合否は命令数と fork 回数とシステムコール数で判定する。例: 「`x=$(echo a)` は fork 0 回」「起動時のシステムコールは N 回以下」をテストとして書く。
 - 結果は JSON で `bench/results/` に残し、コミット間で比較する。
-- リリースビルドは `lto = "fat"`、`codegen-units = 1`、`panic = "abort"`。PGO は `bench/build-pgo.sh` で別にビルドする。アロケータは標準のまま (10.7)。
+- リリースビルドは `lto = "fat"`、`codegen-units = 1`、`panic = "abort"`。PGO は `make pgo` (中身は `bench/build-pgo.sh`) で別にビルドし、`make install-pgo` で `~/.local/bin/ponsh` に入れる (`PREFIX` で変えられる。`make` と `make install` は通常のリリースビルド)。アロケータは標準のまま (10.7)。
 
 ## 9. テストと形式手法
 
