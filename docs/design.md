@@ -56,7 +56,7 @@ zsh の現行環境 (`~/dotfiles`) で使っている機能を維持したまま
 
 hyperfine 2.0 は実行命令数も記録するので、CI での回帰判定にそのまま使える。
 
-Lean は elan で入れてある (`formal/lean-toolchain` の版が使われる)。dash も入っていないが、比較対象としては任意とする (入っていれば速度の参照点として表に加える)。
+Lean は elan で入れてある (`formal/lean-toolchain` の版が使われる)。dash は比較対象としては任意で、入っていれば速度の参照点として表に加わる (10.7 の最後)。
 
 ## 2. 目標と非目標
 
@@ -654,6 +654,24 @@ starship の組み込み以外で、10.6 の計測で差が大きかったとこ
 この過程で bash との差を直した: readonly への一時的な代入が失敗しても export されていた、配列が要素 0 の値で export されていた、`local` が隠した変数の export 属性を引き継がなかった、`cd` が `OLDPWD` を export しなかった、閉じていた fd へのリダイレクトを戻すと開いたままになっていた、一時的な代入の途中で失敗するとそれまでの分が残っていた。
 
 fork の回数は `crates/ponsh/tests/processes.rs` が strace で数える。出力は fork しても同じなので、速い経路が使われなくなったことはこのテストでしかわからない。
+
+dash を入れてからの計測 (`bench/results/m7-dash-2026-12-28/`、スクリプトとシステムコールだけ)。dash は機能が少ないぶん速い、最小のシェルの参照点になる。
+
+| 対象 (ms) | dash | ponsh | ponsh (PGO) |
+|---|---|---|---|
+| startup | 0.54 | 1.03 | 0.94 |
+| command-substitution | 417 | 2.8 | 2.0 |
+| external-command | 771 | 749 | 741 |
+| path-lookup | 875 | 878 | 879 |
+| pipeline | 352 | 434 | 425 |
+| loop | 273 | 165 | 98 |
+| function-call | 180 | 189 | 135 |
+| string-ops | 481 | 250 | 162 |
+| word-splitting | 163 | 140 | 89 |
+| glob | 291 | 79 | 68 |
+
+- dash に負けているのは起動 (0.5 ms の差。システムコールは dash 48 回、ponsh 120 回) と pipeline (約 20 %)。外部コマンドとパス探索は同じ。
+- `spec/posix/` を dash で流すと 84 件中 5 件が合わない。どれも POSIX が決めていない所で dash と bash が違うもの (readonly への代入や `set -u` の終了コードが 2、`echo` がバックスラッシュを解釈する) で、ponsh は bash に合わせている。
 
 残っているもの:
 
