@@ -295,8 +295,13 @@ impl Shell {
         ControlFlow::Continue(())
     }
 
-    /// Whether `line` goes into the history: a function asked about it can keep it out.
+    /// Whether `line` goes into the history: `HISTCONTROL` can keep it out, and so can a
+    /// function that is asked about it. This is asked before the line runs, so that a line
+    /// that changes the variable is judged by what the variable was.
     pub fn wants_in_history(&mut self, line: &str) -> bool {
+        if self.hides_from_history(line) {
+            return false;
+        }
         let asked = self.hooks_from_outside(Hook::AddHistory, &[line.as_bytes().to_vec()]);
         matches!(asked, ControlFlow::Continue(0))
     }

@@ -42,9 +42,14 @@ pub(super) fn history(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         Some(b"-s") => {
             // Without a time the command would be the oldest of all in the next shell.
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let command = words(&operands[1..]).join(" ");
+            // What a typed line would be kept out for keeps this command out as well.
+            if shell.hides_from_history(&command) {
+                return Ok(0);
+            }
             let entry = Entry {
                 started: now.map_or(0, |now| i64::try_from(now.as_secs()).unwrap_or(i64::MAX)),
-                ..Entry::new(words(&operands[1..]).join(" "))
+                ..Entry::new(command)
             };
             let added = shell.history().and_then(|history| history.add(entry));
             Ok(i32::from(added.is_err()))

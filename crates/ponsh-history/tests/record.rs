@@ -115,7 +115,9 @@ fn a_repeated_command_is_kept_once_at_its_latest_place() {
     assert_eq!(history.search_backward("", 2), Some(1));
     assert_eq!(history.search_forward("b", 0), Some(2));
     assert_eq!(history.search_forward("b", 2), None);
-    history.set_limit(2);
+    let mut keeping = ponsh_history::Keeping::default();
+    keeping.limit = 2;
+    history.set_keeping(keeping);
     assert_eq!(history.len(), 2);
 }
 

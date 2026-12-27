@@ -6,11 +6,11 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ponsh_history::{Entry, History};
+use ponsh_history::{Duplicates, Entry, History, Keeping};
 use ponsh_syntax::ast::{Arg, CommandKind};
 
 use crate::shell::{Flow, Shell};
-use crate::util::{lossy, os_str};
+use crate::util::{lossy, os_str, parse_int};
 
 /// What a name stands for where a command is expected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +25,22 @@ pub enum CommandWord {
     Builtin,
     /// A program.
     Program,
+}
+
+/// What becomes of a line that starts with a blank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlankLines {
+    /// It goes into the history like any other.
+    Take,
+    /// It is kept out of the history.
+    Skip,
+}
+
+/// What the variables of the shell say about its history.
+#[derive(Debug, Clone, Copy)]
+struct HistoryRules {
+    keeping: Keeping,
+    blank_lines: BlankLines,
 }
 
 /// The prompt of a shell whose `PS1` is not set.
@@ -252,7 +268,7 @@ impl Shell {
             // Two shells started in the same second still differ by their process.
             let session = (since_epoch.as_secs() << 22) ^ u64::from(self.pid.unsigned_abs());
             let opened = match self.history_path() {
-                Some(path) => History::open(path, session),
+                Some(path) => History::open_with(path, session, self.history_rules().keeping),
                 None => Ok(History::in_memory()),
             };
             match opened {
@@ -265,7 +281,55 @@ impl Shell {
                 }
             }
         }
-        Ok(self.history.get_or_insert_with(History::in_memory))
+        // The variables may have changed since the history was last used.
+        let keeping = self.history_rules().keeping;
+        let history = self.history.get_or_insert_with(History::in_memory);
+        history.set_keeping(keeping);
+        Ok(history)
+    }
+
+    /// What the variables say about the history. `HISTSIZE` is how many commands are
+    /// remembered: all of them if it is negative, and as many as the shell sees fit if it is
+    /// not set or no number. `HISTCONTROL` names, between colons, what is left out:
+    /// `ignorespace` a line that starts with a blank, `ignoredups` a command that is the
+    /// same as the one before it, `ignoreboth` both, and `erasedups` every earlier run of a
+    /// command. Not set, it is `ignorespace:erasedups`.
+    /// Whether `HISTCONTROL` keeps `line` out of the history, as it stands now: a line
+    /// that starts with a blank, where the variable says so.
+    pub(crate) fn hides_from_history(&self, line: &str) -> bool {
+        line.starts_with([' ', '\t']) && self.history_rules().blank_lines == BlankLines::Skip
+    }
+
+    fn history_rules(&self) -> HistoryRules {
+        let mut keeping = Keeping::default();
+        let size = self.variable("HISTSIZE");
+        if let Some(size) = size.as_deref().and_then(parse_int) {
+            keeping.limit = usize::try_from(size).unwrap_or(usize::MAX);
+        }
+        let Some(control) = self.variable("HISTCONTROL") else {
+            return HistoryRules {
+                keeping,
+                blank_lines: BlankLines::Skip,
+            };
+        };
+        let mut blank_lines = BlankLines::Take;
+        keeping.duplicates = Duplicates::Keep;
+        for word in control.split(|&byte| byte == b':') {
+            if matches!(word, b"ignorespace" | b"ignoreboth") {
+                blank_lines = BlankLines::Skip;
+            }
+            match word {
+                b"erasedups" => keeping.duplicates = Duplicates::Erase,
+                b"ignoredups" | b"ignoreboth" if keeping.duplicates == Duplicates::Keep => {
+                    keeping.duplicates = Duplicates::Adjacent;
+                }
+                _ => {}
+            }
+        }
+        HistoryRules {
+            keeping,
+            blank_lines,
+        }
     }
 
     /// The history, if it has been read.
@@ -275,7 +339,8 @@ impl Shell {
     }
 
     /// Adds the command line `command`, which started at `started` and has just ended, to
-    /// the history. A line that starts with a blank is left out.
+    /// the history. Whether it belongs there is asked before it runs: see
+    /// [`Shell::wants_in_history`].
     ///
     /// # Errors
     ///
@@ -292,7 +357,7 @@ impl Shell {
         let mut written = Ok(());
         for command in commands {
             let command = command.trim_end();
-            if command.is_empty() || command.starts_with([' ', '\t']) {
+            if command.is_empty() {
                 continue;
             }
             let entry = Entry {

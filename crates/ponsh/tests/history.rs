@@ -164,3 +164,51 @@ fn history_forgets_the_commands_at_a_position() {
     }
     assert_eq!(listed("history | wc -l"), "3\n");
 }
+
+#[test]
+fn the_variables_of_bash_say_what_the_history_keeps() {
+    let run = "for c in a a b a; do history -s $c; done; history";
+    let listed = |script: &str| output(home().path(), &format!("{script}; {run}"));
+    // Left alone, the shell keeps each command once.
+    assert_eq!(listed(":"), "    1  b\n    2  a\n");
+    assert_eq!(
+        listed("HISTCONTROL="),
+        "    1  a\n    2  a\n    3  b\n    4  a\n"
+    );
+    assert_eq!(
+        listed("HISTCONTROL=ignoredups"),
+        "    1  a\n    2  b\n    3  a\n"
+    );
+    assert_eq!(
+        listed("HISTCONTROL=ignoreboth"),
+        "    1  a\n    2  b\n    3  a\n"
+    );
+    assert_eq!(
+        listed("HISTCONTROL=ignorespace:erasedups"),
+        "    1  b\n    2  a\n"
+    );
+    assert_eq!(listed("HISTCONTROL=; HISTSIZE=2"), "    1  b\n    2  a\n");
+    assert_eq!(
+        listed("HISTCONTROL=; HISTSIZE=-1"),
+        "    1  a\n    2  a\n    3  b\n    4  a\n"
+    );
+    assert_eq!(listed("HISTSIZE=0"), "");
+    // A command that starts with a blank is kept out where a typed line would be.
+    let blank = "history -s ' hidden'; history | wc -l";
+    assert_eq!(output(home().path(), blank), "0\n");
+    assert_eq!(
+        output(home().path(), &format!("HISTCONTROL=; {blank}")),
+        "1\n"
+    );
+    // The next shell reads the file as its own variables say.
+    let home = home();
+    output(home.path(), &format!("HISTCONTROL=; {run}"));
+    assert_eq!(output(home.path(), "history"), "    1  b\n    2  a\n");
+    assert_eq!(output(home.path(), "HISTCONTROL=; history | wc -l"), "4\n");
+    assert_eq!(output(home.path(), "HISTSIZE=1; history"), "    1  a\n");
+    // A limit that changes while the shell runs is followed.
+    assert_eq!(
+        output(home.path(), "history | wc -l; HISTSIZE=1; history"),
+        "2\n    1  a\n"
+    );
+}

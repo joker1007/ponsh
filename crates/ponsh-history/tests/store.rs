@@ -1,6 +1,6 @@
 //! Checks that the history file can be written anew while shells go on appending to it.
 
-use ponsh_history::{Entry, Found, History, Store};
+use ponsh_history::{Duplicates, Entry, Found, History, Keeping, Store};
 
 fn commands(history: &History) -> Vec<&str> {
     history
@@ -201,4 +201,84 @@ fn a_history_without_a_file_forgets_in_memory() {
         .expect("nothing is written");
     memory.delete(0..1).expect("nothing is written");
     assert!(memory.is_empty());
+}
+
+/// The commands that a history which keeps duplicates as `duplicates` says has, after
+/// these were run, and what the next shell reads of them.
+fn kept(duplicates: Duplicates) -> (Vec<String>, Vec<String>) {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut keeping = Keeping::default();
+    keeping.duplicates = duplicates;
+    let mut history = History::open_with(&path, 1, keeping).expect("the history opens");
+    for (started, command) in (1..).zip(["a", "a", "b", "a", "c", "c"]) {
+        history
+            .add(at(started, command))
+            .expect("the entry is written");
+    }
+    let owned = |history: &History| commands(history).into_iter().map(String::from).collect();
+    let reopened = History::open_with(&path, 2, keeping).expect("the history opens");
+    (owned(&history), owned(&reopened))
+}
+
+#[test]
+fn duplicates_are_kept_as_the_history_is_told() {
+    let all = ["a", "a", "b", "a", "c", "c"].map(String::from).to_vec();
+    assert_eq!(kept(Duplicates::Keep), (all.clone(), all));
+    let apart = ["a", "b", "a", "c"].map(String::from).to_vec();
+    assert_eq!(kept(Duplicates::Adjacent), (apart.clone(), apart));
+    let once = ["b", "a", "c"].map(String::from).to_vec();
+    assert_eq!(kept(Duplicates::Erase), (once.clone(), once));
+}
+
+#[test]
+fn of_commands_in_a_row_the_last_run_is_kept() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut keeping = Keeping::default();
+    keeping.duplicates = Duplicates::Adjacent;
+    let mut history = History::open_with(&path, 1, keeping).expect("the history opens");
+    history.add(at(1, "a")).expect("the entry is written");
+    history.add(at(2, "a")).expect("the entry is written");
+    assert_eq!(history.entries()[0].started, 2);
+    let reopened = History::open_with(&path, 2, keeping).expect("the history opens");
+    assert_eq!(reopened.entries()[0].started, 2);
+}
+
+#[test]
+fn the_limit_can_change_while_the_history_is_used() {
+    let mut history = History::in_memory();
+    for command in ["a", "b", "c"] {
+        history
+            .add(Entry::new(command))
+            .expect("nothing is written");
+    }
+    let mut keeping = Keeping::default();
+    keeping.limit = 2;
+    keeping.duplicates = Duplicates::Keep;
+    history.set_keeping(keeping);
+    assert_eq!(commands(&history), ["b", "c"]);
+    history.add(Entry::new("c")).expect("nothing is written");
+    assert_eq!(commands(&history), ["c", "c"]);
+    // Every earlier run goes when runs are to be erased, not only the last of them.
+    keeping.limit = 9;
+    keeping.duplicates = Duplicates::Erase;
+    history.set_keeping(keeping);
+    history.add(Entry::new("b")).expect("nothing is written");
+    history.add(Entry::new("c")).expect("nothing is written");
+    assert_eq!(commands(&history), ["b", "c"]);
+}
+
+#[test]
+fn a_history_that_keeps_nothing_writes_nothing() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut keeping = Keeping::default();
+    keeping.limit = 0;
+    let mut history = History::open_with(&path, 1, keeping).expect("the history opens");
+    history
+        .add(Entry::new("secret"))
+        .expect("nothing is written");
+    assert!(history.is_empty());
+    assert!(!path.exists());
 }

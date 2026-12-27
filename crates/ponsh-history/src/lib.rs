@@ -20,13 +20,45 @@ pub use store::{Found, Store};
 /// How many commands a history keeps unless told otherwise.
 const DEFAULT_LIMIT: usize = 100_000;
 
-/// The commands a shell remembers, oldest first, each command once.
+/// What becomes of a command that the history has already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Duplicates {
+    /// Every run of a command is kept.
+    Keep,
+    /// A command that is the same as the one before it takes its place.
+    Adjacent,
+    /// A command takes the place of every earlier run of it.
+    #[default]
+    Erase,
+}
+
+/// How a history keeps its commands. [`Keeping::default`] is how one does that is not told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Keeping {
+    /// How many commands are kept; the oldest go first.
+    pub limit: usize,
+    /// What becomes of a command that is there already.
+    pub duplicates: Duplicates,
+}
+
+impl Default for Keeping {
+    fn default() -> Self {
+        Keeping {
+            limit: DEFAULT_LIMIT,
+            duplicates: Duplicates::default(),
+        }
+    }
+}
+
+/// The commands a shell remembers, oldest first.
 #[derive(Debug)]
 pub struct History {
     entries: Vec<Entry>,
     store: Option<Store>,
     session: u64,
-    limit: usize,
+    keeping: Keeping,
 }
 
 impl History {
@@ -37,7 +69,7 @@ impl History {
             entries: Vec::new(),
             store: None,
             session: 0,
-            limit: DEFAULT_LIMIT,
+            keeping: Keeping::default(),
         }
     }
 
@@ -48,13 +80,23 @@ impl History {
     ///
     /// Returns the error of reading the file.
     pub fn open(path: impl Into<PathBuf>, session: u64) -> io::Result<Self> {
+        Self::open_with(path, session, Keeping::default())
+    }
+
+    /// The history in the file at `path`, for the shell session `session`, with the
+    /// commands of the file kept as `keeping` says.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading the file.
+    pub fn open_with(path: impl Into<PathBuf>, session: u64, keeping: Keeping) -> io::Result<Self> {
         let mut store = Store::new(path);
         let entries = store.read_new()?;
         let mut history = History {
             entries: Vec::new(),
             store: Some(store),
             session,
-            limit: DEFAULT_LIMIT,
+            keeping,
         };
         history.load(entries);
         Ok(history)
@@ -78,9 +120,10 @@ impl History {
         self.entries.is_empty()
     }
 
-    /// Sets how many commands are kept; the oldest go first.
-    pub fn set_limit(&mut self, limit: usize) {
-        self.limit = limit;
+    /// Sets how commands are kept from now on. Duplicates that are there already stay until
+    /// the file is read anew.
+    pub fn set_keeping(&mut self, keeping: Keeping) {
+        self.keeping = keeping;
         self.trim();
     }
 
@@ -91,9 +134,10 @@ impl History {
     /// Returns the error of writing the file; the command is remembered all the same.
     pub fn add(&mut self, mut entry: Entry) -> io::Result<()> {
         entry.session = self.session;
+        // A history that is to keep nothing keeps nothing in its file either.
         let written = match &self.store {
-            Some(store) => store.append(&entry),
-            None => Ok(()),
+            Some(store) if self.keeping.limit > 0 => store.append(&entry),
+            _ => Ok(()),
         };
         self.remember(entry);
         written
@@ -125,7 +169,21 @@ impl History {
     fn load(&mut self, mut entries: Vec<Entry>) {
         // Imported commands are at the end of the file and older than what is before them.
         entries.sort_by_key(|entry| entry.started);
-        self.entries = keep_last_of_each(entries);
+        self.entries = match self.keeping.duplicates {
+            Duplicates::Keep => entries,
+            Duplicates::Adjacent => {
+                // Of commands in a row that are the same, the last one stays.
+                entries.dedup_by(|later, earlier| {
+                    let same = later.command == earlier.command;
+                    if same {
+                        std::mem::swap(later, earlier);
+                    }
+                    same
+                });
+                entries
+            }
+            Duplicates::Erase => keep_last_of_each(entries),
+        };
         self.trim();
     }
 
@@ -209,9 +267,7 @@ impl History {
         // Imported commands are older than what this shell has seen: they go in by time.
         let mut all = std::mem::take(&mut self.entries);
         all.extend(fresh);
-        all.sort_by_key(|entry| entry.started);
-        self.entries = keep_last_of_each(all);
-        self.trim();
+        self.load(all);
         Ok(added)
     }
 
@@ -274,19 +330,21 @@ impl History {
     }
 
     fn remember(&mut self, entry: Entry) {
-        if let Some(same) = self
-            .entries
-            .iter()
-            .rposition(|other| other.command == entry.command)
-        {
-            self.entries.remove(same);
+        let same = |other: &Entry| other.command == entry.command;
+        match self.keeping.duplicates {
+            Duplicates::Keep => {}
+            Duplicates::Adjacent => {
+                self.entries.pop_if(|last| same(last));
+            }
+            // Every earlier run: there are several after a time in which all were kept.
+            Duplicates::Erase => self.entries.retain(|other| !same(other)),
         }
         self.entries.push(entry);
         self.trim();
     }
 
     fn trim(&mut self) {
-        let excess = self.entries.len().saturating_sub(self.limit);
+        let excess = self.entries.len().saturating_sub(self.keeping.limit);
         self.entries.drain(..excess);
     }
 }

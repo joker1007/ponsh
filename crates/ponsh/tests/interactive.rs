@@ -300,6 +300,22 @@ fn suspend_needs_job_control() {
 }
 
 #[test]
+fn a_line_that_starts_with_a_blank_is_kept_out_unless_the_variable_says_otherwise() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.run(" echo hidden", "hidden");
+    terminal.run("echo first", "first");
+    terminal.run("history", "    1  echo first");
+    terminal.send("HISTCONTROL=ignoredups\r");
+    terminal.expect(PROMPT);
+    terminal.run(" echo shown", "shown");
+    terminal.run(
+        "history",
+        "    1  echo first\r\n    2  history\r\n    3  HISTCONTROL=ignoredups\r\n    4   echo shown",
+    );
+}
+
+#[test]
 fn what_fc_runs_is_remembered_in_its_place() {
     let home = home();
     let mut terminal = Terminal::start(home.path());
