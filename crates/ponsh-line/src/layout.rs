@@ -48,6 +48,27 @@ impl Position {
     }
 }
 
+/// The prompts around the line that is typed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Prompts {
+    /// The prompt before the line. It may take several rows.
+    pub left: String,
+    /// The prompt at the right end of the row the line starts in. It is shown while the
+    /// line leaves room for it; empty if there is none.
+    pub right: String,
+}
+
+impl Prompts {
+    /// Only a prompt before the line.
+    #[must_use]
+    pub fn left(left: String) -> Self {
+        Prompts {
+            left,
+            right: String::new(),
+        }
+    }
+}
+
 /// A prompt, split into what is sent to the terminal and what takes room on it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Prompt {
@@ -58,6 +79,12 @@ pub struct Prompt {
 }
 
 impl Prompt {
+    /// How many columns the prompt takes, if it stays in one row.
+    #[must_use]
+    pub fn width(&self) -> Option<usize> {
+        (!self.shown.contains('\n')).then(|| self.shown.chars().map(width).sum())
+    }
+
     /// Splits `prompt`. Control sequences take no room, and neither does what stands
     /// between the bytes 1 and 2, with which a prompt marks such text itself.
     #[must_use]

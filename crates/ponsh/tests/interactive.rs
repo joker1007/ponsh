@@ -679,6 +679,120 @@ fn a_function_takes_the_place_of_a_widget_of_the_editor() {
     terminal.expect(PROMPT);
 }
 
+/// A stand-in for starship. It draws a prompt of three parts and a prompt at the right, with
+/// the marks between the parts that the configuration it is given asks for, and takes its
+/// time. The second part counts the prompts drawn, as a part does that changes without
+/// the shell knowing why.
+const STARSHIP: &str = r#"#!/bin/sh
+sleep 0.2
+status=0
+right=no
+for argument in "$@"; do
+    case $argument in
+    --right) right=yes ;;
+    --status=*) status=${argument#--status=} ;;
+    esac
+done
+separator=
+if grep -q '$directory.u001f$git_branch.u001f$character' "$STARSHIP_CONFIG"; then
+    separator=$(printf '\037')
+fi
+if [ "$right" = yes ]; then
+    printf 'R%s' "$status"
+    exit
+fi
+count=$(cat "$HOME/count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$HOME/count"
+mark=ok
+[ "$status" = 0 ] || mark=bad
+printf '%s%s%s%s%s' "${PWD##*/}:" "$separator" "n$count " "$separator" "$mark> "
+"#;
+
+/// A shell whose prompts the stand-in for starship draws.
+fn with_starship(home: &Path) -> Terminal {
+    let tools = home.join("tools");
+    std::fs::create_dir_all(home.join(".config")).expect("the scratch directory is writable");
+    std::fs::create_dir_all(&tools).expect("the scratch directory is writable");
+    std::fs::write(
+        home.join(".config/starship.toml"),
+        "format = '$directory$git_branch$character'\nright_format = '$status'\n",
+    )
+    .expect("the scratch directory is writable");
+    let program = script(&tools, "starship", STARSHIP);
+    let environment = [
+        ("PONSH_PROMPT", program.as_str()),
+        ("PONSH_PROMPT_WAIT", "10"),
+    ];
+    let work = home.join("work");
+    std::fs::create_dir_all(&work).expect("the scratch directory is writable");
+    let mut terminal = Terminal::start_with(home, &environment, "n1 ok> ");
+    terminal.send(" cd work\r");
+    terminal
+}
+
+#[test]
+fn the_parts_of_a_prompt_of_starship_are_shown_before_starship_draws_them() {
+    let home = home();
+    let mut terminal = with_starship(home.path());
+    // A directory that has not been seen: the prompt of before stays until starship has
+    // drawn the new one.
+    terminal.expect("work:n2 ok> ");
+    // Now every part is known, so the prompt is there at once, with the count that was
+    // drawn last. Starship draws the next count, and that takes its place.
+    terminal.send(" true\r");
+    terminal.expect("work:n2 ok> ");
+    terminal.expect("work:n3 ok> ");
+    // The mark of a command that failed has not been drawn before.
+    terminal.send(" false\r");
+    terminal.expect("work:n4 bad> ");
+    terminal.send(" false\r");
+    terminal.expect("work:n4 bad> ");
+    terminal.expect("work:n5 bad> ");
+    terminal.send(" true\r");
+    terminal.expect("work:n5 ok> ");
+    terminal.expect("work:n6 ok> ");
+    // What is typed while starship works is kept.
+    terminal.send(" echo typed:$((2 + 3))\r");
+    terminal.expect("\r\ntyped:5\r\n");
+}
+
+#[test]
+fn a_prompt_of_starship_that_comes_after_the_line_is_still_learned_from() {
+    let home = home();
+    let mut terminal = with_starship(home.path());
+    terminal.expect("work:n2 ok> ");
+    // The second line is typed before starship has drawn the prompt it is typed at. That
+    // prompt, the third, is never shown, but the one after the line starts from it.
+    terminal.send(" true\r sleep 0.5\r");
+    terminal.expect("work:n2 ok> ");
+    terminal.expect("work:n3 ok> ");
+    terminal.expect("work:n4 ok> ");
+}
+
+#[test]
+fn the_prompt_at_the_right_is_shown_while_the_line_leaves_room() {
+    let home = home();
+    let mut terminal = with_starship(home.path());
+    terminal.expect("work:n2 ok> ");
+    // The prompt at the right ends one column before the edge of the terminal, which the
+    // test kit makes 120 columns wide.
+    let columns: usize = 120;
+    let at_the_right = format!("\x1b[K\x1b[{}GR0", columns - 2);
+    terminal.send(" true\r");
+    terminal.expect(&at_the_right);
+    terminal.send(" false\r");
+    terminal.expect(&format!("\x1b[K\x1b[{}GR1", columns - 2));
+    // A line that reaches the prompt at the right takes its place.
+    let long = "x".repeat(columns - 12);
+    terminal.send(&format!(" echo {long}"));
+    terminal.expect(&long);
+    let after = terminal.unseen();
+    assert!(!after.contains("GR1"), "{after:?}");
+    terminal.send("\r");
+    terminal.expect(&format!("\r\n{long}\r\n"));
+}
+
 #[test]
 fn a_prompt_program_that_fails_leaves_the_prompt_of_the_shell() {
     let home = home();

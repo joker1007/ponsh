@@ -2,11 +2,19 @@
 //! prompt that takes long to make does not keep the user from typing: the shell shows the
 //! prompt it had and puts the new one in its place when it arrives.
 //!
-//! The program is [starship](https://starship.rs), started as `starship prompt`.
+//! The program is [starship](https://starship.rs), started as `starship prompt`. Of its
+//! prompts, [`Slotted`] draws what it can before starship has: see there.
+
+mod format;
+mod slots;
+mod toml;
+
+pub use slots::{Awaited, Drawn, Slotted};
 
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::fd::AsRawFd as _;
+use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -37,6 +45,8 @@ pub enum Part {
     Main,
     /// The one before the further lines of a command.
     Continuation,
+    /// The one at the right end of the line that is typed.
+    Right,
 }
 
 /// A prompt that is being made.
@@ -45,18 +55,32 @@ pub struct Pending {
     child: Child,
     output: ChildStdout,
     text: Vec<u8>,
+    /// Whether the program may write nothing, as it does for a prompt that is not set.
+    may_be_empty: bool,
 }
 
-/// Starts `program` to make a prompt.
+/// Starts `program` to make a prompt, with `config` as its configuration if one is given
+/// and with the one of its environment if not.
 ///
 /// # Errors
 ///
 /// Returns the system's error if the program cannot be started.
-pub fn request(program: &OsStr, part: Part, facts: &Facts<'_>) -> io::Result<Pending> {
+pub fn request(
+    program: &OsStr,
+    part: Part,
+    facts: &Facts<'_>,
+    config: Option<&Path>,
+) -> io::Result<Pending> {
     let mut command = Command::new(program);
     command.arg("prompt");
-    if part == Part::Continuation {
-        command.arg("--continuation");
+    match part {
+        Part::Main => {}
+        Part::Continuation => {
+            command.arg("--continuation");
+        }
+        Part::Right => {
+            command.arg("--right");
+        }
     }
     command
         .arg(format!("--status={}", facts.status))
@@ -74,7 +98,11 @@ pub fn request(program: &OsStr, part: Part, facts: &Facts<'_>) -> io::Result<Pen
         .envs(facts.environment.iter().map(|(name, value)| (name, value)))
         // A shell the program does not know gets the prompt without marks around the
         // control sequences, which this shell finds by itself.
-        .env("STARSHIP_SHELL", "ponsh")
+        .env("STARSHIP_SHELL", "ponsh");
+    if let Some(config) = config {
+        command.env("STARSHIP_CONFIG", config);
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -87,6 +115,7 @@ pub fn request(program: &OsStr, part: Part, facts: &Facts<'_>) -> io::Result<Pen
         child,
         output,
         text: Vec::new(),
+        may_be_empty: part == Part::Right,
     })
 }
 
@@ -111,7 +140,7 @@ impl Pending {
                 // The shell may have collected the program with its own children; what it
                 // wrote then has to do.
                 let failed = self.child.wait().is_ok_and(|status| !status.success());
-                if failed || self.text.is_empty() {
+                if failed || (self.text.is_empty() && !self.may_be_empty) {
                     return Err(io::Error::other("the program that draws the prompt failed"));
                 }
                 Ok(Some(String::from_utf8_lossy(&self.text).into_owned()))

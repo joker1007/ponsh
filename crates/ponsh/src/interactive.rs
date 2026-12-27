@@ -16,12 +16,12 @@ use ponsh_history::History;
 use ponsh_interp::Shell;
 use ponsh_line::buffer::Buffer;
 use ponsh_line::keymap::Keymap;
+use ponsh_line::layout::Prompts;
 use ponsh_line::{Context, Custom, Editor, Outcome, Span};
-use ponsh_prompt::Pending;
 
 use crate::complete::Completer;
 use crate::highlight;
-use crate::prompt::Prompter;
+use crate::prompt::{Prompter, Waiting};
 
 /// The longest command line that is drawn with colors.
 const MAX_HIGHLIGHTED: usize = 4096;
@@ -31,8 +31,8 @@ struct Typing<'a> {
     shell: &'a mut Shell,
     prompter: &'a mut Prompter,
     completer: &'a mut Completer,
-    /// A prompt that is still being made.
-    pending: Option<Pending>,
+    /// Prompts that are still being drawn.
+    pending: Option<Waiting>,
     /// Whether the words seen so far name commands and files: the same word is asked
     /// about at every key.
     commands: HashMap<String, bool>,
@@ -162,30 +162,21 @@ impl Context for Typing<'_> {
         custom
     }
 
-    fn prompt(&mut self) -> Option<String> {
-        let (prompt, pending) = self.prompter.next(self.shell, |_| {});
+    fn prompt(&mut self) -> Option<Prompts> {
+        let (prompts, pending) = self.prompter.next(self.shell, |_| {});
         self.pending = pending;
-        Some(prompt)
+        Some(prompts)
     }
 
     fn watch(&self) -> Option<ponsh_sys::Fd> {
-        self.pending.as_ref().map(Pending::fd)
+        self.pending.as_ref().and_then(Waiting::fd)
     }
 
-    fn ready(&mut self) -> Option<String> {
-        let arrived = self.pending.as_mut()?.read();
-        match arrived {
-            Ok(None) => None,
-            Ok(Some(prompt)) => {
-                self.pending = None;
-                self.prompter.arrived(&prompt);
-                Some(prompt)
-            }
-            Err(error) => {
-                self.pending = None;
-                Some(self.prompter.failed(self.shell, &error))
-            }
-        }
+    fn ready(&mut self) -> Option<Prompts> {
+        let waiting = self.pending.take()?;
+        let (pending, prompts) = self.prompter.arrived(self.shell, waiting);
+        self.pending = pending;
+        prompts
     }
 
     fn has_widget(&self, name: &str) -> bool {
@@ -287,7 +278,7 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
         }
         // The history is read, the first time, and what other shells added to it is taken
         // in, while the prompt is being drawn.
-        let (prompt, pending) = prompter.next(shell, |shell| {
+        let (prompts, pending) = prompter.next(shell, |shell| {
             if let Err(error) = shell.history().and_then(History::sync) {
                 warn("cannot read the history", &error);
             }
@@ -300,7 +291,10 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
             commands: HashMap::new(),
             files: HashMap::new(),
         };
-        let line = match editor.read_line(&prompt, &mut typing) {
+        let read = editor.read_line(&prompts, &mut typing);
+        let unfinished = typing.pending.take();
+        prompter.keep(unfinished);
+        let line = match read {
             Ok(Outcome::Line(line)) => line,
             Ok(Outcome::Interrupted) => {
                 shell.set_status(130);

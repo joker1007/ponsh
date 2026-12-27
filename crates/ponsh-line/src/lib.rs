@@ -23,7 +23,7 @@ use ponsh_sys::{Fd, TerminalModes};
 
 use buffer::Buffer;
 use keymap::{Binding, Keymap, Lookup};
-use layout::{Position, Prompt};
+use layout::{Position, Prompt, Prompts};
 
 /// A stretch of the text that is drawn in a style of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,7 +125,7 @@ pub trait Context {
     }
 
     /// The prompt, made anew, for a widget that asks for that.
-    fn prompt(&mut self) -> Option<String> {
+    fn prompt(&mut self) -> Option<Prompts> {
         None
     }
 
@@ -135,9 +135,9 @@ pub trait Context {
         None
     }
 
-    /// Reads what [`Context::watch`] waited for. Returns the prompt to show from now on, if
-    /// it has arrived.
-    fn ready(&mut self) -> Option<String> {
+    /// Reads what [`Context::watch`] waited for. Returns the prompts to show from now on,
+    /// if they have arrived and are others than the ones shown.
+    fn ready(&mut self) -> Option<Prompts> {
         None
     }
 
@@ -207,6 +207,8 @@ pub struct Editor {
     pushed: VecDeque<u8>,
     buffer: Buffer,
     prompt: Prompt,
+    /// The prompt at the right end of the row the text starts in.
+    right: Prompt,
     /// The place in the history that is shown; its length while the new line is.
     index: usize,
     /// The new line, kept while the history is shown.
@@ -328,6 +330,7 @@ impl Editor {
             pushed: VecDeque::new(),
             buffer: Buffer::default(),
             prompt: Prompt::default(),
+            right: Prompt::default(),
             index: 0,
             stash: String::new(),
             cursor_row: 0,
@@ -346,12 +349,16 @@ impl Editor {
         }
     }
 
-    /// Shows `prompt` and reads a line.
+    /// Shows `prompts` and reads a line.
     ///
     /// # Errors
     ///
     /// Returns the system's error if the input is not a terminal or cannot be read.
-    pub fn read_line(&mut self, prompt: &str, context: &mut dyn Context) -> io::Result<Outcome> {
+    pub fn read_line(
+        &mut self,
+        prompts: &Prompts,
+        context: &mut dyn Context,
+    ) -> io::Result<Outcome> {
         let modes = ponsh_sys::terminal_modes(self.input)?;
         let editing = modes.for_editing();
         ponsh_sys::set_terminal_modes(self.input, &editing)?;
@@ -368,7 +375,7 @@ impl Editor {
         let start = format!("\x1b[7m%\x1b[27m{blanks}\r");
         ponsh_sys::write_all(self.output, start.as_bytes())?;
         ponsh_sys::write_all(self.output, PASTE_ON)?;
-        self.prompt = Prompt::new(prompt);
+        self.set_prompts(prompts);
         self.buffer.set("");
         self.buffer.set_word_chars(&context.word_chars());
         self.index = context.history_len();
@@ -470,8 +477,8 @@ impl Editor {
                 Err(error) => return Err(error),
             };
             if ready.get(1) == Some(&true) {
-                if let Some(prompt) = context.ready() {
-                    self.prompt = Prompt::new(&prompt);
+                if let Some(prompts) = context.ready() {
+                    self.set_prompts(&prompts);
                     self.prompt_drawn = false;
                     return Ok(Byte::Signal);
                 }
@@ -681,8 +688,8 @@ impl Editor {
                 self.prompt_drawn = false;
             }
             "reset-prompt" => {
-                if let Some(prompt) = context.prompt() {
-                    self.prompt = Prompt::new(&prompt);
+                if let Some(prompts) = context.prompt() {
+                    self.set_prompts(&prompts);
                 }
                 self.prompt_drawn = false;
             }
@@ -1172,10 +1179,39 @@ impl Editor {
         }
     }
 
+    fn set_prompts(&mut self, prompts: &Prompts) {
+        self.prompt = Prompt::new(&prompts.left);
+        self.right = Prompt::new(&prompts.right);
+    }
+
     fn columns(&self) -> usize {
         let columns =
             ponsh_sys::terminal_size(self.output).map(|(columns, _)| usize::from(columns));
         columns.unwrap_or(DEFAULT_COLUMNS)
+    }
+
+    /// Draws the prompt at the right end after the text, which ends at `position`, if the
+    /// text ends in `row`, where it started, and leaves a column between itself and the
+    /// prompt. The last column stays empty, so that the terminal does not move on to the
+    /// next row.
+    fn draw_right(&self, out: &mut String, position: &mut Position, row: usize, columns: usize) {
+        let Some(width) = self.right.width().filter(|&width| width > 0) else {
+            return;
+        };
+        let start = position.settled(columns);
+        if start.row != row || start.col + width + 2 > columns {
+            return;
+        }
+        if position.col >= columns {
+            // The prompt before the line filled its last row.
+            out.push_str("\r\n");
+        }
+        let _ = write!(out, "\x1b[K\x1b[{}G", columns - width);
+        out.push_str(&self.right.written);
+        *position = Position {
+            row,
+            col: columns - 1,
+        };
     }
 
     /// Draws the prompt, the text and what goes with it again, over what was there, and
@@ -1217,6 +1253,7 @@ impl Editor {
                 _ => out.push(character),
             }
         };
+        let first_row = position.settled(columns).row;
         let mut cursor = None;
         let mut styled = None;
         for (offset, character) in self.buffer.text().char_indices() {
@@ -1250,6 +1287,7 @@ impl Editor {
             }
             out.push_str("\x1b[0m");
         }
+        self.draw_right(&mut out, &mut position, first_row, columns);
         if let Some(message) = &self.message {
             put(&mut out, &mut position, '\n');
             for character in message.chars() {

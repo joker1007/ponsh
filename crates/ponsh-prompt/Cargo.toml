@@ -10,3 +10,6 @@ workspace = true
 
 [dependencies]
 ponsh-sys = { path = "../ponsh-sys" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
