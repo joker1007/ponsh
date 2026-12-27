@@ -694,7 +694,7 @@ for argument in "$@"; do
     esac
 done
 separator=
-if grep -q '$directory.u001f$git_branch.u001f$character' "$STARSHIP_CONFIG"; then
+if grep -q '$directory.u001f$package.u001f$character' "$STARSHIP_CONFIG"; then
     separator=$(printf '\037')
 fi
 if [ "$right" = yes ]; then
@@ -706,7 +706,9 @@ count=$((count + 1))
 echo "$count" > "$HOME/count"
 mark=ok
 [ "$status" = 0 ] || mark=bad
-printf '%s%s%s%s%s' "${PWD##*/}:" "$separator" "n$count " "$separator" "$mark> "
+directory=${PWD##*/}
+[ -e "$HOME/whole" ] && directory="~${PWD#"$HOME"}"
+printf '%s%s%s%s%s' "$directory:" "$separator" "n$count " "$separator" "$mark> "
 "#;
 
 /// A shell whose prompts the stand-in for starship draws.
@@ -716,7 +718,7 @@ fn with_starship(home: &Path) -> Terminal {
     std::fs::create_dir_all(&tools).expect("the scratch directory is writable");
     std::fs::write(
         home.join(".config/starship.toml"),
-        "format = '$directory$git_branch$character'\nright_format = '$status'\n",
+        "format = '$directory$package$character'\nright_format = '$status'\n",
     )
     .expect("the scratch directory is writable");
     let program = script(&tools, "starship", STARSHIP);
@@ -768,6 +770,20 @@ fn a_prompt_of_starship_that_comes_after_the_line_is_still_learned_from() {
     terminal.expect("work:n2 ok> ");
     terminal.expect("work:n3 ok> ");
     terminal.expect("work:n4 ok> ");
+}
+
+#[test]
+fn the_shell_writes_the_directory_into_a_prompt_of_starship_itself() {
+    let home = home();
+    // The stand-in writes the directory the way starship does.
+    std::fs::write(home.path().join("whole"), "").expect("the scratch directory is writable");
+    let mut terminal = with_starship(home.path());
+    terminal.expect("~/work:n2 ok> ");
+    // A directory that has not been seen. The count has to be guessed, but the name of
+    // the directory is right before starship has drawn it.
+    terminal.send(" mkdir sub; cd sub\r");
+    terminal.expect("~/work/sub:n2 ok> ");
+    terminal.expect("~/work/sub:n3 ok> ");
 }
 
 #[test]

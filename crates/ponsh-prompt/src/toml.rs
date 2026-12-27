@@ -25,7 +25,7 @@ pub(crate) struct Entry {
 
 /// The keys that `text` sets, in the order it sets them. `None` if the text is not
 /// understood, which is the case for what is not TOML and may be for TOML that is unusual.
-pub(crate) fn entries(text: &str) -> Option<Vec<Entry>> {
+fn entries(text: &str) -> Option<Vec<Entry>> {
     // Some editors start a file with a mark of its byte order.
     let at = if text.starts_with('\u{feff}') { 3 } else { 0 };
     let mut reader = Reader { text, at };
@@ -54,6 +54,71 @@ pub(crate) fn entries(text: &str) -> Option<Vec<Entry>> {
             });
         }
         reader.end_of_line()?;
+    }
+}
+
+/// What a configuration sets.
+#[derive(Debug, Default)]
+pub(crate) struct Settings {
+    entries: Vec<Entry>,
+}
+
+impl Settings {
+    /// Reads the settings in `text`. `None` if the text is not understood.
+    pub(crate) fn read(text: &str) -> Option<Settings> {
+        entries(text).map(|entries| Settings { entries })
+    }
+
+    /// The keys with what they are set to, in the order of the text.
+    pub(crate) fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// What `path` is set to, where it is set last.
+    fn value(&self, path: &str) -> Option<&Value> {
+        let entry = self.entries.iter().rev().find(|entry| entry.path == path);
+        entry.map(|entry| &entry.value)
+    }
+
+    /// Whether `path` itself is set, as a table written in one line is.
+    pub(crate) fn is_set(&self, path: &str) -> bool {
+        self.value(path).is_some()
+    }
+
+    /// Whether `path` or a key below it is set.
+    pub(crate) fn has(&self, path: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            let below = entry.path.strip_prefix(path);
+            below.is_some_and(|below| below.is_empty() || below.starts_with('.'))
+        })
+    }
+
+    /// The text that `path` is set to, or `default` if it is not set. `None` if it is set
+    /// to something else than a text.
+    pub(crate) fn text<'s>(&'s self, path: &str, default: &'s str) -> Option<&'s str> {
+        match self.value(path) {
+            Some(Value::Text(text)) => Some(text),
+            Some(_) => None,
+            None => Some(default),
+        }
+    }
+
+    /// The number that `path` is set to, as [`Settings::text`] gives the text.
+    pub(crate) fn integer(&self, path: &str, default: i64) -> Option<i64> {
+        match self.value(path) {
+            Some(Value::Integer(number)) => Some(*number),
+            Some(_) => None,
+            None => Some(default),
+        }
+    }
+
+    /// Whether `path` is set to true, as [`Settings::text`] gives the text.
+    pub(crate) fn flag(&self, path: &str, default: bool) -> Option<bool> {
+        match self.value(path) {
+            Some(Value::Flag(flag)) => Some(*flag),
+            Some(_) => None,
+            None => Some(default),
+        }
     }
 }
 

@@ -6,6 +6,7 @@
 //! prompts, [`Slotted`] draws what it can before starship has: see there.
 
 mod format;
+mod own;
 mod slots;
 mod toml;
 

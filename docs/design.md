@@ -372,6 +372,7 @@ M6 の時点で未対応のもの。
 
 - **部品に分ける**。`starship.toml` (`STARSHIP_CONFIG` か `~/.config/starship.toml`) の `format` と `right_format` を最上位の部品 (`$name`、`[text](style)`、`(...)`、地の文) に分け、間に U+001F を挟んだ設定を `$XDG_CACHE_HOME/ponsh/starship-<hash>.toml` に書く。starship にはこの設定を `STARSHIP_CONFIG` で渡す。U+001F は幅を持たないので、starship の幅の計算は変わらない。出力を U+001F で切ると部品ごとの描画が得られる。
 - **部品が何で決まるか**。`character` は終了コードの成否、`status` は終了コードと pipestatus、`jobs` はジョブ数、`username` `hostname` `os` などはセッション中一定、そのほかのモジュール (`directory`、`git_*`、言語のバージョン) は cwd。`time` はシェルが自分で書く (starship の出力から時刻の前後の文字列を覚え、`time_format` で整形する)。`cmd_duration` は `min_time` 未満なら前回と同じ、以上なら予測しない。`$all`、`$fill`、変数を含む `[..](..)` や `(...)` は cwd・終了コード・ジョブ数・端末幅をまとめたキーで覚える。
+- **シェルが自分で文字を求めるモジュール** (段階 2、10.9 節)。`directory` はパス、`git_branch` はブランチ名、`git_commit` はハッシュの先頭、`cmd_duration` は所要時間を、シェルが starship と同じ規則で求める。色や記号は求めない。starship の描画の中から自分の求めた文字を探し (色のエスケープの中は除く)、その前後を「枠」として覚え、次からは枠に新しい文字をはめる。求めた文字が starship の描画に見つからないとき、または「何も描かない」と判断した部品に starship が何か描いたときは、そのキー (cwd) ではシェルの判断を使わず、覚えた描画に戻る。次に starship の描画と一致したら、また使う。git は `.git/HEAD` と参照のファイルを読むだけで、`git` は起動しない。
 - **描く順序**。すべての部品が今のキーで描かれたことがあれば、組み立てたプロンプトをすぐ出す。足りない部品があれば `PONSH_PROMPT_WAIT` ミリ秒まで starship を待ち、届かなければ足りない部品を直近の描画で埋めて出す。どちらの場合も starship は毎回動いていて、届いた結果が表示中のものと違えば差し替える。git の状態のように cwd が同じでも変わるものは、この差し替えで正しくなる。starship の結果が届く前に行が確定したときは、その結果を表示には使わないが、次のプロンプトの前に届いていれば覚える。
 - **戻り道**。設定が読めない、設定に `prev_fg` か `prev_bg` がある (前の部品の色を引き継ぐ指定で、間に区切りが入ると色が変わる)、starship の出力の部品数が合わない、のどれかなら、部品に分けずに starship の出力をそのまま使う。`format` の括弧が釣り合わないときは全体を 1 部品にする。`time = { ... }` のように 1 行で書いたテーブルの中は読まないので、その場合は時刻と所要時間を予測しない。設定ファイルの更新時刻か長さが変わったら読み直して、覚えた描画を捨てる。
 - **右プロンプト**。`right_format` があれば `starship prompt --right` を並行して起動する。エディタは、入力とサジェストが 1 行目に収まり右プロンプトとの間が 1 桁以上空くときだけ、右端 (最後の 1 桁は空ける) に描く。
@@ -703,6 +704,23 @@ dash を入れてからの計測 (`bench/results/m7-dash-2026-12-28/`、スク�
 - 最初のプロンプトは覚えた描画がないので starship を待つ。セッションをまたいで描画を持ち越せば縮むが、古い描画を見せる時間が長くなるので入れていない。
 - 部品に分けた設定での starship の出力は、色のエスケープの切れ目が増えるだけで、見える文字は素の `starship prompt` と同じ (実設定で確認)。
 - 新しいディレクトリに入った直後や、失敗の印を初めて描くときは、`PONSH_PROMPT_WAIT` (既定 50 ms) まで待つ。`PONSH_PROMPT_WAIT=0` にすると常に直近の描画を先に出す。
+
+### 10.9 モジュールの文字をシェルが求める
+
+10.8 の方式では、cwd が同じなら前の描画を出すので、`git checkout` の直後は古いブランチ名が一瞬出てから直っていた。初めて入るディレクトリでは直近の描画で埋めるので、前のディレクトリ名が出ていた。段階 2 として、次の 4 つは文字をシェルが求めるようにした (`ponsh-prompt` の `own.rs`)。
+
+| モジュール | シェルが求めるもの | 読む設定 | 求めない場合 |
+|---|---|---|---|
+| `directory` | starship と同じ短縮をしたパス | `truncation_length`、`truncate_to_repo`、`home_symbol`、`truncation_symbol` | `substitutions`、`fish_style_pwd_dir_length`、`repo_root_style`、`before_repo_root_style`、`use_logical_path`、`use_os_path_sep` のどれかがある |
+| `git_branch` | `.git/HEAD` のブランチ名 | なし | `truncation_length`、`ignore_branches`、`always_show_remote` のどれかがある。detached HEAD、bare リポジトリ、reftable、シンボリックリンク経由の cwd |
+| `git_commit` | ハッシュの先頭 (loose な参照か `packed-refs`) | `commit_hash_length`、`only_detached` | 参照が見つからない (reftable、1 MiB を超える `packed-refs`) |
+| `cmd_duration` | `1h2m3s` 形式の時間 | `min_time`、`show_milliseconds` | なし |
+
+- 書き込めないディレクトリは錠の記号が付くので、枠を別に覚える。まだ覚えていないときは、推測に限って書き込めるディレクトリの枠を使う。
+- git のファイルは通常のファイルで 4096 バイト以下のものだけ読む (`.git` が FIFO でもプロンプトが止まらないように)。
+- `GIT_DIR` か `GIT_WORK_TREE` があるときは git の状態を求めない。worktree (`.git` がファイル) は `gitdir:` と `commondir` をたどる。
+- `git_status` と `git_metrics` は git の作業が要るので、今までどおり starship の結果で差し替える。
+- 実際の設定での確認: `git checkout -b`、`git commit`、リポジトリ内の `cd`、2 回目以降の長いコマンドの後で、最初に描いたプロンプトが starship の結果と同じだった。コマンド 1 回の時間は 7.2 ms で変わらない。
 
 ## 11. 実装の方針
 

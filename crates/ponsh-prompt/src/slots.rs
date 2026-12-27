@@ -10,7 +10,7 @@
 //! Starship is still asked every time. What it draws takes the place of the prompt that
 //! was foreseen if the two differ, so what stays on the screen is always its own work.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fmt::Write as _;
 use std::hash::{Hash as _, Hasher as _};
@@ -22,7 +22,8 @@ use std::{fs, io};
 
 use ponsh_sys::Fd;
 
-use crate::toml::{self, Value};
+use crate::own::{self, Module, Scene, Shown};
+use crate::toml::{self, Settings};
 use crate::{Facts, Part, Pending, format};
 
 /// What starship is made to write between the parts of a prompt. It takes no room on a
@@ -31,9 +32,6 @@ const SEPARATOR: char = '\u{1f}';
 
 /// How many drawings of parts are kept. More than a long day in many directories makes.
 const MOST: usize = 4096;
-
-/// The shortest time of a command that starship shows, unless its configuration says.
-const SHOWN_FROM: Duration = Duration::from_secs(2);
 
 /// The prompts around a line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -117,6 +115,8 @@ struct Layout {
     /// The parts of the prompt before the line and of the one at its right end. No parts
     /// before the line means that starship is asked for its prompts as they are.
     parts: [Vec<Kind>; 2],
+    /// For each part, the module that it is if the shell works out the text of that one.
+    modules: [Vec<Option<Module>>; 2],
     /// The configuration that makes starship mark where the parts end.
     config: Option<PathBuf>,
     /// How the time of day is written, in the notation of `strftime`, if it can be foreseen.
@@ -135,19 +135,11 @@ impl Layout {
         if text.contains("prev_fg") || text.contains("prev_bg") {
             return None;
         }
-        let entries = toml::entries(text)?;
-        // A table written in one line is not looked into.
-        let opaque = |table: &str| entries.iter().any(|entry| entry.path == table);
-        let value = |path: &str| {
-            let entry = entries.iter().rev().find(|entry| entry.path == path);
-            entry.map(|entry| &entry.value)
-        };
-        let string = |path: &str, default: &'static str| match value(path) {
-            Some(Value::Text(text)) => Some(text.as_str()),
-            Some(_) => None,
-            None => Some(default),
-        };
-        let formats = [string("format", "$all")?, string("right_format", "")?];
+        let settings = Settings::read(text)?;
+        let formats = [
+            settings.text("format", "$all")?,
+            settings.text("right_format", "")?,
+        ];
         let parts = formats.map(format::parts);
         let separator = SEPARATOR.to_string();
         let mut marked = String::new();
@@ -159,34 +151,39 @@ impl Layout {
         // the others stay right.
         let mut rest = text.to_owned();
         let set = |path: &str| matches!(path, "format" | "right_format");
-        for entry in entries.iter().rev().filter(|entry| set(&entry.path)) {
+        let entries = settings.entries().iter().rev();
+        for entry in entries.filter(|entry| set(&entry.path)) {
             rest.replace_range(entry.span.clone(), "");
         }
         marked.push_str(&rest);
 
-        let time_format = match (value("time.time_format"), value("time.use_12hr")) {
-            (Some(Value::Text(format)), _) => format.as_str(),
-            (_, Some(Value::Flag(true))) => "%r",
-            _ => "%T",
+        let time_format = match (
+            settings.text("time.time_format", ""),
+            settings.flag("time.use_12hr", false),
+        ) {
+            (Some(""), Some(false)) => Some("%T"),
+            (Some(""), Some(true)) => Some("%r"),
+            (format, _) => format,
         };
         // Starship can be told to show the time of another place, which the shell does
-        // not work out.
-        let local = matches!(string("time.utc_time_offset", "local"), Some("local"));
-        let shown_from = match value("cmd_duration.min_time") {
-            Some(Value::Integer(millis)) => u64::try_from(*millis).map(Duration::from_millis).ok(),
+        // not work out. A table written in one line is not looked into.
+        let local = settings.text("time.utc_time_offset", "local") == Some("local");
+        let foreseeable = local && !settings.is_set("time");
+        let shown_from = match settings.integer("cmd_duration.min_time", 2000) {
+            Some(millis) if !settings.is_set("cmd_duration") => u64::try_from(millis).ok(),
             _ => None,
         };
+        let module =
+            |part: &&str| format::variable(part).and_then(|name| Module::of(name, &settings));
         let layout = Layout {
+            modules: [0, 1].map(|side| parts[side].iter().map(module).collect()),
             parts: parts.map(|parts| parts.into_iter().map(Kind::of).collect()),
             config: None,
-            time_format: CString::new(time_format)
-                .ok()
-                .filter(|_| local && !opaque("time")),
-            shown_from: if opaque("cmd_duration") {
-                Duration::ZERO
-            } else {
-                shown_from.unwrap_or(SHOWN_FROM)
-            },
+            time_format: time_format
+                .filter(|_| foreseeable)
+                .and_then(|format| CString::new(format).ok()),
+            // With no time that is known, none counts as too short to show.
+            shown_from: shown_from.map_or(Duration::ZERO, Duration::from_millis),
         };
         Some((layout, marked))
     }
@@ -285,6 +282,8 @@ fn seconds(time: SystemTime) -> i64 {
 struct Asked {
     /// What the drawing of each part of the two prompts is kept under.
     keys: [Vec<Option<String>>; 2],
+    /// What the modules show whose text the shell works out, for each part.
+    shown: [Vec<Option<Shown>>; 2],
     /// When starship was asked.
     at: SystemTime,
 }
@@ -366,6 +365,13 @@ pub struct Slotted {
     latest: [Vec<String>; 2],
     /// What stands before and after the time of day, by the prompt and the place in it.
     clocks: HashMap<(usize, usize), (String, String)>,
+    /// What stands before and after the text that the shell works out for a module: by
+    /// the prompt, the place in it, and which of the surroundings of the module.
+    frames: HashMap<(usize, usize, u8), (String, String)>,
+    /// Where starship drew a part otherwise than the shell worked out: by the prompt, the
+    /// place in it, and what the drawing is kept under. What the shell works out is not
+    /// used there, until it is found in a drawing again.
+    strayed: HashSet<(usize, usize, String)>,
 }
 
 impl Slotted {
@@ -413,8 +419,21 @@ impl Slotted {
                 .map(|kind| kind.key(facts, &directory, shown_from))
                 .collect()
         });
+        // Where the shell is, is looked at only if a module needs it.
+        let mut scene = None;
+        let shown = [0, 1].map(|side| {
+            let modules = self.layout.modules[side].iter();
+            modules
+                .map(|module| {
+                    let module = module.as_ref()?;
+                    let scene = scene.get_or_insert_with(|| Scene::of(facts.environment));
+                    module.shown(scene, facts)
+                })
+                .collect()
+        });
         Asked {
             keys,
+            shown,
             at: SystemTime::now(),
         }
     }
@@ -423,6 +442,8 @@ impl Slotted {
         self.known.clear();
         self.latest = Default::default();
         self.clocks.clear();
+        self.frames.clear();
+        self.strayed.clear();
     }
 
     /// The prompts as starship is going to draw them, if every part of them was drawn
@@ -436,8 +457,10 @@ impl Slotted {
     /// if the prompts are not drawn in parts.
     #[must_use]
     pub fn guessed(&self, awaited: &Awaited) -> Option<Drawn> {
-        self.put_together(&awaited.asked, |side, index| {
-            Some(self.latest[side].get(index).cloned().unwrap_or_default())
+        let asked = &awaited.asked;
+        self.put_together(asked, |side, index| {
+            let roughly = self.roughly(asked, side, index);
+            roughly.or_else(|| Some(self.latest[side].get(index).cloned().unwrap_or_default()))
         })
     }
 
@@ -460,6 +483,10 @@ impl Slotted {
                 return None;
             }
             for (index, (kind, key)) in kinds.iter().zip(keys).enumerate() {
+                if let Some(drawn) = self.framed(asked, side, index) {
+                    text.push_str(&drawn);
+                    continue;
+                }
                 let known = match kind {
                     Kind::Time => self
                         .time(side, index, now)
@@ -474,6 +501,66 @@ impl Slotted {
         }
         let [left, right] = texts;
         Some(Drawn { left, right })
+    }
+
+    /// Where the part at `index` was drawn for `asked`, as a place to stray at.
+    fn spot(asked: &Asked, side: usize, index: usize) -> (usize, usize, String) {
+        let key = asked.keys[side].get(index).cloned().flatten();
+        (side, index, key.unwrap_or_default())
+    }
+
+    /// What the shell worked out for the part at `index`, unless starship drew that part
+    /// otherwise the last time.
+    fn worked_out<'a>(&self, asked: &'a Asked, side: usize, index: usize) -> Option<&'a Shown> {
+        let shown = asked.shown[side].get(index)?.as_ref()?;
+        (!self.strayed.contains(&Self::spot(asked, side, index))).then_some(shown)
+    }
+
+    /// The part of a module whose text the shell has worked out, as starship draws it.
+    fn framed(&self, asked: &Asked, side: usize, index: usize) -> Option<String> {
+        match self.worked_out(asked, side, index)? {
+            Shown::Nothing => Some(String::new()),
+            Shown::Text { text, frame } => {
+                let (before, after) = self.frames.get(&(side, index, *frame))?;
+                Some(format!("{before}{text}{after}"))
+            }
+        }
+    }
+
+    /// The part of a module whose text the shell has worked out, in surroundings that the
+    /// module had for a text of another kind: nearer to what starship is going to draw
+    /// than what it drew last.
+    fn roughly(&self, asked: &Asked, side: usize, index: usize) -> Option<String> {
+        let Shown::Text { text, .. } = self.worked_out(asked, side, index)? else {
+            return None;
+        };
+        let (before, after) =
+            (0..=u8::MAX).find_map(|frame| self.frames.get(&(side, index, frame)))?;
+        Some(format!("{before}{text}{after}"))
+    }
+
+    /// Compares what the shell worked out for a part with the `field` that starship drew,
+    /// and keeps what stands around the text.
+    fn learn(&mut self, asked: &Asked, side: usize, index: usize, field: &str) {
+        let Some(shown) = asked.shown[side].get(index).and_then(Option::as_ref) else {
+            return;
+        };
+        let spot = Self::spot(asked, side, index);
+        let around = match shown {
+            Shown::Nothing => field.is_empty().then_some(None),
+            Shown::Text { text, frame } => own::around(field, text).map(|(before, after)| {
+                Some(((side, index, *frame), (before.to_owned(), after.to_owned())))
+            }),
+        };
+        match around {
+            Some(frame) => {
+                self.strayed.remove(&spot);
+                self.frames.extend(frame);
+            }
+            None => {
+                self.strayed.insert(spot);
+            }
+        }
     }
 
     /// The part that shows the time of day, at `now`.
@@ -522,12 +609,16 @@ impl Slotted {
                 if *kind == Kind::Time {
                     self.learn_time(side, index, field, seconds(asked.at), now);
                 }
+                self.learn(asked, side, index, field);
             }
             self.latest[side] = fields.iter().map(|field| (*field).to_owned()).collect();
             drawn[side] = fields.concat();
         }
         if self.known.len() > MOST {
             self.known.clear();
+        }
+        if self.strayed.len() > MOST {
+            self.strayed.clear();
         }
         let [left, right] = drawn;
         Drawn { left, right }
@@ -539,11 +630,8 @@ impl Slotted {
         let around = self.layout.time_format.as_ref().and_then(|format| {
             (asked - 1..=now + 1).find_map(|second| {
                 let time = String::from_utf8(ponsh_sys::format_time(format, second)?).ok()?;
-                // Digits right after the start of a color are part of the color.
-                let (at, _) = field
-                    .match_indices(&time)
-                    .find(|(at, _)| !time.is_empty() && !field[..*at].ends_with(['[', ';']))?;
-                Some((field[..at].to_owned(), field[at + time.len()..].to_owned()))
+                let (before, after) = own::around(field, &time)?;
+                Some((before.to_owned(), after.to_owned()))
             })
         });
         match around {
@@ -587,6 +675,10 @@ mod tests {
         }
 
         fn enter(&mut self, directory: &str) {
+            self.environment[1].1 = directory.into();
+        }
+
+        fn go(&mut self, directory: &Path) {
             self.environment[1].1 = directory.into();
         }
 
@@ -749,6 +841,116 @@ mod tests {
         let texts = [marked(&["soon ", "> "]), String::new()];
         slotted.take(&asked, texts);
         assert_eq!(foreseen(&slotted, &asked), Some(drawn("soon > ", "")));
+    }
+
+    #[test]
+    fn the_shell_works_out_the_text_of_some_modules() {
+        let mut home = Home::new(Some(
+            "format = '$directory$git_branch$rust$cmd_duration$character'\n[cmd_duration]\nmin_time = 500\n",
+        ));
+        // Git looks above the directory itself, not above a link to it.
+        let base = home
+            .directory
+            .path()
+            .canonicalize()
+            .expect("the directory is there");
+        home.environment[0].1 = base.clone().into();
+        let work = base.join("work");
+        let other = base.join("a/b/c/other");
+        for directory in [&work, &other] {
+            fs::create_dir_all(directory.join(".git")).expect("the scratch directory is writable");
+        }
+        let checkout = |directory: &Path, branch: &str| {
+            fs::write(
+                directory.join(".git/HEAD"),
+                format!("ref: refs/heads/{branch}\n"),
+            )
+            .expect("the scratch directory is writable");
+        };
+        checkout(&work, "main");
+        checkout(&other, "topic");
+        home.go(&work);
+        let mut slotted = Slotted::default();
+        let asked = slotted.ask(&home.facts(0));
+        let fields = ["in <work> ", "on [main] ", "rust ", "", "> "];
+        slotted.take(&asked, [marked(&fields), String::new()]);
+
+        // Another branch is checked out: the shell reads its name, and what else was
+        // drawn in this directory stays.
+        checkout(&work, "fix/it");
+        let asked = slotted.ask(&home.facts(0));
+        assert_eq!(
+            foreseen(&slotted, &asked),
+            Some(drawn("in <work> on [fix/it] rust > ", ""))
+        );
+
+        // A command that took its time.
+        let mut facts = home.facts(0);
+        facts.duration = Some(Duration::from_millis(61_500));
+        let asked = slotted.ask(&facts);
+        assert_eq!(
+            foreseen(&slotted, &asked),
+            None,
+            "the time has not been drawn yet"
+        );
+        let fields = ["in <work> ", "on [fix/it] ", "rust ", "took 1m1s ", "> "];
+        slotted.take(&asked, [marked(&fields), String::new()]);
+        facts.duration = Some(Duration::from_millis(3000));
+        let asked = slotted.ask(&facts);
+        assert_eq!(
+            foreseen(&slotted, &asked),
+            Some(drawn("in <work> on [fix/it] rust took 3s > ", ""))
+        );
+
+        // A directory that has not been seen: its name and its branch are right at once,
+        // and the rest is guessed.
+        home.go(&other);
+        let asked = slotted.ask(&home.facts(0));
+        assert_eq!(foreseen(&slotted, &asked), None);
+        let guessed = slotted.put_together(&asked, |side, index| {
+            Some(slotted.latest[side].get(index).cloned().unwrap_or_default())
+        });
+        assert_eq!(guessed, Some(drawn("in <other> on [topic] rust > ", "")));
+
+        // Starship draws something where the shell thought there was nothing: in that
+        // directory the shell does not say what the part shows.
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).expect("the scratch directory is writable");
+        home.go(&plain);
+        let asked = slotted.ask(&home.facts(0));
+        let fields = ["in <~/plain> ", "on [elsewhere] ", "", "", "> "];
+        slotted.take(&asked, [marked(&fields), String::new()]);
+        assert_eq!(slotted.strayed.len(), 1);
+        let asked = slotted.ask(&home.facts(0));
+        assert_eq!(
+            foreseen(&slotted, &asked),
+            Some(drawn("in <~/plain> on [elsewhere] > ", ""))
+        );
+
+        // A text that starship wrote otherwise is not put into its surroundings again.
+        home.go(&work);
+        let asked = slotted.ask(&home.facts(0));
+        let fields = ["in <somewhere else> ", "on [fix/it] ", "rust ", "", "> "];
+        slotted.take(&asked, [marked(&fields), String::new()]);
+        assert_eq!(slotted.strayed.len(), 2);
+        let asked = slotted.ask(&home.facts(0));
+        assert_eq!(
+            foreseen(&slotted, &asked),
+            Some(drawn("in <somewhere else> on [fix/it] rust > ", ""))
+        );
+        // Elsewhere the surroundings are still good.
+        home.go(&other);
+        let asked = slotted.ask(&home.facts(0));
+        let guessed =
+            slotted.put_together(&asked, |side, index| slotted.roughly(&asked, side, index));
+        assert_eq!(guessed, None, "the part of rust has not been drawn here");
+        assert_eq!(slotted.framed(&asked, 0, 0).as_deref(), Some("in <other> "));
+        // And where starship strayed, it is followed again once it agrees.
+        home.go(&work);
+        let asked = slotted.ask(&home.facts(0));
+        let fields = ["in <work> ", "on [fix/it] ", "rust ", "", "> "];
+        slotted.take(&asked, [marked(&fields), String::new()]);
+        assert_eq!(slotted.strayed.len(), 1);
     }
 
     #[test]
