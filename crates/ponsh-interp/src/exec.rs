@@ -1282,7 +1282,7 @@ impl Shell {
 
     /// Starts the program at `path` as the next process of `launch`, with the descriptors
     /// the shell has now. Returns `false`, with the status set, if it could not be started.
-    fn spawn_in(
+    pub(crate) fn spawn_in(
         &mut self,
         launch: &mut Launch,
         path: &[u8],
@@ -1743,7 +1743,7 @@ enum Spawn {
 }
 
 /// The arguments `args` as a program takes them.
-pub(crate) fn strings(args: &[Bytes]) -> Strings {
+fn strings(args: &[Bytes]) -> Strings {
     let mut strings = Strings::new();
     for arg in args {
         strings.push(&[arg]);

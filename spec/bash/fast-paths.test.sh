@@ -439,3 +439,29 @@ n=0
 a
 0
 ## END
+
+#### fast-paths 38
+echo hello | /bin/echo got $(cat)
+false; /bin/echo $(true) | /bin/echo $?
+(exit 3); /bin/true $(true) | /bin/true | /bin/echo $?
+f() { :; }; x=$(f $(echo l >>log1)); wc -l <log1 | tr -d ' '
+x=$(no-such-program-ponsh $(echo l >>log2) 2>/dev/null); wc -l <log2 | tr -d ' '
+f $(echo l >>log3) | cat; x=$(command true $(echo l >>log3)); wc -l <log3 | tr -d ' '
+printf 'echo s\n' >scr; chmod +x scr; set -C
+./scr >new2 | cat; echo "${PIPESTATUS[*]}"; x=$(./scr >new3); echo "$?"; cat new2 new3
+x=$(/bin/echo "$(echo in)" 2>"$(echo err1)"); echo "[$x]"; set +C
+/bin/echo out >"$(echo o1)" | cat; cat o1
+## STDOUT:
+got hello
+1
+3
+1
+1
+2
+0 0
+0
+s
+s
+[in]
+out
+## END

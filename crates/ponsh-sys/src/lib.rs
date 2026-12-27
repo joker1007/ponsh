@@ -238,7 +238,8 @@ impl Attributes {
                 let mut signals: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&raw mut signals);
                 for &signal in setup.defaults {
-                    libc::sigaddset(&raw mut signals, signal);
+                    let added = libc::sigaddset(&raw mut signals, signal);
+                    debug_assert_eq!(added, 0, "{signal} is no signal");
                 }
                 spawned(libc::posix_spawnattr_setsigdefault(
                     &raw mut attributes.0,
@@ -278,10 +279,10 @@ impl FileActions {
         let Some(terminal) = setup.terminal else {
             return Ok(None);
         };
+        #[cfg(target_env = "gnu")]
         // SAFETY: the actions are plain data, for which all zeros is a value, and are
         // initialized before anything reads them. The pointers are to a value that lives
         // through the calls.
-        #[cfg(target_env = "gnu")]
         unsafe {
             let mut actions: libc::posix_spawn_file_actions_t = std::mem::zeroed();
             spawned(libc::posix_spawn_file_actions_init(&raw mut actions))?;

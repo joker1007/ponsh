@@ -15,10 +15,10 @@ use ponsh_syntax::ast::{
 use ponsh_sys::{Fd, Strings};
 
 use crate::builtins;
-use crate::exec::{read_to_end, strings};
+use crate::exec::read_to_end;
 use crate::jobs::Launch;
 use crate::shell::{Chunk, Exec, Shell};
-use crate::util::{Bytes, c_string};
+use crate::util::Bytes;
 
 /// Parameters whose value in a subshell is not the one they have in the shell.
 const SUBSHELL_PARAMS: [&str; 5] = [
@@ -61,7 +61,11 @@ impl Shell {
         let [part] = first.parts.as_slice() else {
             return Ok(None);
         };
-        let purity = Purity { shell: self, chunk };
+        let purity = Purity {
+            shell: self,
+            chunk,
+            substitutions: Substitutions::Pure,
+        };
         if !writes_only
             || !matches!(part.kind, WordPartKind::Literal)
             || !self.runs_builtin(name)
@@ -112,6 +116,13 @@ impl Shell {
         !self.options.xtrace && !self.options.nounset && !self.shopts.failglob && !self.debug_armed
     }
 
+    /// Whether `name` is nothing that the shell runs itself.
+    fn is_program_name(&self, name: &[u8]) -> bool {
+        !self.functions.contains_key(name)
+            && !builtins::is_declaration(name)
+            && builtins::enabled(self, name).is_none()
+    }
+
     /// The program that `command` runs, if it is a simple command that runs one, and
     /// finding that out here leaves the shell as it was: the words and the redirections
     /// expand to what they would in a subshell, and change nothing.
@@ -125,15 +136,23 @@ impl Shell {
         let [part] = first.parts.as_slice() else {
             return Ok(None);
         };
-        let purity = Purity { shell: self, chunk };
+        // A substitution among the words would run here and not in the subshell: before
+        // the program has its descriptors, and with its status left in the shell.
+        let purity = Purity {
+            shell: self,
+            chunk,
+            substitutions: Substitutions::Impure,
+        };
+        let name = chunk.word(first.span);
         if !simple.assignments.is_empty()
             || !matches!(part.kind, WordPartKind::Literal)
-            || self.is_aliased(chunk.word(first.span))
+            || self.is_aliased(name)
+            || !self.is_program_name(name.as_bytes())
             || !self.is_unwatched()
             // A subshell closes the pipes to the coprocesses, which a program must not get.
             || !self.coprocesses.is_empty()
             || !simple.args.iter().all(|arg| purity.arg(arg))
-            || !self.redirects_are_pure(chunk, &command.redirects)
+            || !purity.redirects(&command.redirects)
         {
             return Ok(None);
         }
@@ -149,10 +168,8 @@ impl Shell {
         let Some(name) = args.first() else {
             return Ok(None);
         };
-        if self.functions.contains_key(name)
-            || builtins::is_declaration(name)
-            || builtins::enabled(self, name).is_some()
-        {
+        // The name may have been a pattern or the like, and be another now.
+        if !self.is_program_name(name) {
             return Ok(None);
         }
         // Where the program is, a subshell would have found out for itself alone.
@@ -192,16 +209,15 @@ impl Shell {
         } else {
             Ok(false)
         };
-        let started = redirected.map(|redirected| {
-            if !redirected {
-                return Started::Refused;
-            }
-            let (path, args) = (c_string(&program.path), strings(&program.args));
-            match self.start_program(launch, &path, &args, &program.environment) {
-                Ok(_) => Started::Program,
-                Err(_) => Started::Nothing,
-            }
-        });
+        // A program that does not start is looked into by a copy of the shell, made while
+        // the descriptors are set up: nothing is expanded or redirected a second time.
+        let started = match redirected {
+            Ok(true) => self
+                .spawn_in(launch, &program.path, &program.args, &program.environment)
+                .map(|_| Started::Program),
+            Ok(false) => Ok(Started::Refused),
+            Err(flow) => Err(flow),
+        };
         self.restore(saved);
         started
     }
@@ -269,8 +285,7 @@ pub(crate) enum Started {
     /// A redirection of the command failed, which has been reported: there is nothing to
     /// run, and the command has failed.
     Refused,
-    /// Nothing was done or said: the command needs a copy of the shell to run in, or to
-    /// say why its program does not start.
+    /// Nothing was done or said: the command needs a copy of the shell to run in.
     Nothing,
 }
 
@@ -319,13 +334,38 @@ fn starts_as_operand(source: &[u8], word: &Word) -> bool {
 struct Purity<'a> {
     shell: &'a Shell,
     chunk: &'a Chunk,
+    /// Whether a command substitution among the words counts as leaving the shell as it
+    /// was. It does where the words are expanded once and in the place of the subshell;
+    /// not where its commands would run a second time, or with other descriptors.
+    substitutions: Substitutions,
+}
+
+/// What a command substitution among words that are looked at is taken for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Substitutions {
+    /// It changes nothing: it runs in a subshell of its own.
+    Pure,
+    /// It is something that only a subshell may do.
+    Impure,
 }
 
 impl Shell {
     /// Whether performing `redirects` leaves the shell as it was, but for the descriptors,
     /// and does what a subshell would do.
     pub(crate) fn redirects_are_pure(&self, chunk: &Chunk, redirects: &[Redirect]) -> bool {
-        let purity = Purity { shell: self, chunk };
+        // A substitution in one of them runs once, and where the command is.
+        let purity = Purity {
+            shell: self,
+            chunk,
+            substitutions: Substitutions::Pure,
+        };
+        purity.redirects(redirects)
+    }
+}
+
+impl Purity<'_> {
+    fn redirects(self, redirects: &[Redirect]) -> bool {
+        let (purity, chunk) = (self, self.chunk);
         redirects.iter().all(|redirect| {
             // With a name before it, the redirection assigns a descriptor to a variable.
             let numbered = !matches!(redirect.fd, Some(RedirectFd::Variable(_)));
@@ -339,9 +379,7 @@ impl Shell {
             numbered && target
         })
     }
-}
 
-impl Purity<'_> {
     fn arg(self, arg: &Arg) -> bool {
         match arg {
             Arg::Word(word) => self.word(word),
@@ -359,10 +397,11 @@ impl Purity<'_> {
             WordPartKind::Literal
             | WordPartKind::Escaped
             | WordPartKind::SingleQuoted
-            | WordPartKind::AnsiC
+            | WordPartKind::AnsiC => true,
             // These run in subshells of their own.
-            | WordPartKind::CommandSubst(_)
-            | WordPartKind::Backquote => true,
+            WordPartKind::CommandSubst(_) | WordPartKind::Backquote => {
+                self.substitutions == Substitutions::Pure
+            }
             WordPartKind::DoubleQuoted(parts) | WordPartKind::Locale(parts) => {
                 parts.iter().all(|part| self.part(part))
             }
