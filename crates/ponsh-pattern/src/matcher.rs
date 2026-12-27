@@ -52,6 +52,82 @@ fn without_groups(nodes: &[Node], text: &[u8], ignore_case: bool) -> bool {
     }
 }
 
+/// Which of the prefixes of a text that match is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Extent {
+    Shortest,
+    Longest,
+}
+
+/// The most nodes of a pattern whose places fit the set that `prefix` keeps.
+pub(crate) const MOST_PLACES: usize = 127;
+
+/// The length of a prefix of `text` that matches `nodes`, which have no groups and are at
+/// most [`MOST_PLACES`].
+///
+/// The text is read once, with the set of the places in the pattern that what was read so
+/// far can have led to; the prefix read so far matches when the end of the pattern is one
+/// of them. It stops where no place is left, so a text that does not start like the
+/// pattern costs a character or two.
+pub(crate) fn prefix(
+    nodes: &[Node],
+    text: &[u8],
+    ignore_case: bool,
+    extent: Extent,
+) -> Option<usize> {
+    debug_assert!(nodes.len() <= MOST_PLACES, "{} nodes", nodes.len());
+    let place = |index: usize| 1_u128 << index;
+    let end = place(nodes.len());
+    let stars = nodes.iter().enumerate().fold(0, |stars, (index, node)| {
+        if matches!(node, Node::AnyString) {
+            stars | place(index)
+        } else {
+            stars
+        }
+    });
+    // A `*` may stand for nothing: the place after it is reached with it.
+    let with_empty_stars = |mut places: u128| {
+        let mut reached = places & stars;
+        while reached != 0 {
+            let after = reached << 1;
+            reached = after & !places & stars;
+            places |= after;
+        }
+        places
+    };
+    let mut places = with_empty_stars(place(0));
+    let mut offset = 0;
+    let mut longest = None;
+    loop {
+        if places & end != 0 {
+            if extent == Extent::Shortest {
+                return Some(offset);
+            }
+            longest = Some(offset);
+        }
+        if offset == text.len() || places == 0 {
+            return longest;
+        }
+        // A `*` at the end of the pattern takes whatever is left.
+        if places & stars & (end >> 1) != 0 {
+            return Some(text.len());
+        }
+        let (character, length) = decode(&text[offset..]);
+        // A `*` takes the character and stays; anything else takes it and moves on.
+        let mut next = places & stars;
+        let mut single = places & !stars & !end;
+        while single != 0 {
+            let index = single.trailing_zeros() as usize;
+            single &= single - 1;
+            if matches_char(&nodes[index], character, ignore_case) {
+                next |= place(index + 1);
+            }
+        }
+        places = with_empty_stars(next);
+        offset += length;
+    }
+}
+
 /// Matches a pattern with groups by trying every way to divide the text.
 fn with_groups(nodes: &[Node], text: &[u8], ignore_case: bool) -> bool {
     let Some((first, rest)) = nodes.split_first() else {

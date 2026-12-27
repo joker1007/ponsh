@@ -1,6 +1,6 @@
 //! Compiling pattern text.
 
-use crate::matcher;
+use crate::matcher::{self, Extent};
 
 /// Settings that change what a pattern means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -19,6 +19,9 @@ pub struct Pattern {
     pub(crate) ignore_case: bool,
     /// Set for the common patterns whose prefix and suffix matches are a search for text.
     affix: Option<Affix>,
+    /// Whether the prefixes that match are found in one reading of the text: the pattern
+    /// has no groups, and is not too long for that.
+    in_one_reading: bool,
 }
 
 /// A pattern that is literal text, alone or with one `*` before or after it, such as `*/`.
@@ -199,10 +202,13 @@ impl Pattern {
         } else {
             Affix::of(&nodes)
         };
+        let in_one_reading = nodes.len() <= matcher::MOST_PLACES
+            && !nodes.iter().any(|node| matches!(node, Node::Group(..)));
         Pattern {
             nodes,
             ignore_case: options.ignore_case,
             affix,
+            in_one_reading,
         }
     }
 
@@ -235,6 +241,9 @@ impl Pattern {
             }
             None => {}
         }
+        if self.in_one_reading {
+            return matcher::prefix(&self.nodes, text, self.ignore_case, Extent::Shortest);
+        }
         boundaries(text).find(|&end| self.matches(&text[..end]))
     }
 
@@ -246,6 +255,9 @@ impl Pattern {
             Some(Affix::Starts(start)) => return text.starts_with(start).then_some(text.len()),
             Some(Affix::Exact(exact)) => return text.starts_with(exact).then_some(exact.len()),
             None => {}
+        }
+        if self.in_one_reading {
+            return matcher::prefix(&self.nodes, text, self.ignore_case, Extent::Longest);
         }
         let ends: Vec<usize> = boundaries(text).collect();
         ends.into_iter()
@@ -298,10 +310,24 @@ impl Pattern {
             }
             None => {}
         }
-        boundaries(text).find_map(|start| {
-            self.longest_prefix(&text[start..])
-                .map(|length| (start, start + length))
-        })
+        // A pattern that starts with a character of its own can only match where that is.
+        let first = match self.nodes.first() {
+            Some(&Node::Literal(first)) if !self.ignore_case => u8::try_from(first).ok(),
+            _ => None,
+        };
+        let mut start = 0;
+        loop {
+            if let Some(first) = first.filter(u8::is_ascii) {
+                start += text[start..].iter().position(|&byte| byte == first)?;
+            }
+            if let Some(length) = self.longest_prefix(&text[start..]) {
+                return Some((start, start + length));
+            }
+            if start == text.len() {
+                return None;
+            }
+            start += decode(&text[start..]).1;
+        }
     }
 }
 

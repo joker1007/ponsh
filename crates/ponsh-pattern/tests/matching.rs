@@ -185,3 +185,69 @@ proptest! {
         }
     }
 }
+
+/// What the pattern is asked about a text.
+type Answers = (
+    Option<usize>,
+    Option<usize>,
+    Option<usize>,
+    Option<usize>,
+    Option<(usize, usize)>,
+);
+
+fn answers(pattern: &str, text: &[u8]) -> Answers {
+    let pattern = Pattern::new(pattern.as_bytes(), extended());
+    (
+        pattern.shortest_prefix(text),
+        pattern.longest_prefix(text),
+        pattern.shortest_suffix(text),
+        pattern.longest_suffix(text),
+        pattern.find(text),
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4000))]
+
+    /// A pattern without groups has its prefixes found in one reading of the text; with a
+    /// group that matches nothing put before it, every division of the text is tried. Both
+    /// mean the same.
+    #[test]
+    fn prefixes_found_in_one_reading_agree_with_the_general_matcher(
+        pattern in pattern_text(),
+        text in "[abc日]{0,10}",
+        ignore_case in any::<bool>(),
+    ) {
+        let text = if ignore_case { text.to_uppercase() } else { text };
+        let mut options = extended();
+        options.ignore_case = ignore_case;
+        let ask = |pattern: &str| {
+            let pattern = Pattern::new(pattern.as_bytes(), options);
+            let text = text.as_bytes();
+            (pattern.shortest_prefix(text), pattern.longest_prefix(text), pattern.find(text))
+        };
+        prop_assert_eq!(ask(&pattern), ask(&format!("?(){pattern}")), "pattern {:?}", pattern);
+    }
+}
+
+#[test]
+fn a_long_pattern_is_matched_like_a_short_one() {
+    // More places than the set of one reading holds.
+    let long = format!("{}*{}", "a".repeat(100), "[b]".repeat(100));
+    let text = format!("{}xx{}", "a".repeat(100), "b".repeat(100));
+    let all = Some(text.len());
+    assert_eq!(answers(&long, text.as_bytes()).1, all);
+    assert_eq!(answers(&long, &text.as_bytes()[1..]).1, None);
+    // A run of stars, and a pattern that is only stars.
+    assert_eq!(
+        answers("a***b", b"axxbxb"),
+        (Some(4), Some(6), Some(0), Some(0), Some((0, 6)))
+    );
+    assert_eq!(answers("**", b"ab").4, Some((0, 2)));
+    assert_eq!(
+        answers("", b"ab"),
+        (Some(0), Some(0), Some(2), Some(2), Some((0, 0)))
+    );
+    assert_eq!(answers("b?", b"abab").4, Some((1, 3)));
+    assert_eq!(answers("b?", b"aab").4, None);
+}
