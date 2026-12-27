@@ -1,32 +1,83 @@
-# Builds and installs ponsh.
-#
-#   make              the release build: target/release/ponsh
-#   make pgo          the build with profile-guided optimization: target/pgo/release/ponsh
-#   make install      installs the release build as $(PREFIX)/bin/ponsh
-#   make install-pgo  installs the build with profile-guided optimization there
-#   make check        what a change has to pass
+# Builds, checks and measures ponsh. `make help` lists what there is.
 #
 # The build of `make pgo` runs the loops of the interpreter a quarter to two fifths faster
 # (docs/design.md, 10.7). It needs llvm-profdata: rustup component add llvm-tools
 
 PREFIX ?= $(HOME)/.local
+# The name the results of a benchmark are kept under, in bench/results/.
+LABEL ?= $(shell date +%Y-%m-%d)
+# How often the interactive benchmark does each thing.
+RUNS ?= 20
 
-.PHONY: release pgo install install-pgo check
+spec = target/release/ponsh-spec
 
-release:
+.PHONY: help release pgo install install-pgo \
+	check fmt lint test spec spec-bash doc lean \
+	bench bench-scripts bench-syscalls bench-interactive bench-summary
+
+help: ## this list
+	@awk -F ':.*## ' '/^[a-z-]+:.*## / { printf "  make %-18s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+	@echo
+	@echo "  PREFIX=$(PREFIX)  LABEL=$(LABEL)  RUNS=$(RUNS)"
+
+release: ## the release build: target/release/ponsh
 	cargo build --release --package ponsh
 
-pgo:
+pgo: ## the build with profile-guided optimization: target/pgo/release/ponsh
 	bench/build-pgo.sh
 
 # install(1) puts a new file in place of the old one, so shells that run it go on.
-install: release
+install: release ## installs the release build as PREFIX/bin/ponsh
 	install -Dm755 target/release/ponsh $(DESTDIR)$(PREFIX)/bin/ponsh
 
-install-pgo: pgo
+install-pgo: pgo ## installs the build with profile-guided optimization there
 	install -Dm755 target/pgo/release/ponsh $(DESTDIR)$(PREFIX)/bin/ponsh
 
-check:
+check: fmt lint test doc spec ## all that a change has to pass
+
+fmt: ## whether the code is formatted
 	cargo fmt --check
+
+lint: ## clippy, with warnings as errors
 	cargo clippy --workspace --all-targets -- -D warnings
+
+# The tests of the pattern matcher against its model need `make lean` once; without the
+# model they are skipped.
+test: ## the tests of every crate
 	cargo test --workspace
+
+doc: ## the documentation, with warnings as errors
+	RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
+
+$(spec): FORCE
+	cargo build --quiet --release --package ponsh-testkit --bin ponsh-spec
+
+spec: release $(spec) ## the spec cases, run by the release build
+	$(spec) --shell $(CURDIR)/target/release/ponsh spec/*/*.test.sh
+
+spec-bash: $(spec) ## the spec cases, run by bash, which they describe
+	$(spec) --shell bash spec/*/*.test.sh
+
+lean: ## checks the proofs in formal/ and builds the model the tests use
+	cd formal && lake build
+
+bench: bench-scripts bench-syscalls bench-interactive bench-summary ## every benchmark, kept as LABEL
+
+bench-scripts: release ## times the scripts of bench/scripts in every shell
+	bench/run-scripts.sh $(LABEL)
+
+bench-syscalls: release ## counts the system calls of starting each shell
+	bench/run-syscalls.sh $(LABEL)
+
+# The shell under test reads and may tidy its history: it gets a copy of the real one.
+bench-interactive: release ## times prompts, keys and completion through a pty
+	@history=$$(mktemp); trap 'rm -f "$$history"' EXIT; \
+	real=$${PONSH_HISTFILE:-$${XDG_DATA_HOME:-$$HOME/.local/share}/ponsh/history}; \
+	if [ -f "$$real" ]; then cp "$$real" "$$history"; fi; \
+	PONSH_HISTFILE=$$history bench/run-interactive.sh $(LABEL) $(RUNS)
+
+bench-summary: ## prints the results kept as LABEL
+	bench/summarize.sh $(LABEL)
+
+.PHONY: FORCE
+FORCE:
