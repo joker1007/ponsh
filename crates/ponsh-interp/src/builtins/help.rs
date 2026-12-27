@@ -116,6 +116,7 @@ const USAGE: &[(&str, &str)] = &[
     ("shift", "shift [n]"),
     ("shopt", "shopt [-pqsu] [-o] [optname ...]"),
     ("source", "source [-p path] filename [arguments]"),
+    ("suspend", "suspend [-f]"),
     ("test", "test [expr]"),
     ("times", "times"),
     ("trap", "trap [-Plp] [[action] signal_spec ...]"),

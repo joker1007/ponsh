@@ -252,6 +252,54 @@ fn a_background_job_is_announced_and_waited_for() {
 }
 
 #[test]
+fn suspend_stops_the_shell_until_it_is_continued() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    let inner = format!("PS1='inner> ' {} -i --norc", env!("CARGO_BIN_EXE_ponsh"));
+    terminal.send(&inner);
+    terminal.send("\r");
+    terminal.expect("inner> ");
+    terminal.send("where=inside\r");
+    terminal.expect("inner> ");
+    terminal.send("suspend\r");
+    terminal.expect("[1]+  Stopped");
+    terminal.expect(PROMPT);
+    terminal.run("echo $where.outside", ".outside");
+    terminal.send("fg\r");
+    terminal.expect("inner> ");
+    terminal.send("echo $where:$?\r");
+    terminal.expect("\r\ninside:0\r\n");
+    terminal.expect("inner> ");
+    // A subshell does not stop the shell it came from.
+    terminal.send("(suspend); echo sub:$?\r");
+    terminal.expect("cannot suspend: no job control");
+    terminal.expect("sub:1\r\n");
+    terminal.expect("inner> ");
+    // A login shell has nobody to continue it, and stops only when it is told twice.
+    terminal.send("exec -a -ponsh \"$0\" -i --norc\r");
+    terminal.expect("inner> ");
+    terminal.send("suspend\r");
+    terminal.expect("suspend: cannot suspend a login shell");
+    terminal.expect("inner> ");
+    terminal.send("suspend -f\r");
+    terminal.expect("Stopped");
+    terminal.expect(PROMPT);
+}
+
+#[test]
+fn suspend_needs_job_control() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ponsh"))
+        .args(["-c", "suspend; echo status:$?"])
+        .output()
+        .expect("ponsh runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "status:1\n");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot suspend: no job control"),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn what_fc_runs_is_remembered_in_its_place() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

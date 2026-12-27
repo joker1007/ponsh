@@ -495,24 +495,7 @@ impl Shell {
             self.set("COMP_WORDBREAKS", b" \t\n\"'><=;|&(:".to_vec());
         }
         self.terminal = open_terminal();
-        if let Some(terminal) = self.terminal {
-            // A shell that was started in the background waits here until it is brought to
-            // the front.
-            // It gives up after a few tries: the signal does not stop a process that
-            // ignores it or whose group nobody is left to continue.
-            let _ = ponsh_sys::set_disposition(ponsh_sys::SIGTTIN, Disposition::Default);
-            for _ in 0..FOREGROUND_TRIES {
-                let own = ponsh_sys::process_group();
-                match ponsh_sys::foreground_group(terminal) {
-                    Ok(front) if front != own => {
-                        if ponsh_sys::kill_group(own, ponsh_sys::SIGTTIN).is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
-        }
+        self.await_foreground();
         for signal in SHELL_SIGNALS {
             self.reset_signal(signal);
         }
@@ -526,6 +509,29 @@ impl Shell {
             self.modes = ponsh_sys::terminal_modes(terminal).ok();
             self.options.monitor = true;
         }
+    }
+
+    /// Waits until the shell is in the foreground of its terminal: one that was started or
+    /// continued in the background stops here until it is brought to the front.
+    pub(crate) fn await_foreground(&mut self) {
+        let Some(terminal) = self.terminal else {
+            return;
+        };
+        // It gives up after a few tries: the signal does not stop a process that ignores
+        // it or whose group nobody is left to continue.
+        let _ = ponsh_sys::set_disposition(ponsh_sys::SIGTTIN, Disposition::Default);
+        for _ in 0..FOREGROUND_TRIES {
+            let own = ponsh_sys::process_group();
+            match ponsh_sys::foreground_group(terminal) {
+                Ok(front) if front != own => {
+                    if ponsh_sys::kill_group(own, ponsh_sys::SIGTTIN).is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        self.reset_signal(ponsh_sys::SIGTTIN);
     }
 
     /// Undoes what [`Shell::set_interactive`] did to the terminal, before the shell exits:
@@ -553,6 +559,11 @@ impl Shell {
             State::Stopped(_) => !self.options.monitor,
             State::Done(_) => false,
         }
+    }
+
+    /// Tells the shell that it is a login shell, which nobody is there to continue.
+    pub fn set_login(&mut self) {
+        self.login = true;
     }
 
     /// Whether the shell was made interactive.
@@ -650,7 +661,7 @@ impl Shell {
 
     /// Puts the terminal back into the modes the shell found it in, after a program that
     /// did not end by itself and may have left it in its own.
-    fn restore_terminal(&self) {
+    pub(crate) fn restore_terminal(&self) {
         if let (Some(terminal), Some(modes)) = (self.terminal, &self.modes) {
             let _ = ponsh_sys::set_terminal_modes(terminal, modes);
         }

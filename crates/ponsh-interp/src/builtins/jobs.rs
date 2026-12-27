@@ -137,6 +137,37 @@ pub(super) fn fg(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     Ok(statuses.last().copied().unwrap_or(0))
 }
 
+/// `suspend [-f]`: stops the shell until whoever started it continues it.
+pub(super) fn suspend(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let force = match operands(args) {
+        [] => false,
+        [flag] if flag == b"-f" => true,
+        _ => return super::usage(shell, args, "usage: suspend [-f]"),
+    };
+    // A subshell has no job control of its own: it would stop the shell it came from.
+    if shell.subshell || !(force || shell.options.monitor) {
+        shell.report(format_args!("suspend: cannot suspend: no job control"));
+        return Ok(1);
+    }
+    // Nobody is there to continue a login shell.
+    if !force && shell.login {
+        shell.report(format_args!("suspend: cannot suspend a login shell"));
+        return Ok(1);
+    }
+    // The signal cannot be caught, ignored or blocked: the shell stops in this call, and
+    // goes on from it when it is continued.
+    if let Err(error) = ponsh_sys::kill_group(shell.group, ponsh_sys::SIGSTOP) {
+        shell.report(format_args!("suspend: {}", describe(&error)));
+        return Ok(1);
+    }
+    // Whoever continued the shell may have left it in the background, and whoever had the
+    // terminal meanwhile may have left it in other modes.
+    shell.await_foreground();
+    shell.reclaim_terminal();
+    shell.restore_terminal();
+    Ok(0)
+}
+
 pub(super) fn bg(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     if !shell.options.monitor {
         shell.report(format_args!("bg: no job control"));

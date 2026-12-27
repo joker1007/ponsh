@@ -33,12 +33,16 @@ struct Invocation {
     args: Vec<Vec<u8>>,
     /// Whether commands are read from the terminal, and with which startup.
     interactive: Option<Startup>,
+    /// Whether the shell was started as a login shell.
+    login: bool,
 }
 
 fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
     let shell_name = args
         .next()
         .map_or_else(|| b"ponsh".to_vec(), OsString::into_vec);
+    // The dash is how a program is told that it is a login shell.
+    let login = shell_name.starts_with(b"-");
     let mut args = args.map(OsString::into_vec).peekable();
     let mut asked = false;
     let mut startup = Startup::File;
@@ -61,6 +65,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
             script: false,
             args: Vec::new(),
             interactive: Some(startup),
+            login,
         }),
         Some(option) if asked && option != b"-c" => Err(format!(
             "{}: -i takes no script\n{USAGE}",
@@ -76,6 +81,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
                 script: false,
                 args: args.collect(),
                 interactive: None,
+                login,
             })
         }
         Some(option) if option.starts_with(b"-") && option != b"-" => Err(format!(
@@ -93,6 +99,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
                 script: true,
                 args: args.collect(),
                 interactive: None,
+                login,
             })
         }
         None => {
@@ -109,6 +116,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
                 script: false,
                 args: Vec::new(),
                 interactive: None,
+                login,
             })
         }
     }
@@ -125,6 +133,9 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
     }
     let script = invocation.script.then(|| invocation.name.clone());
     let mut shell = Shell::new(invocation.name, invocation.args);
+    if invocation.login {
+        shell.set_login();
+    }
     if let Some(startup) = invocation.interactive {
         interactive::run(&mut shell, startup);
     } else if invocation.command_string {

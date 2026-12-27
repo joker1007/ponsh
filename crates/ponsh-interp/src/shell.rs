@@ -236,6 +236,8 @@ pub struct Shell {
     pub(crate) substitution_status: Option<i32>,
     /// Whether this process is a subshell of the shell that was started.
     pub(crate) subshell: bool,
+    /// Whether the shell was started as a login shell.
+    pub(crate) login: bool,
     /// Descriptors of process substitutions, to close when the command has run.
     pub(crate) process_fds: Vec<ponsh_sys::Fd>,
     /// The source and offset of the command being run, for `LINENO`.
@@ -327,6 +329,7 @@ impl Shell {
             command_string: false,
             substitution_status: None,
             subshell: false,
+            login: false,
             process_fds: Vec::new(),
             position: None,
             ifs: Rc::new(Ifs::default()),

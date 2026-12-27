@@ -1047,6 +1047,8 @@ pub const SIGPIPE: i32 = libc::SIGPIPE;
 pub const SIGTERM: i32 = libc::SIGTERM;
 /// The number of the signal that lets a stopped process go on.
 pub const SIGCONT: i32 = libc::SIGCONT;
+/// The number of the signal that stops a process whatever it has arranged.
+pub const SIGSTOP: i32 = libc::SIGSTOP;
 /// The number of the signal a terminal sends for its suspend key.
 pub const SIGTSTP: i32 = libc::SIGTSTP;
 /// The number of the signal for a background process that reads the terminal.
