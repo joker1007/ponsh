@@ -1,0 +1,9 @@
+name = "formal"
+defaultTargets = ["Ponsh", "pattern-model"]
+
+[[lean_lib]]
+name = "Ponsh"
+
+[[lean_exe]]
+name = "pattern-model"
+root = "Main"
