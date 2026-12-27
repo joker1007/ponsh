@@ -1073,6 +1073,7 @@ if [ "$1" = --list ]; then
 fi
 [ "$1" = mytool ] || exit 0
 echo "$*" >> "$HOME/asked"
+[ -f "$HOME/slow" ] && sleep 0.6
 while read -r line; do case $line in SigBlk*|SigIgn*) echo "$line";; esac; done < "/proc/$$/status" > "$HOME/signals" 2>/dev/null
 cat <<'ANSWER'
 {"version":"v1","nospace":"=","values":[
@@ -1156,6 +1157,19 @@ fn tab_completes_a_path_after_a_variable() {
     terminal.send("cd $base/\t\r");
     terminal.expect(PROMPT);
     terminal.run("pwd", &format!("{store}/my dir"));
+    // The value of an assignment is completed in the same way.
+    terminal.send("copy=$base/pl\t");
+    terminal.expect("/plain");
+    terminal.run("; echo $copy", &format!("{store}/plain"));
+    // A value that the shell would split is referred to between quotes.
+    terminal.send("spaced=\"$base/my dir\"\r");
+    terminal.expect(PROMPT);
+    terminal.send("printf '%s\\n' \"$spaced/le\t");
+    terminal.expect("leaf");
+    terminal.run("", &format!("{store}/my dir/leaf"));
+    terminal.send("printf '%s\\n' $spaced/le\t");
+    terminal.expect("leaf");
+    terminal.run("", &format!("{store}/my dir/leaf"));
     // A dollar sign that was quoted is a character of the name.
     terminal.send("cd \"$base\"; mkdir '$base'; touch '$base/odd'\r");
     terminal.expect(PROMPT);
@@ -1285,6 +1299,63 @@ fn tab_asks_carapace_for_the_commands_it_knows() {
     terminal.expect(PROMPT);
     terminal.run("mytool bui\t", "got build");
     terminal.run("completer", "completer carapace mytool");
+}
+
+#[test]
+fn typing_goes_on_while_a_completion_is_waited_for() {
+    let (home, tools) = (home(), home());
+    let mut terminal = completing(home.path(), tools.path());
+    terminal.send("mytool() { echo \"got $*\"; }; touch slow\r");
+    terminal.expect(PROMPT);
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(150));
+    // A key that comes before the answer is taken at once, and the answer is dropped.
+    terminal.send("mytool b\t");
+    pause();
+    terminal.send("x");
+    terminal.run("", "got bx");
+    // The interrupt key gives up the completion and leaves the line.
+    terminal.send("mytool b\t");
+    pause();
+    terminal.send(CTRL_C);
+    pause();
+    terminal.send("z");
+    terminal.run("", "got bz");
+    // With no key, the answer is used when it comes.
+    terminal.send("mytool bui\t");
+    terminal.expect("build");
+    terminal.run("", "got build");
+    // Each of the three was asked for once: a question is not put twice.
+    terminal.run("grep -c export asked", "3");
+}
+
+/// A stand-in for carapace that is slow to list what it knows and has no words for
+/// anything.
+const SLOW_LISTING: &str = r#"#!/bin/sh
+echo "$*" >> "$HOME/asked"
+if [ "$1" = --list ]; then
+    sleep 2
+    exit 0
+fi
+echo '{"version":"v1","values":[]}'
+"#;
+
+#[test]
+fn a_listing_that_is_late_is_not_asked_for_over_and_over() {
+    let (home, tools) = (home(), home());
+    std::fs::write(home.path().join("xylophone"), "").expect("a file");
+    script(tools.path(), "carapace", SLOW_LISTING);
+    let path = format!("{}:/usr/bin:/bin", tools.path().display());
+    let variables = [
+        ("PATH", path.as_str()),
+        ("CARAPACE_BRIDGES", "bash"),
+        ("PONSH_COMPLETE_WAIT", "300"),
+    ];
+    let mut terminal = Terminal::start_with(home.path(), &variables, PROMPT);
+    // The listing is given up, the bridges have nothing, and the files are looked at.
+    terminal.send("echo xy\t");
+    terminal.expect("xylophone");
+    terminal.run("", "xylophone");
+    terminal.run("wc -l < asked", "2");
 }
 
 #[test]

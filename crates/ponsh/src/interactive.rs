@@ -11,13 +11,12 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
-use ponsh_complete::Completion;
 use ponsh_history::History;
 use ponsh_interp::{CommandSearch, Shell};
 use ponsh_line::buffer::Buffer;
 use ponsh_line::keymap::Keymap;
 use ponsh_line::layout::Prompts;
-use ponsh_line::{Context, Custom, Editor, Outcome, Span, Styles};
+use ponsh_line::{Asked, Context, Custom, Editor, Outcome, Span, Styles};
 
 use crate::complete::Completer;
 use crate::files::Files;
@@ -201,7 +200,11 @@ impl Context for Typing<'_> {
         self.shell.has_widget(name)
     }
 
-    fn complete(&mut self, before: &str) -> Option<Completion> {
+    fn forget_completion(&mut self) {
+        self.completer.forget();
+    }
+
+    fn complete(&mut self, before: &str) -> Asked {
         // What was put off may be what knows how to complete.
         if self.shell.has_deferred() {
             self.shell.run_all_deferred();

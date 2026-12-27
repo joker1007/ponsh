@@ -117,10 +117,16 @@ pub trait Context {
     /// What the word that ends `before`, the text before the cursor, can become. The
     /// terminal is in the modes that programs expect while this runs, so that a key can
     /// interrupt it.
-    fn complete(&mut self, before: &str) -> Option<Completion> {
+    ///
+    /// An answer that has to be waited for is not waited for here: [`Asked::Waiting`]
+    /// says what to wait on, and the question is then put again with the same text.
+    fn complete(&mut self, before: &str) -> Asked {
         let _ = before;
-        None
+        Asked::Answered(None)
     }
+
+    /// Drops a completion that is being waited for, as its answer is not wanted any more.
+    fn forget_completion(&mut self) {}
 
     /// Runs the widget `name`, which the editor does not have itself or which takes the
     /// place of its own, on `buffer`; `keys` are the keys that led to it. The terminal is
@@ -161,6 +167,22 @@ pub trait Context {
     /// Does one piece of the work that was put off. The terminal is in the modes that
     /// programs expect while it runs, and the line is drawn again after it.
     fn idle(&mut self) {}
+}
+
+/// What came of asking what a word can become.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Asked {
+    /// The answer; `None` if nothing is known about the word.
+    Answered(Option<Completion>),
+    /// No answer yet: the question is to be put again once `fd` can be read or `until`
+    /// has come.
+    Waiting {
+        /// What can be read when there is more of the answer.
+        fd: Fd,
+        /// When the one that is asked is given up.
+        until: Instant,
+    },
 }
 
 /// How reading a line ended.
@@ -338,6 +360,12 @@ enum Chosen {
     /// The input has ended.
     End,
 }
+
+/// How long the answer to a completion is waited for before a key is looked at. An answer
+/// that comes within it is used as if it had been there at once, so that keys typed right
+/// after the one that completes find the word completed; after it, a key is not held up
+/// and drops the completion.
+const COMPLETION_HOLD: Duration = Duration::from_millis(100);
 
 /// How many directories a menu can be followed into before it is opened by a key again.
 const MAX_FOLLOWS: usize = 64;
@@ -551,6 +579,41 @@ impl Editor {
     /// that follows to report.
     fn key_waits(&self) -> bool {
         ponsh_sys::wait_readable(&[self.input], Some(Duration::ZERO)).map_or(true, |ready| ready[0])
+    }
+
+    /// Waits for the answer to a completion: until `fd` can be read or `until` has come.
+    /// Returns whether a key came first, which it can only once `hold` has passed. The
+    /// interrupt key is taken: it is meant for what is waited for, not for the line.
+    fn key_comes_before(&mut self, fd: Fd, until: Instant, hold: Instant) -> io::Result<bool> {
+        let now = Instant::now();
+        let keys_wait = now < hold;
+        if !keys_wait && !self.pushed.is_empty() {
+            return Ok(true);
+        }
+        let (fds, end): (&[Fd], Instant) = if keys_wait {
+            (&[fd], hold.min(until))
+        } else {
+            (&[fd, self.input], until)
+        };
+        let ready = match ponsh_sys::wait_readable(fds, Some(end.saturating_duration_since(now))) {
+            Ok(ready) => ready,
+            // A signal, such as the one for a child that ended: there may be an answer.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        // An answer that came together with a key is looked at first.
+        if ready[0] || ready.get(1) != Some(&true) {
+            return Ok(false);
+        }
+        let mut bytes = [0_u8; 1];
+        match ponsh_sys::read_once(self.input, &mut bytes) {
+            Ok(1) if bytes[0] != INTERRUPT => self.pushed.push_back(bytes[0]),
+            // The end of the input is found again by the read that follows.
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+        Ok(true)
     }
 
     /// Reads one byte, from what was pushed back or from the terminal, for which it waits
@@ -920,9 +983,22 @@ impl Editor {
     ) -> io::Result<Step> {
         for _ in 0..MAX_FOLLOWS {
             let before = self.buffer.text()[..self.buffer.cursor()].to_owned();
-            ponsh_sys::set_terminal_modes(self.input, cooked)?;
-            let completion = context.complete(&before);
-            ponsh_sys::set_terminal_modes(self.input, editing)?;
+            let hold = Instant::now() + COMPLETION_HOLD;
+            let completion = loop {
+                ponsh_sys::set_terminal_modes(self.input, cooked)?;
+                let asked = context.complete(&before);
+                ponsh_sys::set_terminal_modes(self.input, editing)?;
+                match asked {
+                    Asked::Answered(completion) => break completion,
+                    Asked::Waiting { fd, until } => {
+                        if self.key_comes_before(fd, until, hold)? {
+                            // What is typed is not held up, and makes the answer stale.
+                            context.forget_completion();
+                            return Ok(Step::Continue);
+                        }
+                    }
+                }
+            };
             let Some(completion) = completion else {
                 break;
             };

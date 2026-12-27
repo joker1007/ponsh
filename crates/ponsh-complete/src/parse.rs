@@ -1,6 +1,8 @@
 //! Which word of a command line is being completed, and what kind of word it is. The line
 //! is read as far as the cursor and need not be a whole command.
 
+use std::ops::Range;
+
 /// What kind of word is being completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -74,8 +76,21 @@ struct Word {
     start: usize,
     text: String,
     variable: Option<usize>,
-    /// How much of the text is a reference to a variable that the word starts with.
-    reference: usize,
+    /// Where in the text a reference to a variable is that starts the word, or the value
+    /// that the word assigns.
+    reference: Range<usize>,
+}
+
+impl Word {
+    /// How long the reference to a variable is that the text has at `start`; zero if it
+    /// has none there.
+    fn reference_from(&self, start: usize) -> usize {
+        if self.reference.start == start {
+            self.reference.len()
+        } else {
+            0
+        }
+    }
 }
 
 impl Scanner<'_> {
@@ -121,7 +136,8 @@ impl Scanner<'_> {
     /// as the line.
     fn dollar(&mut self, word: &mut Word) -> bool {
         let dollar = self.at;
-        let leading = word.text.is_empty();
+        let start = word.text.len();
+        let leading = start == 0 || word.text.ends_with('=');
         let mut named = false;
         self.at += 1;
         match self.peek(0) {
@@ -155,7 +171,7 @@ impl Scanner<'_> {
         }
         word.text.push_str(&self.text[dollar..self.at]);
         if leading && named {
-            word.reference = word.text.len();
+            word.reference = start..word.text.len();
         }
         false
     }
@@ -167,7 +183,7 @@ impl Scanner<'_> {
             start: self.at,
             text: String::new(),
             variable: None,
-            reference: 0,
+            reference: 0..0,
         };
         while let Some(byte) = self.peek(0) {
             match byte {
@@ -331,7 +347,7 @@ pub fn parse(before: &str) -> Line {
             current: word.text[name_length..].to_owned(),
             start: word.start + value,
             role: Role::Redirect,
-            reference: 0,
+            reference: word.reference_from(name_length),
         };
     } else {
         Role::Command
@@ -340,7 +356,7 @@ pub fn parse(before: &str) -> Line {
         command_start,
         words_start,
         words: scanner.words,
-        reference: word.reference,
+        reference: word.reference_from(0),
         current: word.text,
         start: word.start,
         role,

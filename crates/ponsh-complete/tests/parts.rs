@@ -123,6 +123,11 @@ fn a_reference_that_starts_a_word_is_told_apart() {
     assert_eq!(reference("ls ${HOME}/do"), ("${HOME}/do".to_owned(), 7));
     assert_eq!(reference("ls \"$HOME/do"), ("$HOME/do".to_owned(), 5));
     assert_eq!(reference("cat <$HOME/do"), ("$HOME/do".to_owned(), 5));
+    // The value that a word assigns starts after the name.
+    assert_eq!(reference("x=$HOME/do"), ("$HOME/do".to_owned(), 5));
+    assert_eq!(reference("x=\"${HOME}/do"), ("${HOME}/do".to_owned(), 7));
+    assert_eq!(reference("x=a$HOME/do").1, 0);
+    assert_eq!(reference("ls --at=$HOME/do").1, 0);
     // Not a reference to a variable, or not at the start.
     assert_eq!(reference("ls \\$HOME/do").1, 0);
     assert_eq!(reference("ls '$HOME'/do").1, 0);

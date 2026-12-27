@@ -4,7 +4,8 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::os::fd::AsRawFd as _;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use ponsh_complete::colors::{FileKind, LsColors};
 use ponsh_complete::parse::{self, Role};
 use ponsh_complete::{Candidate, Completion, End, Quoting, carapace, matcher};
 use ponsh_interp::{CommandWord, Origin, Shell, Source};
+use ponsh_line::Asked;
 
 /// How long carapace is waited for, in milliseconds, unless `PONSH_COMPLETE_WAIT` says
 /// otherwise.
@@ -21,6 +23,10 @@ const DEFAULT_WAIT: u64 = 3000;
 /// How many aliases and commands that take a command are looked through to find the
 /// command whose argument is completed.
 const MAX_DEPTH: usize = 8;
+
+/// The characters that make the value of a variable more than one word, or a pattern,
+/// when it is referred to outside of quotes.
+const UNSAFE_UNQUOTED: [char; 6] = [' ', '\t', '\n', '*', '?', '['];
 
 /// Commands whose arguments are a command with its arguments.
 const TAKES_COMMAND: &[&str] = &["command", "builtin", "exec", "nohup", "noglob", "nocorrect"];
@@ -83,6 +89,63 @@ pub(crate) struct Completer {
     known: Option<HashSet<String>>,
     /// The value of `LS_COLORS` that was read last, with what it says.
     colors: Option<(Vec<u8>, LsColors)>,
+    /// The run of carapace whose answer is waited for.
+    asking: Option<Asking>,
+    /// Whether the completion that is being made came to a run of carapace that has not
+    /// ended, and so has no answer yet.
+    waiting: bool,
+    /// Whether what carapace lists was given up for the completion that is being made.
+    /// It is asked for again for the next one.
+    unlisted: bool,
+}
+
+/// A run of carapace that has not ended. It is stopped when it is dropped.
+#[derive(Debug)]
+struct Asking {
+    /// What it was started with.
+    args: Vec<String>,
+    child: Child,
+    /// What it has written so far.
+    output: Vec<u8>,
+    /// When it is given up.
+    until: Instant,
+}
+
+impl Asking {
+    /// Takes what the program has written since. Returns whether that was all of it.
+    fn read(&mut self) -> bool {
+        let Some(fd) = self.child.stdout.as_ref().map(AsRawFd::as_raw_fd) else {
+            return true;
+        };
+        let mut bytes = [0_u8; 8192];
+        loop {
+            match ponsh_sys::wait_readable(&[fd], Some(Duration::ZERO)) {
+                Ok(ready) if ready[0] => match ponsh_sys::read_once(fd, &mut bytes) {
+                    Ok(0) => return true,
+                    Ok(count) => self.output.extend_from_slice(&bytes[..count]),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => return true,
+                },
+                Ok(_) => return false,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return true,
+            }
+        }
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        // Nothing is sent to a program that has ended and was collected, here or by the
+        // shell with its own children: its number may be another program's by now.
+        if let Ok(None) = self.child.try_wait() {
+            // It runs in a group of its own, with whatever it started.
+            if let Ok(group) = ponsh_sys::Pid::try_from(self.child.id()) {
+                let _ = ponsh_sys::kill(-group, ponsh_sys::SIGKILL);
+            }
+            let _ = self.child.wait();
+        }
+    }
 }
 
 fn text_of(shell: &Shell, name: &str) -> Option<String> {
@@ -90,78 +153,84 @@ fn text_of(shell: &Shell, name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&value).into_owned())
 }
 
-/// Everything `child` writes, if it ends within `limit`.
-fn output_within(child: &mut Child, limit: Duration) -> Option<Vec<u8>> {
-    let fd = child.stdout.as_ref()?.as_raw_fd();
-    let end = Instant::now() + limit;
-    let mut output = Vec::new();
-    let mut bytes = [0_u8; 8192];
-    loop {
-        let left = end.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return None;
-        }
-        match ponsh_sys::wait_readable(&[fd], Some(left)) {
-            Ok(ready) if ready[0] => match ponsh_sys::read_once(fd, &mut bytes) {
-                Ok(0) => return Some(output),
-                Ok(count) => output.extend_from_slice(&bytes[..count]),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return None,
-            },
-            // A signal, such as the one for a child that ended, or nothing yet.
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
-}
-
 /// What came of asking carapace.
-enum Asked {
+enum Said {
     /// What it wrote.
     Answered(String),
     /// It could not be started.
     Missing,
     /// It did not end in time.
     Late,
+    /// It has not ended yet.
+    Pending,
 }
 
 impl Completer {
-    /// Runs carapace with `args`.
-    fn carapace(shell: &Shell, args: &[&str]) -> Asked {
-        let wait = text_of(shell, "PONSH_COMPLETE_WAIT").and_then(|wait| wait.parse().ok());
-        let mut command = Command::new("carapace");
-        command
-            .args(args)
-            .env_clear()
-            .envs(shell.exported())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let Ok(mut child) = ponsh_sys::with_default_signals(&mut command).spawn() else {
-            return Asked::Missing;
+    /// What carapace says when it is run with `args`. It is started and not waited for:
+    /// while it runs the answer is [`Said::Pending`], and asking again with the same
+    /// arguments looks at how far it has come.
+    fn carapace(&mut self, shell: &Shell, args: &[&str]) -> Said {
+        let same = |asking: &Asking| {
+            asking
+                .args
+                .iter()
+                .map(String::as_str)
+                .eq(args.iter().copied())
         };
-        let limit = Duration::from_millis(wait.unwrap_or(DEFAULT_WAIT));
-        let output = output_within(&mut child, limit);
-        if output.is_none() {
-            let _ = child.kill();
+        if !self.asking.as_ref().is_some_and(same) {
+            let wait = text_of(shell, "PONSH_COMPLETE_WAIT").and_then(|wait| wait.parse().ok());
+            let mut command = Command::new("carapace");
+            command
+                .args(args)
+                .env_clear()
+                .envs(shell.exported())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                // A group of its own, so that it can be stopped with what it starts.
+                .process_group(0);
+            let Ok(child) = ponsh_sys::with_default_signals(&mut command).spawn() else {
+                self.asking = None;
+                return Said::Missing;
+            };
+            self.asking = Some(Asking {
+                args: args.iter().map(|&arg| arg.to_owned()).collect(),
+                child,
+                output: Vec::new(),
+                until: Instant::now() + Duration::from_millis(wait.unwrap_or(DEFAULT_WAIT)),
+            });
         }
-        // The shell may have collected it with its own children already.
-        let _ = child.wait();
-        match output {
-            Some(output) => Asked::Answered(String::from_utf8_lossy(&output).into_owned()),
-            None => Asked::Late,
+        let Some(asking) = &mut self.asking else {
+            return Said::Missing;
+        };
+        if asking.read() {
+            let output = std::mem::take(&mut asking.output);
+            self.asking = None;
+            return Said::Answered(String::from_utf8_lossy(&output).into_owned());
         }
+        if Instant::now() < asking.until {
+            self.waiting = true;
+            return Said::Pending;
+        }
+        self.asking = None;
+        Said::Late
     }
 
     /// Whether carapace has words for the command `name`. What it lists is asked for
     /// once; an answer that did not come in time is asked for again the next time.
     fn knows(&mut self, shell: &Shell, name: &str) -> bool {
         if self.known.is_none() {
-            let listing = match Self::carapace(shell, &["--list"]) {
-                Asked::Answered(listing) => listing,
-                Asked::Missing => String::new(),
-                Asked::Late => return false,
+            if self.unlisted {
+                return false;
+            }
+            let listing = match self.carapace(shell, &["--list"]) {
+                Said::Answered(listing) => listing,
+                Said::Missing => String::new(),
+                Said::Pending => return false,
+                Said::Late => {
+                    self.unlisted = true;
+                    return false;
+                }
             };
             self.known = Some(carapace::commands(&listing).into_iter().collect());
         }
@@ -242,16 +311,26 @@ impl Completer {
             .filter(|name| prefix.starts_with('.') || !name.starts_with('.'))
             .collect();
         names.sort_unstable();
+        // A value that the shell would split or take for a pattern is referred to between
+        // double quotes.
+        let quoted = referred
+            .as_ref()
+            .is_some_and(|value| value.contains(UNSAFE_UNQUOTED));
+        let written = if quoted {
+            format!("\"{}\"{}", &typed[..reference], &typed[reference..])
+        } else {
+            typed.to_owned()
+        };
         let fitting = matcher::best(names.iter().map(String::as_str), prefix);
         let candidates = fitting
             .into_iter()
-            .map(|index| self.file(shell, &directory, typed, &names[index]));
+            .map(|index| self.file(shell, &directory, &written, &names[index]));
         let candidates =
             candidates.filter(|candidate| wanted == Wanted::Any || candidate.end == End::Open);
         Completion {
             start,
             quoting: if referred.is_some() {
-                Quoting::ShellAfterReference(reference)
+                Quoting::ShellAfterReference(reference + if quoted { 2 } else { 0 })
             } else if typed.starts_with('~') {
                 Quoting::ShellAfterTilde
             } else {
@@ -377,18 +456,20 @@ impl Completer {
         // With bridges set up, carapace can ask the completions of other shells for
         // commands it has no words of its own for.
         let bridged = shell.variable("CARAPACE_BRIDGES").is_some();
-        if !self.knows(shell, name) && !bridged {
+        let known = self.knows(shell, name);
+        // Not known may mean that what carapace lists is still waited for.
+        if self.waiting || !(known || bridged) {
             return None;
         }
         let mut args = vec![name, "export"];
         args.push(name);
         args.extend(words[1..].iter().map(String::as_str));
         args.push(current);
-        let Asked::Answered(answer) = Self::carapace(shell, &args) else {
+        let Said::Answered(answer) = self.carapace(shell, &args) else {
             return None;
         };
         let mut candidates = carapace::candidates(&answer).ok()?;
-        if candidates.is_empty() && !self.knows(shell, name) {
+        if candidates.is_empty() && !known {
             return None;
         }
         // Carapace leaves out what does not fit the word; an answer that does not is
@@ -518,7 +599,8 @@ impl Completer {
                 From::Files => Some(self.files(shell, word, Wanted::Any)),
             };
             // Whoever knows the command has the last word on it, even if that is none.
-            if found.is_some() {
+            // While carapace is waited for, nobody after it is asked.
+            if found.is_some() || self.waiting {
                 return found;
             }
         }
@@ -556,13 +638,38 @@ impl Completer {
         }
     }
 
-    /// What the word that ends `before`, the text before the cursor, can become.
-    pub(crate) fn complete(&mut self, shell: &mut Shell, before: &str) -> Option<Completion> {
-        let mut completion = self.at(shell, before, 0)?;
-        let mut seen = HashSet::new();
-        completion
-            .candidates
-            .retain(|candidate| seen.insert(candidate.value.clone()));
-        Some(completion)
+    /// What the word that ends `before`, the text before the cursor, can become. Carapace
+    /// is not waited for: while it runs, the answer says what to wait on, and the same
+    /// question put again goes on from there.
+    pub(crate) fn complete(&mut self, shell: &mut Shell, before: &str) -> Asked {
+        self.waiting = false;
+        let completion = self.at(shell, before, 0);
+        if !self.waiting {
+            // Nothing is left running that no question will look at again.
+            self.asking = None;
+            self.unlisted = false;
+        }
+        if let Some(asking) = &self.asking
+            && let Some(output) = &asking.child.stdout
+        {
+            return Asked::Waiting {
+                fd: output.as_raw_fd(),
+                until: asking.until,
+            };
+        }
+        Asked::Answered(completion.map(|mut completion| {
+            let mut seen = HashSet::new();
+            completion
+                .candidates
+                .retain(|candidate| seen.insert(candidate.value.clone()));
+            completion
+        }))
+    }
+
+    /// Stops what is being waited for.
+    pub(crate) fn forget(&mut self) {
+        self.asking = None;
+        self.waiting = false;
+        self.unlisted = false;
     }
 }

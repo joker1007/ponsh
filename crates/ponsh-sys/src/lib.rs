@@ -1178,6 +1178,8 @@ pub fn pending_signal() -> Option<i32> {
 
 /// The number of the signal a terminal sends for its interrupt key.
 pub const SIGINT: i32 = libc::SIGINT;
+/// The signal that ends a process, which cannot ignore or catch it.
+pub const SIGKILL: i32 = libc::SIGKILL;
 /// The number of the signal a terminal sends for its quit key.
 pub const SIGQUIT: i32 = libc::SIGQUIT;
 /// The number of the signal that tells a process its terminal is gone.
@@ -1423,8 +1425,9 @@ pub fn wait_readable(fds: &[Fd], timeout: Option<std::time::Duration>) -> io::Re
             revents: 0,
         })
         .collect();
+    // Rounded up: a wait that ends before its time is asked for again, in a tight loop.
     let wait = timeout.map_or(-1, |timeout| {
-        c_int::try_from(timeout.as_millis()).unwrap_or(c_int::MAX)
+        c_int::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(c_int::MAX)
     });
     let count = libc::nfds_t::try_from(polled.len()).expect("a handful of descriptors");
     // SAFETY: the pointer and the count describe `polled`, which poll fills in place.
