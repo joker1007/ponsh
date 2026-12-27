@@ -8,6 +8,7 @@ use std::{env, fs, io, thread};
 use ponsh_interp::Shell;
 
 mod complete;
+mod files;
 mod highlight;
 mod interactive;
 mod prompt;

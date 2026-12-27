@@ -100,14 +100,18 @@ fn retry(mut call: impl FnMut() -> io::Result<c_int>) -> io::Result<c_int> {
 /// Creates a copy of the calling process.
 ///
 /// The shell does all its work on one thread, so the child can go on running any code.
+/// Other threads must hold no lock that the child could need, but for the allocator's,
+/// which the C library sets right in the child.
 ///
 /// # Errors
 ///
 /// Returns the system's error when no process can be created.
 pub fn fork() -> io::Result<Fork> {
     // SAFETY: fork has no preconditions. The child of a multi-threaded process may only call
-    // async-signal-safe functions. The shell has one thread that does all its work; the only
-    // other one, the main thread, waits for it and holds no lock that the child could need.
+    // async-signal-safe functions. The shell has one thread that does all its work. The main
+    // thread waits for it and holds no lock that the child could need. The thread that looks
+    // files up for the editor allocates, which the C library makes safe across fork, and
+    // uses channels that the child never touches.
     let pid = unsafe { libc::fork() };
     match check(pid)? {
         0 => Ok(Fork::Child),

@@ -357,6 +357,17 @@ fn a_shell_that_remembers_nothing_leaves_the_history_file_alone() {
 }
 
 #[test]
+fn a_file_that_a_command_made_is_drawn_as_a_file_on_the_next_line() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.run("echo zzfile", "zzfile");
+    terminal.send("touch zzfile\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo zzfile");
+    terminal.expect("\x1b[4mzzfile");
+}
+
+#[test]
 fn what_fc_runs_is_remembered_in_its_place() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

@@ -20,6 +20,7 @@ use ponsh_line::layout::Prompts;
 use ponsh_line::{Context, Custom, Editor, Outcome, Span};
 
 use crate::complete::Completer;
+use crate::files::Files;
 use crate::highlight;
 use crate::prompt::{Prompter, Waiting};
 
@@ -33,23 +34,23 @@ struct Typing<'a> {
     completer: &'a mut Completer,
     /// Prompts that are still being drawn.
     pending: Option<Waiting>,
-    /// Whether the words seen so far name commands and files: the same word is asked
-    /// about at every key.
+    /// Whether the words seen so far name commands: the same word is asked about at every
+    /// key.
     commands: HashMap<String, bool>,
-    files: HashMap<String, bool>,
+    files: &'a mut Files,
+}
+
+/// `word` with the home directory in the place of a tilde at its start.
+fn with_home(shell: &Shell, word: &str) -> String {
+    let rest = match word.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
+        _ => return word.to_owned(),
+    };
+    let home = shell.variable("HOME").unwrap_or_default();
+    format!("{}{rest}", String::from_utf8_lossy(&home))
 }
 
 impl Typing<'_> {
-    /// `word` with the home directory in the place of a tilde at its start.
-    fn with_home(&self, word: &str) -> String {
-        let rest = match word.strip_prefix('~') {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
-            _ => return word.to_owned(),
-        };
-        let home = self.shell.variable("HOME").unwrap_or_default();
-        format!("{}{rest}", String::from_utf8_lossy(&home))
-    }
-
     /// Hands the text to the editor the user has chosen and takes what it leaves.
     fn edit_elsewhere(&mut self, buffer: &mut Buffer) {
         let name = format!("ponsh-edit-{}.sh", std::process::id());
@@ -83,7 +84,7 @@ impl highlight::Lookup for Typing<'_> {
         if let Some(&known) = self.commands.get(word) {
             return known;
         }
-        let name = self.with_home(word.strip_prefix('\\').unwrap_or(word));
+        let name = with_home(self.shell, word.strip_prefix('\\').unwrap_or(word));
         let found = self.shell.command_word(&name).is_some();
         self.commands.insert(word.to_owned(), found);
         found
@@ -93,12 +94,8 @@ impl highlight::Lookup for Typing<'_> {
         if word.starts_with('-') || word.len() > 255 || word.contains(['*', '?', '[']) {
             return false;
         }
-        if let Some(&known) = self.files.get(word) {
-            return known;
-        }
-        let found = std::fs::symlink_metadata(self.with_home(word)).is_ok();
-        self.files.insert(word.to_owned(), found);
-        found
+        let Typing { shell, files, .. } = self;
+        files.has(word, || PathBuf::from(with_home(shell, word)))
     }
 }
 
@@ -188,7 +185,7 @@ impl Context for Typing<'_> {
         if self.shell.has_deferred() {
             self.shell.run_all_deferred();
             self.commands.clear();
-            self.files.clear();
+            self.files.forget();
         }
         self.completer.complete(self.shell, before)
     }
@@ -201,7 +198,7 @@ impl Context for Typing<'_> {
         self.shell.run_deferred();
         // The commands and files there are may have changed.
         self.commands.clear();
-        self.files.clear();
+        self.files.forget();
     }
 }
 
@@ -270,6 +267,7 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
     let mut editor = Editor::new(ponsh_sys::STDIN, ponsh_sys::STDERR);
     let mut prompter = Prompter::default();
     let mut completer = Completer::default();
+    let mut files = Files::default();
     let mut warned_of_jobs = false;
     // A shell that has read what its user wants kept of the history tidies the file.
     let mut tidies = startup == Startup::File;
@@ -288,13 +286,15 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
                 warn("cannot read the history", &error);
             }
         });
+        // The command that just ran may have made files, or removed them.
+        files.forget();
         let mut typing = Typing {
             shell: &mut *shell,
             prompter: &mut prompter,
             completer: &mut completer,
             pending,
             commands: HashMap::new(),
-            files: HashMap::new(),
+            files: &mut files,
         };
         let read = editor.read_line(&prompts, &mut typing);
         let unfinished = typing.pending.take();
