@@ -63,6 +63,46 @@ const DEFAULT_PROMPT: &str = "\\s\\$ ";
 /// The prompt before the further lines of a command in a shell whose `PS2` is not set.
 const DEFAULT_CONTINUATION: &str = "> ";
 
+/// The byte that the octal digit `first` and up to two more that follow it in `rest`
+/// stand for.
+fn octal_byte(first: char, rest: &mut Peekable<Chars<'_>>) -> Option<u8> {
+    let mut value = first.to_digit(8)?;
+    for _ in 0..2 {
+        let Some(digit) = rest.peek().and_then(|next| next.to_digit(8)) else {
+            break;
+        };
+        value = value * 8 + digit;
+        rest.next();
+    }
+    // As in bash, what does not fit a byte loses its high bit.
+    Some(value.to_le_bytes()[0])
+}
+
+/// The bytes that the octal escape whose first digit is `first`, and the octal escapes
+/// that follow it at once, stand for: together they may be one character. A byte that
+/// is zero is left out, as a text cannot hold it.
+fn octal_bytes(first: char, rest: &mut Peekable<Chars<'_>>) -> Vec<u8> {
+    let mut bytes: Vec<u8> = octal_byte(first, rest).into_iter().collect();
+    loop {
+        let mut ahead = rest.clone();
+        let next = (ahead.next() == Some('\\')).then(|| ahead.next()).flatten();
+        let Some(byte) = next.and_then(|digit| octal_byte(digit, &mut ahead)) else {
+            bytes.retain(|&byte| byte != 0);
+            return bytes;
+        };
+        bytes.push(byte);
+        *rest = ahead;
+    }
+}
+
+/// Whether the marks around what does not move the cursor are put into a prompt: they
+/// are for a line editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Marks {
+    Kept,
+    Dropped,
+}
+
 /// The format, in the notation of `strftime`, of the time that the escape `escape` of a
 /// prompt stands for; `None` if it is not one for a time. The format of `\D{...}` is
 /// taken from `rest`.
@@ -169,12 +209,12 @@ impl Shell {
     fn prompt_or(&mut self, name: &str, unset: &str) -> String {
         let raw = self.variable(name);
         let raw = raw.map_or_else(|| unset.to_owned(), |raw| lossy(&raw).into_owned());
-        self.expand_prompt(&raw)
+        self.expand_prompt(&raw, Marks::Kept)
     }
 
     /// The prompt that `raw` describes, which is what `${name@P}` gives too.
-    pub(crate) fn expand_prompt(&mut self, raw: &str) -> String {
-        let decoded = self.decode_prompt(raw);
+    pub(crate) fn expand_prompt(&mut self, raw: &str, marks: Marks) -> String {
+        let decoded = self.decode_prompt(raw, marks);
         if !decoded.contains(['$', '`', '\\']) {
             return decoded;
         }
@@ -183,7 +223,12 @@ impl Shell {
         let mut characters = decoded.chars().peekable();
         while let Some(character) = characters.next() {
             match character {
-                '\\' if characters.peek() == Some(&'"') => source.push_str("\\\\"),
+                // A backslash and what it quotes stay together; one at the end stands
+                // for itself.
+                '\\' => match characters.next() {
+                    Some(quoted) => source.extend(['\\', quoted]),
+                    None => source.push_str("\\\\"),
+                },
                 '"' => source.push_str("\\\""),
                 _ => source.push(character),
             }
@@ -222,7 +267,7 @@ impl Shell {
         }
     }
 
-    fn decode_prompt(&self, raw: &str) -> String {
+    fn decode_prompt(&self, raw: &str, marks: Marks) -> String {
         let text = |name: &str| self.variable(name).map(|value| lossy(&value).into_owned());
         let directory = || self.short_directory();
         // What a variable or a directory name holds is text, not something to expand.
@@ -263,6 +308,7 @@ impl Shell {
                 'e' => out.push('\u{1b}'),
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
+                '[' | ']' if marks == Marks::Dropped => {}
                 '[' => out.push('\u{1}'),
                 ']' => out.push('\u{2}'),
                 's' => {
@@ -302,19 +348,11 @@ impl Shell {
                     out.push_str(&number.to_string());
                 }
                 '0'..='7' => {
-                    let mut value = escape.to_digit(8).unwrap_or(0);
-                    for _ in 0..2 {
-                        let Some(digit) = characters.peek().and_then(|next| next.to_digit(8))
-                        else {
-                            break;
-                        };
-                        value = value * 8 + digit;
-                        characters.next();
-                    }
-                    out.extend(char::from_u32(value));
+                    let bytes = octal_bytes(escape, &mut characters);
+                    out.push_str(&String::from_utf8_lossy(&bytes));
                 }
-                // The expansion that follows takes the backslash for a quote.
-                '\\' => out.push_str("\\\\"),
+                // One backslash, which the expansion that follows takes for a quote.
+                '\\' => out.push('\\'),
                 other => {
                     out.push('\\');
                     out.push(other);

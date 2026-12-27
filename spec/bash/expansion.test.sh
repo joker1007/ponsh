@@ -87,3 +87,24 @@ $HOME|$who|me|%Y lit|\|Ax|\D
 sub /
 []
 ## END
+
+#### backslashes and octal escapes of a prompt
+x=1
+for p in '\\$x' '\\\$x' '\\$' '\"' '\q\z\\\"\x' 'a\' '\303\251' '\0' '\12' '\101\102' '\1010' '"q"'; do
+  printf '%s -> ' "$p"; printf '%s' "${p@P}" | od -An -c | tr -s ' '
+done
+p=$'a\001b\[c\]'; printf '%s' "${p@P}" | od -An -c | tr -s ' '
+## STDOUT:
+\\$x ->  $ x
+\\\$x ->  \ 1
+\\$ ->  $
+\" ->  "
+\q\z\\\"\x ->  \ q \ z \ " \ x
+a\ ->  a \
+\303\251 ->  303 251
+\0 -> \12 ->  \n
+\101\102 ->  A B
+\1010 ->  A 0
+"q" ->  " q "
+ a 001 b c
+## END

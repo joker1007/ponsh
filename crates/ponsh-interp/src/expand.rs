@@ -14,6 +14,7 @@ use ponsh_syntax::ast::{
 
 use crate::escape::{self, Dialect};
 use crate::fields::{Field, Fields};
+use crate::interactive::Marks;
 use crate::shell::{Chunk, Exec, Flow, Shell};
 use crate::util::{Bytes, c_string, char_len, chars, int_bytes, is_name, lossy};
 use crate::vars::{Value, Var};
@@ -1003,11 +1004,9 @@ impl Shell {
                     "u" => value.map(|text| change_case(text, true, false, None)),
                     "L" => value.map(|text| change_case(text, false, true, None)),
                     "E" => value.map(|text| escape::unescape(text, Dialect::AnsiC).0),
-                    // The marks around what does not move the cursor are for a line editor.
                     "P" => value.map(|text| {
-                        let mut prompt = self.expand_prompt(&lossy(text)).into_bytes();
-                        prompt.retain(|byte| !matches!(byte, 1 | 2));
-                        prompt
+                        self.expand_prompt(&lossy(text), Marks::Dropped)
+                            .into_bytes()
                     }),
                     "a" => Val::Scalar(Some(self.attribute_flags(name))),
                     "A" => match value {
