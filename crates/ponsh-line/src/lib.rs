@@ -135,6 +135,12 @@ pub trait Context {
         None
     }
 
+    /// The prompt before the further lines of a command. It is asked for when a line first
+    /// has more than one.
+    fn continuation(&mut self) -> String {
+        String::new()
+    }
+
     /// A descriptor to wait on besides the keys: when it can be read,
     /// [`Context::ready`] is called.
     fn watch(&self) -> Option<Fd> {
@@ -235,6 +241,10 @@ pub struct Editor {
     prompt: Prompt,
     /// The prompt at the right end of the row the text starts in.
     right: Prompt,
+    /// The prompt before the further lines of the text, once there has been such a line.
+    continuation: Option<Prompt>,
+    /// The modes of the terminal while a line is read.
+    editing: Option<TerminalModes>,
     /// The place in the history that is shown; its length while the new line is.
     index: usize,
     /// The new line, kept while the history is shown.
@@ -271,6 +281,44 @@ pub struct Editor {
     styles: Styles,
     /// The keys that led to the widget that runs.
     keys: Vec<u8>,
+}
+
+/// What is being drawn, and where on the screen the drawing has got to.
+struct Canvas {
+    out: String,
+    position: Position,
+    columns: usize,
+}
+
+impl Canvas {
+    /// Draws a character.
+    fn put(&mut self, character: char) {
+        self.position.advance(character, self.columns);
+        match character {
+            '\n' => self.out.push_str("\x1b[K\r\n"),
+            // Shown the way a terminal echoes it: control-A as ^A.
+            _ if character.is_control() => {
+                self.out.push('^');
+                let shown = char::from_u32(u32::from(character) ^ 0x40);
+                self.out.push(shown.unwrap_or('?'));
+            }
+            _ => self.out.push(character),
+        }
+    }
+
+    /// Draws a character of the text that is typed: a further line of it starts with
+    /// `continuation`, the prompt for such lines.
+    fn typed(&mut self, character: char, continuation: Option<&Prompt>) {
+        self.put(character);
+        if character == '\n'
+            && let Some(continuation) = continuation
+        {
+            self.out.push_str(&continuation.written);
+            for shown in continuation.shown.chars() {
+                self.position.advance(shown, self.columns);
+            }
+        }
+    }
 }
 
 /// How a menu was left.
@@ -359,6 +407,8 @@ impl Editor {
             pending: Vec::new(),
             pushed: VecDeque::new(),
             buffer: Buffer::default(),
+            continuation: None,
+            editing: None,
             prompt: Prompt::default(),
             right: Prompt::default(),
             index: 0,
@@ -394,6 +444,7 @@ impl Editor {
         let modes = ponsh_sys::terminal_modes(self.input)?;
         let editing = modes.for_editing();
         ponsh_sys::set_terminal_modes(self.input, &editing)?;
+        self.editing = Some(editing);
         let mut restore = Restore {
             input: self.input,
             output: self.output,
@@ -412,6 +463,7 @@ impl Editor {
         ponsh_sys::write_all(self.output, start.as_bytes())?;
         ponsh_sys::write_all(self.output, PASTE_ON)?;
         self.set_prompts(prompts);
+        self.continuation = None;
         self.buffer.set("");
         self.buffer.set_word_chars(&context.word_chars());
         self.index = context.history_len();
@@ -1272,93 +1324,50 @@ impl Editor {
     /// puts the cursor in its place.
     fn draw(&mut self, context: &mut dyn Context) -> io::Result<()> {
         let columns = self.columns();
+        self.fetch_continuation(context)?;
         let spans = context.highlight(self.buffer.text());
-        let mut spans = spans.iter().peekable();
-        let mut out = String::new();
-        let mut position = Position::default();
+        let mut canvas = Canvas {
+            out: String::new(),
+            position: Position::default(),
+            columns,
+        };
         for character in self.prompt.shown.chars() {
-            position.advance(character, columns);
+            canvas.position.advance(character, columns);
         }
         // The prompt is drawn once; after that, only what follows it.
-        let kept = std::mem::replace(&mut self.prompt_drawn, true) && position.col < columns;
+        let kept = std::mem::replace(&mut self.prompt_drawn, true) && canvas.position.col < columns;
         let up = if kept {
-            self.cursor_row.saturating_sub(position.row)
+            self.cursor_row.saturating_sub(canvas.position.row)
         } else {
             self.cursor_row
         };
         if up > 0 {
-            let _ = write!(out, "\x1b[{up}A");
+            let _ = write!(canvas.out, "\x1b[{up}A");
         }
-        out.push('\r');
+        canvas.out.push('\r');
         if !kept {
-            out.push_str(&self.prompt.written);
-        } else if position.col > 0 {
-            let _ = write!(out, "\x1b[{}C", position.col);
+            canvas.out.push_str(&self.prompt.written);
+        } else if canvas.position.col > 0 {
+            let _ = write!(canvas.out, "\x1b[{}C", canvas.position.col);
         }
-        let put = |out: &mut String, position: &mut Position, character: char| {
-            position.advance(character, columns);
-            match character {
-                '\n' => out.push_str("\x1b[K\r\n"),
-                // Shown the way a terminal echoes it: control-A as ^A.
-                _ if character.is_control() => {
-                    out.push('^');
-                    out.push(char::from_u32(u32::from(character) ^ 0x40).unwrap_or('?'));
-                }
-                _ => out.push(character),
-            }
-        };
-        let first_row = position.settled(columns).row;
-        let mut cursor = None;
-        let mut styled = None;
-        for (offset, character) in self.buffer.text().char_indices() {
-            if offset == self.buffer.cursor() {
-                cursor = Some(position.settled(columns));
-            }
-            if styled.is_some_and(|end| end <= offset) {
-                out.push_str("\x1b[0m");
-                styled = None;
-            }
-            while spans.peek().is_some_and(|span| span.end <= offset) {
-                spans.next();
-            }
-            if styled.is_none()
-                && let Some(span) = spans.peek()
-                && span.start <= offset
-            {
-                let _ = write!(out, "\x1b[{}m", span.style);
-                styled = Some(span.end);
-            }
-            put(&mut out, &mut position, character);
-        }
-        if styled.is_some() {
-            out.push_str("\x1b[0m");
-        }
-        let cursor = cursor.unwrap_or(position.settled(columns));
-        if !self.suggestion.is_empty() {
-            let plain = self.styles.suggestion.is_empty();
-            if !plain {
-                let _ = write!(out, "\x1b[{}m", self.styles.suggestion);
-            }
-            for character in self.suggestion.chars() {
-                put(&mut out, &mut position, character);
-            }
-            if !plain {
-                out.push_str("\x1b[0m");
-            }
-        }
-        self.draw_right(&mut out, &mut position, first_row, columns);
+        let first_row = canvas.position.settled(columns).row;
+        let cursor = self.draw_text(&mut canvas, &spans);
+        self.draw_right(&mut canvas.out, &mut canvas.position, first_row, columns);
         if let Some(message) = &self.message {
-            put(&mut out, &mut position, '\n');
+            canvas.put('\n');
             for character in message.chars() {
-                put(&mut out, &mut position, character);
+                canvas.put(character);
             }
         }
         for line in &self.menu {
             // Each line is narrower than the screen and carries its own colors.
-            put(&mut out, &mut position, '\n');
-            out.push_str(line);
-            position.col = drawn_width(line).min(columns.saturating_sub(1));
+            canvas.put('\n');
+            canvas.out.push_str(line);
+            canvas.position.col = drawn_width(line).min(columns.saturating_sub(1));
         }
+        let Canvas {
+            mut out, position, ..
+        } = canvas;
         if position.col >= columns {
             // The terminal has not moved on from the full row yet.
             out.push_str("\r\n");
@@ -1376,6 +1385,84 @@ impl Editor {
         self.cursor_row = cursor.row;
         self.end_row = end.row;
         ponsh_sys::write_all(self.output, out.as_bytes())
+    }
+
+    /// Asks for the prompt before the further lines of the text, the first time there is
+    /// such a line. Making it may run commands of the user: the keys that send signals do
+    /// so meanwhile, to stop one that does not end, and the line is drawn from its start
+    /// afterwards, as the commands may have written.
+    fn fetch_continuation(&mut self, context: &mut dyn Context) -> io::Result<()> {
+        let lines = self.buffer.text().contains('\n') || self.suggestion.contains('\n');
+        if !lines || self.continuation.is_some() {
+            return Ok(());
+        }
+        let Some(editing) = self.editing else {
+            return Ok(());
+        };
+        ponsh_sys::set_terminal_modes(self.input, &editing.with_signals())?;
+        self.continuation = Some(Prompt::new(&context.continuation()));
+        self.prompt_drawn = false;
+        ponsh_sys::set_terminal_modes(self.input, &editing)
+    }
+
+    /// Draws the text in the styles of `spans`, and the suggestion after it. Returns where
+    /// the cursor belongs.
+    fn draw_text(&self, canvas: &mut Canvas, spans: &[Span]) -> Position {
+        let columns = canvas.columns;
+        let continuation = self.continuation.as_ref();
+        let mut spans = spans.iter().peekable();
+        let mut cursor = None;
+        let mut styled = None;
+        for (offset, character) in self.buffer.text().char_indices() {
+            if offset == self.buffer.cursor() {
+                cursor = Some(canvas.position.settled(columns));
+            }
+            if styled.is_some_and(|end| end <= offset) {
+                canvas.out.push_str("\x1b[0m");
+                styled = None;
+            }
+            while spans.peek().is_some_and(|span| span.end <= offset) {
+                spans.next();
+            }
+            // The prompt of a further line is not drawn in the style of the text: a style
+            // ends before the line does, and starts again after the prompt.
+            if character == '\n' && styled.take().is_some() {
+                canvas.out.push_str("\x1b[0m");
+            }
+            if styled.is_none()
+                && character != '\n'
+                && let Some(span) = spans.peek()
+                && span.start <= offset
+            {
+                let _ = write!(canvas.out, "\x1b[{}m", span.style);
+                styled = Some(span.end);
+            }
+            canvas.typed(character, continuation);
+        }
+        if styled.is_some() {
+            canvas.out.push_str("\x1b[0m");
+        }
+        let cursor = cursor.unwrap_or(canvas.position.settled(columns));
+        let style = &self.styles.suggestion;
+        for line in self.suggestion.split_inclusive('\n') {
+            let (text, ended) = match line.strip_suffix('\n') {
+                Some(text) => (text, true),
+                None => (line, false),
+            };
+            if !style.is_empty() && !text.is_empty() {
+                let _ = write!(canvas.out, "\x1b[{style}m");
+            }
+            for character in text.chars() {
+                canvas.put(character);
+            }
+            if !style.is_empty() && !text.is_empty() {
+                canvas.out.push_str("\x1b[0m");
+            }
+            if ended {
+                canvas.typed('\n', continuation);
+            }
+        }
+        cursor
     }
 
     /// Moves below the text, after writing `mark` at its end, so that what comes next

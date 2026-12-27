@@ -1,5 +1,6 @@
 //! Where the prompts come from: the variable `PS1`, or a program that draws them.
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,6 +13,9 @@ const DEFAULT_WAIT: Duration = Duration::from_millis(50);
 
 /// How long the first prompt is waited for, when there is no last one to show.
 const FIRST_WAIT: Duration = Duration::from_secs(2);
+
+/// How long the prompt before the further lines of a command is waited for.
+const CONTINUATION_WAIT: Duration = Duration::from_millis(500);
 
 /// Prompts that a program is still drawing.
 #[derive(Debug)]
@@ -43,6 +47,8 @@ pub(crate) struct Prompter {
     warned: bool,
     /// What is known of the prompts of starship.
     starship: Slotted,
+    /// The prompt of starship before the further lines of a command, once it has drawn it.
+    continuation: Option<String>,
     /// Prompts of starship that had not arrived when the line was done.
     unfinished: Option<Box<Awaited>>,
 }
@@ -60,6 +66,24 @@ impl Prompter {
         let chosen = shell.variable("PONSH_PROMPT")?;
         let chosen = String::from_utf8_lossy(&chosen).into_owned();
         (!chosen.is_empty() && chosen != "ps1").then_some(chosen)
+    }
+
+    /// What a program that draws a prompt is told.
+    fn facts<'a>(
+        duration: Option<Duration>,
+        shell: &'a Shell,
+        environment: &'a [(OsString, OsString)],
+    ) -> Facts<'a> {
+        let columns =
+            ponsh_sys::terminal_size(ponsh_sys::STDERR).map_or(80, |(columns, _)| columns);
+        Facts {
+            status: shell.status(),
+            pipestatus: shell.pipe_statuses(),
+            duration,
+            jobs: shell.job_count(),
+            columns: usize::from(columns),
+            environment,
+        }
     }
 
     /// How long a prompt is waited for when there is one to show in its place.
@@ -84,17 +108,8 @@ impl Prompter {
             meanwhile(shell);
             return (Prompts::left(shell.prompt("PS1")), None);
         };
-        let columns =
-            ponsh_sys::terminal_size(ponsh_sys::STDERR).map_or(80, |(columns, _)| columns);
         let environment = shell.exported();
-        let facts = Facts {
-            status: shell.status(),
-            pipestatus: shell.pipe_statuses(),
-            duration: self.duration,
-            jobs: shell.job_count(),
-            columns: usize::from(columns),
-            environment: &environment,
-        };
+        let facts = Self::facts(self.duration, shell, &environment);
         let is_starship = Path::new(&program)
             .file_name()
             .is_some_and(|name| name == "starship");
@@ -158,6 +173,34 @@ impl Prompter {
                 (shown, Some(Waiting::Starship(Box::new(awaited))))
             }
             Err(error) => (self.failed(shell, &error), None),
+        }
+    }
+
+    /// The prompt before the further lines of a command: the one of starship, if that
+    /// draws the prompts, and else the one of `PS2`. Starship is waited for, and asked once:
+    /// its prompt for further lines is the same for every command.
+    pub(crate) fn continuation(&mut self, shell: &mut Shell) -> String {
+        if let Some(drawn) = &self.continuation {
+            return drawn.clone();
+        }
+        let starship = Self::program(shell).filter(|program| {
+            let name = Path::new(program).file_name();
+            name.is_some_and(|name| name == "starship")
+        });
+        let Some(program) = starship else {
+            return shell.continuation_prompt();
+        };
+        let environment = shell.exported();
+        let facts = Self::facts(self.duration, shell, &environment);
+        let drawn = ponsh_prompt::request(program.as_ref(), Part::Continuation, &facts, None)
+            .map_err(Late::Failed)
+            .and_then(|pending| pending.wait(CONTINUATION_WAIT));
+        match drawn {
+            Ok(prompt) => {
+                self.continuation = Some(prompt.clone());
+                prompt
+            }
+            Err(_) => shell.continuation_prompt(),
         }
     }
 

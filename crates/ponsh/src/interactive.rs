@@ -165,6 +165,10 @@ impl Context for Typing<'_> {
         custom
     }
 
+    fn continuation(&mut self) -> String {
+        self.prompter.continuation(self.shell)
+    }
+
     fn prompt(&mut self) -> Option<Prompts> {
         let (prompts, pending) = self.prompter.next(self.shell, |_| {});
         self.pending = pending;

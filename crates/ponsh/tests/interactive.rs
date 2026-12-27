@@ -508,6 +508,49 @@ fn the_colors_are_those_the_variable_asks_for() {
 }
 
 #[test]
+fn the_further_lines_of_a_command_start_with_their_prompt() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("echo \"one\r");
+    // The line break, which the terminal adds a return to, and the prompt after it.
+    terminal.expect("\x1b[K\r\r\n> ");
+    // The color of the text ends before the line does, and goes on after the prompt.
+    terminal.send("two");
+    terminal.expect("\x1b[33m\"one\x1b[0m\x1b[K\r\r\n> \x1b[33mtwo\x1b[0m");
+    terminal.send("\"\r");
+    terminal.expect("\r\none\r\ntwo\r\n");
+    terminal.expect(PROMPT);
+    // The variable says what the prompt is, with what does not show marked as in PS1.
+    terminal.send("PS2='\\[\\e[2m\\]more: \\[\\e[0m\\]'\r");
+    terminal.expect(PROMPT);
+    terminal.send("for x in a b\r");
+    terminal.expect("\x1b[K\r\r\n\x1b[2mmore: \x1b[0m");
+    // The cursor is where the text goes on, after the six columns of the prompt.
+    terminal.send("do echo $x; done");
+    terminal.expect("\r\x1b[22C");
+    terminal.send("\r");
+    terminal.expect("\r\na\r\nb\r\n");
+    terminal.expect(PROMPT);
+    // With nothing in the variable there is no prompt.
+    terminal.send("PS2=\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo \"three\r");
+    terminal.expect("\x1b[K\r\r\n\x1b[J");
+    terminal.send("four\"\r");
+    terminal.expect("\r\nthree\r\nfour\r\n");
+    terminal.expect(PROMPT);
+    // A command that the prompt runs can be stopped, and what it writes is drawn over.
+    terminal.send("PS2='$(echo noise >&2; sleep 30)> '\r");
+    terminal.expect(PROMPT);
+    terminal.send("printf '%s|' \"five\r");
+    terminal.expect("noise");
+    terminal.send("\x03");
+    terminal.expect("\x1b[K\r\r\n> ");
+    terminal.send("six\"\r");
+    terminal.expect("\r\nfive\r\nsix|");
+}
+
+#[test]
 fn an_earlier_command_is_suggested_and_taken() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

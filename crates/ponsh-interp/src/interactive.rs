@@ -46,6 +46,9 @@ struct HistoryRules {
 /// The prompt of a shell whose `PS1` is not set.
 const DEFAULT_PROMPT: &str = "\\s\\$ ";
 
+/// The prompt before the further lines of a command in a shell whose `PS2` is not set.
+const DEFAULT_CONTINUATION: &str = "> ";
+
 impl Shell {
     /// Runs one command line that was typed. Returns whether the shell goes on.
     pub fn run_line(&mut self, source: &[u8]) -> ControlFlow<()> {
@@ -111,8 +114,19 @@ impl Shell {
     /// are replaced, and then parameters and command substitutions are expanded. Text
     /// between `\[` and `\]` comes out between the bytes 1 and 2.
     pub fn prompt(&mut self, name: &str) -> String {
+        self.prompt_or(name, DEFAULT_PROMPT)
+    }
+
+    /// The prompt before the further lines of a command: the text of `PS2`, made as
+    /// [`Shell::prompt`] makes that of `PS1`.
+    pub fn continuation_prompt(&mut self) -> String {
+        self.prompt_or("PS2", DEFAULT_CONTINUATION)
+    }
+
+    /// The text of the prompt in the variable `name`, or of `unset` if it is not set.
+    fn prompt_or(&mut self, name: &str, unset: &str) -> String {
         let raw = self.variable(name);
-        let raw = raw.map_or_else(|| DEFAULT_PROMPT.to_owned(), |raw| lossy(&raw).into_owned());
+        let raw = raw.map_or_else(|| unset.to_owned(), |raw| lossy(&raw).into_owned());
         let decoded = self.decode_prompt(&raw);
         if !decoded.contains(['$', '`', '\\']) {
             return decoded;
