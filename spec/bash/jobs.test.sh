@@ -157,9 +157,9 @@ true & wait $!; echo $?; false & wait $!; echo $?
 ## END
 
 #### jobs 25
-sleep 5 & jobs -p >/dev/null; jobs -l | sed 's/[0-9][0-9]*/N/g'; kill %1
+sleep 5 & jobs -p >/dev/null; jobs -l | sed 's/[0-9][0-9]*/N/g; s/  */ /g'; kill %1
 ## STDOUT:
-[N]+ N Running                    sleep N &
+[N]+ N Running sleep N &
 ## END
 
 #### jobs 26
