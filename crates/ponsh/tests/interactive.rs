@@ -785,6 +785,27 @@ fn functions_are_called_around_commands() {
 }
 
 #[test]
+fn a_paste_that_never_ends_is_left_with_the_interrupt_key() {
+    // Three times what the editor takes for a pause, for a machine that is busy.
+    let pause = Duration::from_millis(1500);
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    // A paste that is held up on its way is still one paste: its line break runs nothing.
+    terminal.send("\x1b[200~echo held");
+    std::thread::sleep(pause);
+    terminal.send("\recho up\x1b[201~");
+    terminal.run("", "held\r\nup");
+    // One whose end never comes takes the keys, until the interrupt key after a pause.
+    terminal.send("\x1b[200~echo stuck");
+    std::thread::sleep(pause);
+    terminal.send("\x03");
+    terminal.run("", "stuck");
+    // In the middle of a paste the byte of that key is text like any other.
+    terminal.send("\x1b[200~echo a\x03b | od -An -c\x1b[201~");
+    terminal.run("", "   a 003   b  \\n");
+}
+
+#[test]
 fn changes_are_undone_and_unknown_keys_do_nothing() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

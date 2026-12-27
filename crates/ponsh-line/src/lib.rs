@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ponsh_complete::menu::{Menu, MenuStyles, drawn_width};
 use ponsh_complete::{Candidate, Completion, End, common_prefix};
@@ -198,6 +198,12 @@ const PASTE_OFF: &[u8] = b"\x1b[?2004l";
 
 /// What the terminal sends after pasted text.
 const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// How long nothing of a paste has to come before the interrupt key ends it.
+const PASTE_PAUSE: Duration = Duration::from_millis(500);
+
+/// The byte of the interrupt key, Control-C.
+const INTERRUPT: u8 = 0x03;
 
 /// The width assumed for a terminal that does not tell its size.
 const DEFAULT_COLUMNS: usize = 80;
@@ -872,16 +878,8 @@ impl Editor {
                 }
             }
             "bracketed-paste" => {
-                let mut pasted = Vec::new();
-                while !pasted.ends_with(PASTE_END) {
-                    match self.next_byte(context, None)? {
-                        Byte::Read(byte) => pasted.push(byte),
-                        Byte::Late | Byte::Signal => {}
-                        Byte::End => break,
-                    }
-                }
-                let pasted = pasted.strip_suffix(PASTE_END).unwrap_or(&pasted);
-                let text = String::from_utf8_lossy(pasted);
+                let pasted = self.read_paste(context)?;
+                let text = String::from_utf8_lossy(&pasted);
                 self.buffer
                     .insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
             }
@@ -1026,6 +1024,32 @@ impl Editor {
                 _ => return Ok(Chosen::Widget(name)),
             }
         }
+    }
+
+    /// Reads pasted text up to the mark that ends it.
+    ///
+    /// A paste whose mark never comes, from a terminal that was cut off in the middle of
+    /// one, would take every key from then on. It is not taken to have ended by itself
+    /// after a while, as the rest of a paste that was only held up would then be read as
+    /// keys, and its line breaks would run commands. But once it has paused, the interrupt
+    /// key ends it, with what has come of it.
+    fn read_paste(&mut self, context: &mut dyn Context) -> io::Result<Vec<u8>> {
+        let mut pasted = Vec::new();
+        let mut last = Instant::now();
+        while !pasted.ends_with(PASTE_END) {
+            // The wait ends now and then for the pause to be seen however the key comes.
+            match self.next_byte(context, Some(PASTE_PAUSE))? {
+                Byte::Read(INTERRUPT) if last.elapsed() >= PASTE_PAUSE => return Ok(pasted),
+                Byte::Read(byte) => {
+                    last = Instant::now();
+                    pasted.push(byte);
+                }
+                Byte::Late | Byte::Signal => {}
+                Byte::End => return Ok(pasted),
+            }
+        }
+        pasted.truncate(pasted.len() - PASTE_END.len());
+        Ok(pasted)
     }
 
     /// Runs a widget of the shell, with the terminal as programs expect it.
