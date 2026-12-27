@@ -1,7 +1,7 @@
 //! The shell a person types to: it prompts, reads a line with the editor, runs it and
 //! remembers it.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::error::Error;
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -13,7 +13,7 @@ use std::time::{Instant, SystemTime};
 
 use ponsh_complete::Completion;
 use ponsh_history::History;
-use ponsh_interp::Shell;
+use ponsh_interp::{CommandSearch, Shell};
 use ponsh_line::buffer::Buffer;
 use ponsh_line::keymap::Keymap;
 use ponsh_line::layout::Prompts;
@@ -34,9 +34,9 @@ struct Typing<'a> {
     completer: &'a mut Completer,
     /// Prompts that are still being drawn.
     pending: Option<Waiting>,
-    /// Whether the words seen so far name commands: the same word is asked about at every
-    /// key.
-    commands: HashMap<String, bool>,
+    /// The words seen so far that the shell has as commands itself: the same word is asked
+    /// about at every key.
+    commands: HashSet<String>,
     files: &'a mut Files,
     colors: &'a Colors,
 }
@@ -82,13 +82,24 @@ impl Typing<'_> {
 
 impl highlight::Lookup for Typing<'_> {
     fn is_command(&mut self, word: &str) -> bool {
-        if let Some(&known) = self.commands.get(word) {
-            return known;
+        if self.commands.contains(word) {
+            return true;
+        }
+        // Whether there is a program of the name is asked off this thread, which does not
+        // wait for a directory that does not answer.
+        if let Some(found) = self.files.program(word) {
+            return found;
         }
         let name = with_home(self.shell, word.strip_prefix('\\').unwrap_or(word));
-        let found = self.shell.command_word(&name).is_some();
-        self.commands.insert(word.to_owned(), found);
-        found
+        match self.shell.command_search(&name) {
+            CommandSearch::Programs(paths) => self.files.has_program(word, paths),
+            // What the shell has itself, it knows at once.
+            CommandSearch::Known(_) => {
+                self.commands.insert(word.to_owned());
+                true
+            }
+            _ => false,
+        }
     }
 
     fn is_file(&mut self, word: &str) -> bool {
@@ -305,7 +316,7 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
             prompter: &mut prompter,
             completer: &mut completer,
             pending,
-            commands: HashMap::new(),
+            commands: HashSet::new(),
             files: &mut files,
             colors: &colors,
         };

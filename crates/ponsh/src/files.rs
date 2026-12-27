@@ -1,7 +1,8 @@
-//! Whether the words of a command line name files, asked without waiting for a file system
-//! that does not answer.
+//! Whether the words of a command line name files and programs, asked without waiting for
+//! a file system that does not answer.
 //!
-//! The line is colored at every key, and a word that may be a file is looked up for that.
+//! The line is colored at every key, and a word that may be a file is looked up for that,
+//! as is a word that may be a program, in every directory of `PATH`.
 //! On a network file system whose server is gone the lookup takes seconds, or forever, and
 //! typing must not wait for it. So another thread does the looking up. The editor waits
 //! for it for a moment, which is far more than a file system that is there needs; after
@@ -10,27 +11,53 @@
 //! question behind it would only wait as well.
 
 use std::collections::HashMap;
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::Duration;
+
+use ponsh_sys::Access;
 
 /// How long the editor waits for an answer before it draws the line without it. A lookup
 /// on a disk takes microseconds; a key that is drawn this much later is not yet felt.
 const PATIENCE: Duration = Duration::from_millis(10);
 
-/// Looks a path up: whether there is a file with that name.
-type Lookup = fn(&Path) -> bool;
+/// What is asked about a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Want {
+    /// Whether there is a file of that name.
+    File,
+    /// Whether there is a program of that name that can be run.
+    Program,
+}
 
-/// A question to the thread, and its answer: the word that was typed, and which lot of
-/// words it belongs to.
+/// Looks a path up: whether it is what is wanted.
+type Lookup = fn(Want, &Path) -> bool;
+
+fn look_up(want: Want, path: &Path) -> bool {
+    match want {
+        Want::File => std::fs::symlink_metadata(path).is_ok(),
+        Want::Program => {
+            let is_file = std::fs::metadata(path).is_ok_and(|file| file.is_file());
+            let name = CString::new(path.as_os_str().as_bytes());
+            is_file && name.is_ok_and(|name| ponsh_sys::can_access(&name, Access::Execute))
+        }
+    }
+}
+
+/// A question to the thread, and its answer: the word that was typed, which lot of words
+/// it belongs to, and the paths of which one is to be what is wanted.
 struct Question {
     lot: u64,
+    want: Want,
     word: String,
-    path: PathBuf,
+    paths: Vec<PathBuf>,
 }
 
 struct Answer {
     lot: u64,
+    want: Want,
     word: String,
     found: bool,
 }
@@ -44,7 +71,9 @@ struct Worker {
 pub(crate) struct Files {
     lookup: Lookup,
     patience: Duration,
-    known: HashMap<String, bool>,
+    /// Whether the words that were asked about name files, and whether they name programs.
+    named: HashMap<String, bool>,
+    programs: HashMap<String, bool>,
     /// Counts up whenever what is known is dropped: an answer to an older question says
     /// nothing any more.
     lot: u64,
@@ -55,7 +84,7 @@ pub(crate) struct Files {
 
 impl Default for Files {
     fn default() -> Self {
-        Files::with(|path| std::fs::symlink_metadata(path).is_ok())
+        Files::with(look_up)
     }
 }
 
@@ -64,7 +93,8 @@ impl Files {
         Files {
             lookup,
             patience: PATIENCE,
-            known: HashMap::new(),
+            named: HashMap::new(),
+            programs: HashMap::new(),
             lot: 0,
             asked: false,
             worker: None,
@@ -73,15 +103,40 @@ impl Files {
 
     /// Drops what is known: the files there are may have changed.
     pub(crate) fn forget(&mut self) {
-        self.known.clear();
+        self.named.clear();
+        self.programs.clear();
         self.lot += 1;
     }
 
     /// Whether `word`, which stands for `path`, names a file, as far as that is known by
     /// now: a file system that takes its time has its files drawn as files later.
     pub(crate) fn has(&mut self, word: &str, path: impl FnOnce() -> PathBuf) -> bool {
+        self.ask(Want::File, word, || vec![path()])
+    }
+
+    /// Whether `word` names a program, as far as that is known by now, if the question was
+    /// asked before.
+    pub(crate) fn program(&mut self, word: &str) -> Option<bool> {
         self.take_answers();
-        if let Some(&known) = self.known.get(word) {
+        self.programs.get(word).copied()
+    }
+
+    /// Whether `word` names a program: whether one of `paths` is a file that can be run,
+    /// as far as that is known by now.
+    pub(crate) fn has_program(&mut self, word: &str, paths: Vec<PathBuf>) -> bool {
+        self.ask(Want::Program, word, || paths)
+    }
+
+    fn known(&mut self, want: Want) -> &mut HashMap<String, bool> {
+        match want {
+            Want::File => &mut self.named,
+            Want::Program => &mut self.programs,
+        }
+    }
+
+    fn ask(&mut self, want: Want, word: &str, paths: impl FnOnce() -> Vec<PathBuf>) -> bool {
+        self.take_answers();
+        if let Some(&known) = self.known(want).get(word) {
             return known;
         }
         if self.asked {
@@ -89,14 +144,16 @@ impl Files {
         }
         let question = Question {
             lot: self.lot,
+            want,
             word: word.to_owned(),
-            path: path(),
+            paths: paths(),
         };
         let patience = self.patience;
         let Some(worker) = self.worker() else {
             // Without a thread the question is answered here, as slowly as it may be.
-            let found = (self.lookup)(&question.path);
-            self.known.insert(question.word, found);
+            let lookup = self.lookup;
+            let found = question.paths.iter().any(|path| lookup(want, path));
+            self.known(want).insert(question.word, found);
             return found;
         };
         let answered = match worker.questions.send(question) {
@@ -139,7 +196,7 @@ impl Files {
     fn take(&mut self, answer: Answer) {
         self.asked = false;
         if answer.lot == self.lot {
-            self.known.insert(answer.word, answer.found);
+            self.known(answer.want).insert(answer.word, answer.found);
         }
     }
 
@@ -150,9 +207,21 @@ impl Files {
             let (answer, answers) = mpsc::channel();
             let lookup = self.lookup;
             let looking = move || {
-                for Question { lot, word, path } in asked {
-                    let found = lookup(&path);
-                    if answer.send(Answer { lot, word, found }).is_err() {
+                for question in asked {
+                    let Question {
+                        lot,
+                        want,
+                        word,
+                        paths,
+                    } = question;
+                    let found = paths.iter().any(|path| lookup(want, path));
+                    let answer = answer.send(Answer {
+                        lot,
+                        want,
+                        word,
+                        found,
+                    });
+                    if answer.is_err() {
                         break;
                     }
                 }
@@ -201,7 +270,7 @@ mod tests {
     #[test]
     fn a_file_system_that_does_not_answer_is_not_waited_for() {
         const SLOW: Duration = Duration::from_millis(300);
-        let mut files = Files::with(|path| {
+        let mut files = Files::with(|_, path| {
             if path.starts_with("/slow") {
                 std::thread::sleep(SLOW);
             }
@@ -224,7 +293,7 @@ mod tests {
     #[test]
     fn an_answer_to_a_question_from_before_is_dropped() {
         const SLOW: Duration = Duration::from_millis(100);
-        let mut files = Files::with(|_| {
+        let mut files = Files::with(|_, _| {
             std::thread::sleep(SLOW);
             true
         });
@@ -232,6 +301,60 @@ mod tests {
         files.forget();
         std::thread::sleep(SLOW * 3);
         files.take_answers();
-        assert!(files.known.is_empty());
+        assert!(files.named.is_empty());
+    }
+
+    #[test]
+    fn a_program_is_the_first_file_of_its_name_that_can_be_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let in_directory = |directory: &str, name: &str| {
+            let directory = scratch.path().join(directory);
+            std::fs::create_dir_all(&directory).expect("the directory is made");
+            directory.join(name)
+        };
+        // A file that cannot be run, a directory, and then the program.
+        let plain = in_directory("one", "tool");
+        std::fs::write(&plain, "").expect("the file is written");
+        std::fs::create_dir(in_directory("two", "tool")).expect("the directory is made");
+        let program = in_directory("three", "tool");
+        std::fs::write(&program, "").expect("the file is written");
+        let runs = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&program, runs).expect("the mode is set");
+        let candidates = |name: &str| {
+            let directories = ["one", "two", "missing", "three"];
+            let paths = directories.map(|directory| scratch.path().join(directory).join(name));
+            paths.to_vec()
+        };
+        let mut files = Files {
+            patience: Duration::from_secs(60),
+            ..Files::default()
+        };
+        assert_eq!(files.program("tool"), None);
+        assert!(files.has_program("tool", candidates("tool")));
+        assert_eq!(files.program("tool"), Some(true));
+        assert!(!files.has_program("other", candidates("other")));
+        assert!(!files.has_program("early", candidates("tool")[..3].to_vec()));
+        // A word is asked about as a file and as a program apart from each other.
+        assert!(files.has("early", || plain.clone()));
+        assert_eq!(files.program("early"), Some(false));
+    }
+
+    #[test]
+    fn a_directory_of_programs_that_does_not_answer_is_not_waited_for() {
+        const SLOW: Duration = Duration::from_millis(300);
+        let mut files = Files::with(|_, path| {
+            if path.starts_with("/slow") {
+                std::thread::sleep(SLOW);
+            }
+            path.starts_with("/bin")
+        });
+        let paths = || vec![PathBuf::from("/slow/tool"), PathBuf::from("/bin/tool")];
+        let started = Instant::now();
+        assert!(!files.has_program("tool", paths()));
+        assert!(started.elapsed() < SLOW / 2, "{:?}", started.elapsed());
+        std::thread::sleep(SLOW * 2);
+        assert_eq!(files.program("tool"), Some(true));
     }
 }

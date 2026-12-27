@@ -20,5 +20,5 @@ mod util;
 mod vars;
 
 pub use complete::{Behavior, Origin, Programmed, Source};
-pub use interactive::CommandWord;
+pub use interactive::{CommandSearch, CommandWord};
 pub use shell::Shell;

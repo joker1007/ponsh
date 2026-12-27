@@ -7,6 +7,7 @@
 
 use crate::escape::{self, Dialect};
 use crate::exec::{Assign, Rhs};
+use crate::interactive::CommandSearch;
 use crate::shell::{Exec, Flow, Shell};
 use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int};
 use crate::vars::{Value, Var};
@@ -1144,6 +1145,15 @@ fn every_kind(shell: &Shell, name: &[u8]) -> Vec<Kind> {
 }
 
 fn classify(shell: &mut Shell, name: &[u8]) -> Option<Kind> {
+    if let Some(kind) = classify_without_files(shell, name) {
+        return Some(kind);
+    }
+    let path = shell.find_command(name)?;
+    crate::test::is_executable_file(&path).then_some(Kind::File(path))
+}
+
+/// What `name` stands for if the shell knows that without looking at any file.
+fn classify_without_files(shell: &Shell, name: &[u8]) -> Option<Kind> {
     if shell.shopts.expand_aliases
         && let Some(value) = shell.aliases.get(name)
     {
@@ -1158,8 +1168,50 @@ fn classify(shell: &mut Shell, name: &[u8]) -> Option<Kind> {
     if enabled(shell, name).is_some() || is_declaration(name) {
         return Some(Kind::Builtin);
     }
-    let path = shell.find_command(name)?;
-    crate::test::is_executable_file(&path).then_some(Kind::File(path))
+    None
+}
+
+/// What `name` stands for where a command is expected, for the line editor, which must
+/// not wait for a file system: either what the shell knows it to be, or the files that
+/// would be the program of that name, the first of them that can be run.
+pub(crate) fn command_search(shell: &mut Shell, name: &[u8]) -> CommandSearch {
+    if let Some(kind) = classify_without_files(shell, name) {
+        return CommandSearch::Known(word_of(&kind));
+    }
+    let path = |path: &[u8]| std::path::PathBuf::from(os_str(path));
+    if name.contains(&b'/') {
+        return CommandSearch::Programs(vec![path(name)]);
+    }
+    shell.refresh_command_paths();
+    // A program that was run before is looked for where it was found then.
+    if let Some(found) = shell.command_paths.get(name) {
+        return CommandSearch::Programs(vec![path(found)]);
+    }
+    // Without the variable no directory is searched, not even the current one.
+    let Some(search) = shell.lookup("PATH") else {
+        return CommandSearch::Programs(Vec::new());
+    };
+    let directories = search.split(|&byte| byte == b':');
+    let candidates = directories.map(|directory| {
+        let directory = if directory.is_empty() {
+            b"."
+        } else {
+            directory
+        };
+        path(&[directory, b"/", name].concat())
+    });
+    CommandSearch::Programs(candidates.collect())
+}
+
+fn word_of(kind: &Kind) -> crate::interactive::CommandWord {
+    use crate::interactive::CommandWord;
+    match kind {
+        Kind::Alias(_) => CommandWord::Alias,
+        Kind::Keyword => CommandWord::Keyword,
+        Kind::Function => CommandWord::Function,
+        Kind::Builtin => CommandWord::Builtin,
+        Kind::File(_) => CommandWord::Program,
+    }
 }
 
 impl Shell {
@@ -1186,21 +1238,6 @@ impl Shell {
         }
         found
     }
-}
-
-/// What `name` stands for where a command is expected, for the line editor.
-pub(crate) fn command_word(
-    shell: &mut Shell,
-    name: &[u8],
-) -> Option<crate::interactive::CommandWord> {
-    use crate::interactive::CommandWord;
-    Some(match classify(shell, name)? {
-        Kind::Alias(_) => CommandWord::Alias,
-        Kind::Keyword => CommandWord::Keyword,
-        Kind::Function => CommandWord::Function,
-        Kind::Builtin => CommandWord::Builtin,
-        Kind::File(_) => CommandWord::Program,
-    })
 }
 
 /// The line `type` or `command -V` prints for `name`.

@@ -27,6 +27,17 @@ pub enum CommandWord {
     Program,
 }
 
+/// What a name is where a command is expected, as far as a shell knows without looking at
+/// files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CommandSearch {
+    /// Something the shell has itself.
+    Known(CommandWord),
+    /// A program, if one of these files can be run: the first of them that can is it.
+    Programs(Vec<PathBuf>),
+}
+
 /// What becomes of a line that starts with a blank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlankLines {
@@ -73,12 +84,15 @@ impl Shell {
         self.lookup(name).map(std::borrow::Cow::into_owned)
     }
 
-    /// What the name `name` stands for where a command is expected, if anything.
-    pub fn command_word(&mut self, name: &str) -> Option<CommandWord> {
+    /// What the name `name` stands for where a command is expected, found without looking
+    /// at any file, for a caller that must not wait for a file system that does not
+    /// answer: what the shell knows the name to be, or else where a program of that name
+    /// would be.
+    pub fn command_search(&mut self, name: &str) -> CommandSearch {
         if self.line.abbreviations.regular.contains_key(name) {
-            return Some(CommandWord::Alias);
+            return CommandSearch::Known(CommandWord::Alias);
         }
-        crate::builtins::command_word(self, name.as_bytes())
+        crate::builtins::command_search(self, name.as_bytes())
     }
 
     /// The exported variables, as a program started now gets them.
