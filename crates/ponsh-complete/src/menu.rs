@@ -20,9 +20,49 @@ enum Row {
     Items(Vec<usize>),
 }
 
+/// The styles a menu is drawn in, each as the parameters of the control sequence for it;
+/// an empty one leaves the text as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MenuStyles {
+    /// The candidate that is chosen. With no style here it would not show: it is then
+    /// drawn in reverse.
+    pub selected: String,
+    /// What a candidate is, next to it.
+    pub description: String,
+    /// The name of a group of candidates, above them.
+    pub group: String,
+    /// The line that tells where in the list the menu is, and what it is narrowed to.
+    pub status: String,
+}
+
+/// The style of the candidate that is chosen, unless another is asked for: reverse.
+const SELECTED: &str = "7";
+
+impl Default for MenuStyles {
+    fn default() -> Self {
+        MenuStyles {
+            selected: SELECTED.to_owned(),
+            description: "90".to_owned(),
+            group: "1;90".to_owned(),
+            status: "90".to_owned(),
+        }
+    }
+}
+
+/// Writes `text` in `style`.
+fn styled(out: &mut String, style: &str, text: &str) {
+    if style.is_empty() {
+        out.push_str(text);
+    } else {
+        let _ = write!(out, "\x1b[{style}m{text}\x1b[0m");
+    }
+}
+
 /// A menu of candidates.
 #[derive(Debug, Clone, Default)]
 pub struct Menu {
+    styles: MenuStyles,
     candidates: Vec<Candidate>,
     /// The candidates that fit the filter, as indices, in the order they are listed.
     shown: Vec<usize>,
@@ -66,6 +106,11 @@ impl Menu {
         };
         menu.set_filter("");
         menu
+    }
+
+    /// Sets the styles the menu is drawn in.
+    pub fn set_styles(&mut self, styles: MenuStyles) {
+        self.styles = styles;
     }
 
     /// Shows only the candidates that fit `filter`, the best fit first within each group.
@@ -246,7 +291,7 @@ impl Menu {
             match row {
                 Row::Header(tag) => {
                     let (tag, _) = fitted(tag, width);
-                    let _ = write!(line, "\x1b[1;90m{tag}\x1b[0m");
+                    styled(&mut line, &self.styles.group, &tag);
                 }
                 Row::Items(items) => {
                     for &position in items {
@@ -257,22 +302,21 @@ impl Menu {
                             cell.saturating_sub(GAP)
                         };
                         let (name, used) = fitted(&candidate.display, room.max(1));
-                        let style = if position == self.chosen {
-                            "7"
+                        let selected = &self.styles.selected;
+                        let style = if position != self.chosen {
+                            &candidate.style
+                        } else if selected.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
+                            selected
                         } else {
-                            candidate.style.as_str()
+                            SELECTED
                         };
-                        if style.is_empty() {
-                            line.push_str(&name);
-                        } else {
-                            let _ = write!(line, "\x1b[{style}m{name}\x1b[0m");
-                        }
+                        styled(&mut line, style, &name);
                         let padded = if listed { name_width } else { cell };
                         line.push_str(&" ".repeat(padded.saturating_sub(used)));
                         if listed && !candidate.description.is_empty() {
                             let room = width.saturating_sub(name_width);
                             let (description, _) = fitted(&candidate.description, room);
-                            let _ = write!(line, "\x1b[90m{description}\x1b[0m");
+                            styled(&mut line, &self.styles.description, &description);
                         }
                     }
                 }
@@ -291,7 +335,9 @@ impl Menu {
                 format!("  filter: {}", self.filter)
             };
             let (status, _) = fitted(&format!("{place}{filter}"), width);
-            lines.push(format!("\x1b[90m{status}\x1b[0m"));
+            let mut line = String::new();
+            styled(&mut line, &self.styles.status, &status);
+            lines.push(line);
         }
         lines
     }

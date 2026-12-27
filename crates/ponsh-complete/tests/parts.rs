@@ -5,7 +5,7 @@ use ponsh_complete::carapace;
 use ponsh_complete::colors::{FileKind, LsColors};
 use ponsh_complete::json::{self, Value};
 use ponsh_complete::matcher::{self, Fit};
-use ponsh_complete::menu::{Menu, drawn_width};
+use ponsh_complete::menu::{Menu, MenuStyles, drawn_width};
 use ponsh_complete::parse::{Role, Tilde, parse, quote};
 use ponsh_complete::{Candidate, End, common_prefix};
 use proptest::prelude::*;
@@ -227,6 +227,43 @@ fn a_menu_is_a_grid_that_one_moves_in() {
     menu.previous();
     menu.previous();
     assert_eq!(chosen(&menu), Some("item09"));
+}
+
+#[test]
+fn a_menu_is_drawn_in_the_styles_it_is_given() {
+    let candidates = vec![
+        Candidate::new("checkout")
+            .described("Switch branches")
+            .tagged("main"),
+        Candidate::new("commit")
+            .described("Record changes")
+            .tagged("other"),
+    ];
+    let mut styles = MenuStyles::default();
+    styles.selected = "1;7".to_owned();
+    styles.description = String::new();
+    styles.group = "35".to_owned();
+    let mut menu = Menu::new(candidates);
+    menu.set_styles(styles);
+    let lines = menu.render(60, 6);
+    assert_eq!(lines[0], "\u{1b}[35mmain\u{1b}[0m");
+    assert!(
+        lines[1].starts_with("\u{1b}[1;7mcheckout\u{1b}[0m"),
+        "{lines:?}"
+    );
+    // With no style the text is as it is.
+    assert!(lines[1].ends_with("Switch branches"), "{lines:?}");
+    assert_eq!(lines[2], "\u{1b}[35mother\u{1b}[0m");
+    assert!(lines[3].starts_with("commit"), "{lines:?}");
+    // The chosen candidate shows whatever is asked for.
+    let mut styles = MenuStyles::default();
+    styles.selected = String::new();
+    menu.set_styles(styles);
+    let lines = menu.render(60, 6);
+    assert!(
+        lines[1].starts_with("\u{1b}[7mcheckout\u{1b}[0m"),
+        "{lines:?}"
+    );
 }
 
 #[test]

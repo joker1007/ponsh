@@ -489,6 +489,25 @@ fn the_line_is_drawn_with_colors() {
 }
 
 #[test]
+fn the_colors_are_those_the_variable_asks_for() {
+    let home = home();
+    let colors = [("PONSH_COLORS", "command=1;34:suggestion=2")];
+    let mut terminal = Terminal::start_with(home.path(), &colors, PROMPT);
+    terminal.send("echo colored-one");
+    terminal.expect("\x1b[1;34mecho\x1b[0m");
+    terminal.send("\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo col");
+    terminal.expect("\x1b[2mored-one\x1b[0m");
+    terminal.send("\x15");
+    // The variable is followed as it changes.
+    terminal.send("PONSH_COLORS=command=35\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo");
+    terminal.expect("\x1b[35mecho\x1b[0m");
+}
+
+#[test]
 fn an_earlier_command_is_suggested_and_taken() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

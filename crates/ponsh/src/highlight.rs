@@ -1,7 +1,14 @@
 //! The colors of a command line while it is typed: which words are commands, and whether
 //! there is such a command, which are strings, variables, comments and files.
+//!
+//! The variable `PONSH_COLORS` changes the colors. It is written like `LS_COLORS`:
+//! `command=1;32:unknown=31:suggestion=2`, each name with the parameters of the control
+//! sequence for its style, and with nothing for no style at all. The names are those of
+//! [`NAMES`], for the command line, and `suggestion`, `mark`, `selected`, `description`,
+//! `group` and `status` for what the editor draws around it. An entry whose style has
+//! anything but digits and semicolons is passed over.
 
-use ponsh_line::Span;
+use ponsh_line::{Span, Styles};
 
 /// What a stretch of a command line is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,8 +28,90 @@ pub(crate) enum Kind {
     File,
 }
 
+/// How many kinds there are.
+const KINDS: usize = 7;
+
+/// The longest style that is followed: more than any style that means something needs.
+const MAX_STYLE: usize = 64;
+
+/// The kinds, with the names they have in `PONSH_COLORS`.
+const NAMES: [(&str, Kind); KINDS] = [
+    ("command", Kind::Command),
+    ("unknown", Kind::Unknown),
+    ("keyword", Kind::Keyword),
+    ("quoted", Kind::Quoted),
+    ("variable", Kind::Variable),
+    ("comment", Kind::Comment),
+    ("file", Kind::File),
+];
+
+/// The styles a command line and what is around it are drawn in.
+#[derive(Debug, Clone)]
+pub(crate) struct Colors {
+    /// The value of the variable that these were read from.
+    source: Option<Vec<u8>>,
+    /// The style of each kind, in the order of [`NAMES`].
+    kinds: [String; KINDS],
+    editor: Styles,
+}
+
+impl Default for Colors {
+    fn default() -> Self {
+        Colors {
+            source: None,
+            kinds: NAMES.map(|(_, kind)| kind.style().to_owned()),
+            editor: Styles::default(),
+        }
+    }
+}
+
+impl Colors {
+    /// Makes these the colors that `value`, the value of `PONSH_COLORS`, asks for. A value
+    /// that was followed before is not read again.
+    pub(crate) fn follow(&mut self, value: Option<&[u8]>) {
+        if self.source.as_deref() == value {
+            return;
+        }
+        *self = Colors {
+            source: value.map(<[u8]>::to_vec),
+            ..Colors::default()
+        };
+        let text = String::from_utf8_lossy(value.unwrap_or_default());
+        for (name, style) in text.split(':').filter_map(|entry| entry.split_once('=')) {
+            // Only digits and semicolons go to the terminal.
+            let plain = |byte: u8| byte.is_ascii_digit() || byte == b';';
+            if style.len() > MAX_STYLE || !style.bytes().all(plain) {
+                continue;
+            }
+            let menu = &mut self.editor.menu;
+            let place = match name {
+                "suggestion" => &mut self.editor.suggestion,
+                "mark" => &mut self.editor.mark,
+                "selected" => &mut menu.selected,
+                "description" => &mut menu.description,
+                "group" => &mut menu.group,
+                "status" => &mut menu.status,
+                _ => match NAMES.iter().position(|(known, _)| *known == name) {
+                    Some(at) => &mut self.kinds[at],
+                    None => continue,
+                },
+            };
+            style.clone_into(place);
+        }
+    }
+
+    /// The styles of what the editor draws itself.
+    pub(crate) fn editor(&self) -> &Styles {
+        &self.editor
+    }
+
+    fn style(&self, kind: Kind) -> &str {
+        &self.kinds[kind as usize]
+    }
+}
+
 impl Kind {
-    /// The parameters of the control sequence for the color.
+    /// The parameters of the control sequence for the color, unless another is asked for.
     fn style(self) -> &'static str {
         match self {
             Kind::Command => "32",
@@ -60,6 +149,7 @@ struct Scanner<'a, L> {
     at: usize,
     spans: Vec<Span>,
     lookup: &'a mut L,
+    colors: &'a Colors,
 }
 
 /// Whether `word` starts with an assignment to a variable.
@@ -79,11 +169,12 @@ fn is_assignment(word: &str) -> bool {
 
 impl<L: Lookup> Scanner<'_, L> {
     fn push(&mut self, start: usize, end: usize, kind: Kind) {
-        if start < end {
+        let style = self.colors.style(kind);
+        if start < end && !style.is_empty() {
             self.spans.push(Span {
                 start,
                 end,
-                style: kind.style().into(),
+                style: style.to_owned().into(),
             });
         }
     }
@@ -251,13 +342,14 @@ impl<L: Lookup> Scanner<'_, L> {
 }
 
 /// The colors of the command line `text`.
-pub(crate) fn highlight(text: &str, lookup: &mut impl Lookup) -> Vec<Span> {
+pub(crate) fn highlight(text: &str, lookup: &mut impl Lookup, colors: &Colors) -> Vec<Span> {
     let mut scanner = Scanner {
         text,
         bytes: text.as_bytes(),
         at: 0,
         spans: Vec::new(),
         lookup,
+        colors,
     };
     scanner.commands(None);
     scanner.spans
@@ -281,7 +373,7 @@ mod tests {
 
     /// The colored stretches of `text`, as the text of each and its style.
     fn colored(text: &str) -> Vec<(&str, &'static str)> {
-        let spans = highlight(text, &mut Fixed);
+        let spans = highlight(text, &mut Fixed, &Colors::default());
         let mut end = 0;
         let mut colored = Vec::new();
         for span in &spans {
@@ -365,5 +457,61 @@ mod tests {
         ] {
             colored(text);
         }
+    }
+
+    /// The styles of the stretches of `text` with the colors that `value` asks for.
+    fn styles(text: &str, value: &str) -> Vec<String> {
+        let mut colors = Colors::default();
+        colors.follow(Some(value.as_bytes()));
+        let spans = highlight(text, &mut Fixed, &colors);
+        spans
+            .into_iter()
+            .map(|span| span.style.into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn the_colors_are_those_the_variable_asks_for() {
+        let text = "echo $HOME 'a' notes.txt nosuch # x";
+        assert_eq!(styles(text, ""), ["32", "36", "33", "4", "90"]);
+        let asked = "command=1;34:variable=38;5;208:file=4;36:comment=2";
+        assert_eq!(styles(text, asked), ["1;34", "38;5;208", "33", "4;36", "2"]);
+        // A kind with no style is not drawn in any, and what is no style is not followed.
+        assert_eq!(
+            styles(text, "quoted=:command=x[31:nosuch=1"),
+            ["32", "36", "4", "90"]
+        );
+        assert_eq!(styles("nosuch", "unknown=1;31"), ["1;31"]);
+    }
+
+    #[test]
+    fn the_kinds_are_named_in_their_order() {
+        for (at, (_, kind)) in NAMES.into_iter().enumerate() {
+            assert_eq!(kind as usize, at);
+        }
+    }
+
+    #[test]
+    fn the_editor_is_told_its_colors() {
+        let mut colors = Colors::default();
+        colors.follow(Some(
+            b"suggestion=2:selected=1;7:description=:group=1:status=36",
+        ));
+        let editor = colors.editor();
+        assert_eq!(editor.suggestion, "2");
+        assert_eq!(editor.menu.selected, "1;7");
+        assert_eq!(editor.menu.description, "");
+        assert_eq!(editor.menu.group, "1");
+        assert_eq!(editor.menu.status, "36");
+        // Without the variable the colors are the usual ones again, as they are with a
+        // value that says nothing, or nothing that can be read.
+        for value in [None, Some(&b""[..]), Some(&b"suggestion=\xff1"[..])] {
+            colors.follow(Some(b"suggestion=2"));
+            colors.follow(value);
+            assert_eq!(colors.editor(), &Styles::default());
+        }
+        let long = format!("suggestion={}", "1;".repeat(40));
+        colors.follow(Some(long.as_bytes()));
+        assert_eq!(colors.editor(), &Styles::default());
     }
 }

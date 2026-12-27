@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::time::Duration;
 
-use ponsh_complete::menu::{Menu, drawn_width};
+use ponsh_complete::menu::{Menu, MenuStyles, drawn_width};
 use ponsh_complete::{Candidate, Completion, End, common_prefix};
 use ponsh_sys::{Fd, TerminalModes};
 
@@ -87,6 +87,11 @@ pub trait Context {
     fn expand(&self, text: &str) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
         let _ = text;
         Ok(None)
+    }
+
+    /// The styles of what the editor draws itself. They are asked for once for each line.
+    fn styles(&self) -> Styles {
+        Styles::default()
     }
 
     /// The styles to draw `text` in, in the order of the text and without overlap.
@@ -193,8 +198,28 @@ const DEFAULT_COLUMNS: usize = 80;
 /// How long a key that is also the start of a longer sequence waits for the rest.
 const KEY_TIMEOUT: Duration = Duration::from_millis(400);
 
-/// The style of the suggestion after the text.
-const SUGGESTION_STYLE: &str = "90";
+/// The styles of what the editor draws itself, each as the parameters of the control
+/// sequence for it; an empty one leaves the text as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Styles {
+    /// How an earlier command goes on, after the text.
+    pub suggestion: String,
+    /// The mark after output that did not end its line.
+    pub mark: String,
+    /// The menu of a completion.
+    pub menu: MenuStyles,
+}
+
+impl Default for Styles {
+    fn default() -> Self {
+        Styles {
+            suggestion: "90".to_owned(),
+            mark: "7".to_owned(),
+            menu: MenuStyles::default(),
+        }
+    }
+}
 
 /// A line editor on a terminal.
 #[derive(Debug)]
@@ -241,6 +266,8 @@ pub struct Editor {
     depth: usize,
     /// The lines of the menu of a completion, while one is open.
     menu: Vec<String>,
+    /// The styles of the line that is being read.
+    styles: Styles,
 }
 
 /// How a menu was left.
@@ -346,6 +373,7 @@ impl Editor {
             hops: 0,
             depth: 0,
             menu: Vec::new(),
+            styles: Styles::default(),
         }
     }
 
@@ -371,8 +399,12 @@ impl Editor {
         // If what ran before left the cursor in the middle of a row, the mark stays at the
         // end of its output and the prompt starts on the next row; if not, the blanks end
         // in the last column without moving on, and the prompt is drawn over the mark.
+        self.styles = context.styles();
         let blanks = " ".repeat(self.columns().saturating_sub(1));
-        let start = format!("\x1b[7m%\x1b[27m{blanks}\r");
+        let start = match self.styles.mark.as_str() {
+            "" => format!("%{blanks}\r"),
+            mark => format!("\x1b[{mark}m%\x1b[0m{blanks}\r"),
+        };
         ponsh_sys::write_all(self.output, start.as_bytes())?;
         ponsh_sys::write_all(self.output, PASTE_ON)?;
         self.set_prompts(prompts);
@@ -874,6 +906,7 @@ impl Editor {
     /// left. What is typed narrows the menu.
     fn choose(&mut self, completion: &Completion, context: &mut dyn Context) -> io::Result<Chosen> {
         let mut menu = Menu::new(completion.candidates.clone());
+        menu.set_styles(self.styles.menu.clone());
         let mut filter = String::new();
         loop {
             let (columns, rows) = ponsh_sys::terminal_size(self.output)
@@ -1281,11 +1314,16 @@ impl Editor {
         }
         let cursor = cursor.unwrap_or(position.settled(columns));
         if !self.suggestion.is_empty() {
-            let _ = write!(out, "\x1b[{SUGGESTION_STYLE}m");
+            let plain = self.styles.suggestion.is_empty();
+            if !plain {
+                let _ = write!(out, "\x1b[{}m", self.styles.suggestion);
+            }
             for character in self.suggestion.chars() {
                 put(&mut out, &mut position, character);
             }
-            out.push_str("\x1b[0m");
+            if !plain {
+                out.push_str("\x1b[0m");
+            }
         }
         self.draw_right(&mut out, &mut position, first_row, columns);
         if let Some(message) = &self.message {

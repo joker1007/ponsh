@@ -17,11 +17,11 @@ use ponsh_interp::Shell;
 use ponsh_line::buffer::Buffer;
 use ponsh_line::keymap::Keymap;
 use ponsh_line::layout::Prompts;
-use ponsh_line::{Context, Custom, Editor, Outcome, Span};
+use ponsh_line::{Context, Custom, Editor, Outcome, Span, Styles};
 
 use crate::complete::Completer;
 use crate::files::Files;
-use crate::highlight;
+use crate::highlight::{self, Colors};
 use crate::prompt::{Prompter, Waiting};
 
 /// The longest command line that is drawn with colors.
@@ -38,6 +38,7 @@ struct Typing<'a> {
     /// key.
     commands: HashMap<String, bool>,
     files: &'a mut Files,
+    colors: &'a Colors,
 }
 
 /// `word` with the home directory in the place of a tilde at its start.
@@ -143,7 +144,12 @@ impl Context for Typing<'_> {
         if text.len() > MAX_HIGHLIGHTED {
             return Vec::new();
         }
-        highlight::highlight(text, self)
+        let colors = self.colors;
+        highlight::highlight(text, self, colors)
+    }
+
+    fn styles(&self) -> Styles {
+        self.colors.editor().clone()
     }
 
     fn abbreviation(&mut self, before: &str) -> Option<(usize, String)> {
@@ -268,6 +274,7 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
     let mut prompter = Prompter::default();
     let mut completer = Completer::default();
     let mut files = Files::default();
+    let mut colors = Colors::default();
     let mut warned_of_jobs = false;
     // A shell that has read what its user wants kept of the history tidies the file.
     let mut tidies = startup == Startup::File;
@@ -288,6 +295,7 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
         });
         // The command that just ran may have made files, or removed them.
         files.forget();
+        colors.follow(shell.variable("PONSH_COLORS").as_deref());
         let mut typing = Typing {
             shell: &mut *shell,
             prompter: &mut prompter,
@@ -295,6 +303,7 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
             pending,
             commands: HashMap::new(),
             files: &mut files,
+            colors: &colors,
         };
         let read = editor.read_line(&prompts, &mut typing);
         let unfinished = typing.pending.take();
