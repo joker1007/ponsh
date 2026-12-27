@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 pub use expand::{ExpandError, Expansion};
 pub use record::Entry;
-pub use store::Store;
+pub use store::{Found, Store};
 
 /// How many commands a history keeps unless told otherwise.
 const DEFAULT_LIMIT: usize = 100_000;
@@ -49,17 +49,14 @@ impl History {
     /// Returns the error of reading the file.
     pub fn open(path: impl Into<PathBuf>, session: u64) -> io::Result<Self> {
         let mut store = Store::new(path);
-        // Imported commands are at the end of the file and older than what is before them.
-        let mut entries = store.read_new()?;
-        entries.sort_by_key(|entry| entry.started);
-        let entries = keep_last_of_each(entries);
+        let entries = store.read_new()?;
         let mut history = History {
-            entries,
+            entries: Vec::new(),
             store: Some(store),
             session,
             limit: DEFAULT_LIMIT,
         };
-        history.trim();
+        history.load(entries);
         Ok(history)
     }
 
@@ -102,7 +99,9 @@ impl History {
         written
     }
 
-    /// Takes in what other shells have added to the file, and returns how many commands.
+    /// Takes in what other shells have added to the file, and returns how many commands. If
+    /// another shell has written the file anew, what the file has takes the place of what
+    /// was remembered.
     ///
     /// # Errors
     ///
@@ -111,15 +110,73 @@ impl History {
         let Some(store) = &mut self.store else {
             return Ok(0);
         };
+        match store.read()? {
+            Found::Added(entries) => Ok(self.take_in(entries)),
+            // Another shell wrote the file anew, without what it wanted forgotten: what the
+            // file has now is what there is.
+            Found::Whole(entries) => {
+                self.load(entries);
+                Ok(self.entries.len())
+            }
+        }
+    }
+
+    /// Makes `entries`, which are what the file has, what is remembered.
+    fn load(&mut self, mut entries: Vec<Entry>) {
+        // Imported commands are at the end of the file and older than what is before them.
+        entries.sort_by_key(|entry| entry.started);
+        self.entries = keep_last_of_each(entries);
+        self.trim();
+    }
+
+    /// Remembers those of `entries` that other shells ran, and returns how many.
+    fn take_in(&mut self, entries: Vec<Entry>) -> usize {
         let session = self.session;
         let mut added = 0;
-        for entry in store.read_new()? {
+        for entry in entries {
             if entry.session != session {
                 self.remember(entry);
                 added += 1;
             }
         }
-        Ok(added)
+        added
+    }
+
+    /// Forgets the commands at the positions `range`, here and in the file: every time
+    /// they were run, so that nothing of them is left to read. Positions beyond the history
+    /// name nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of writing the file anew. Nothing is forgotten then, so that the
+    /// same positions can be named again.
+    pub fn delete(&mut self, range: std::ops::Range<usize>) -> io::Result<()> {
+        let end = range.end.min(self.entries.len());
+        let Some(gone) = self.entries.get(range.start..end) else {
+            return Ok(());
+        };
+        let gone: HashSet<String> = gone.iter().map(|entry| entry.command.clone()).collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let stays = |entry: &Entry| !gone.contains(&entry.command);
+        let found = match &mut self.store {
+            Some(store) => store.replace(|mut entries| {
+                entries.retain(stays);
+                entries
+            })?,
+            None => Found::Added(Vec::new()),
+        };
+        match found {
+            // What other shells added meanwhile is read here, as the next look at the file
+            // would have read it.
+            Found::Added(unseen) => {
+                self.entries.retain(stays);
+                self.take_in(unseen.into_iter().filter(stays).collect());
+            }
+            Found::Whole(entries) => self.load(entries),
+        }
+        Ok(())
     }
 
     /// Adds `entries` from elsewhere, such as the history of zsh, and returns how many were

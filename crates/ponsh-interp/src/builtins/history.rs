@@ -9,8 +9,9 @@ use super::{print, usage};
 use crate::shell::{Exec, Shell};
 use crate::util::{Bytes, describe, lossy, os_str, parse_int};
 
-const USAGE: &str = "usage: history [-c] [n] | history -p arg ... | history -s arg ... | \
-                     history import --zsh file | history export --bash [file]";
+const USAGE: &str = "usage: history [-c] [-d offset|start-end] [n] | history -p arg ... | \
+                     history -s arg ... | history import --zsh file | \
+                     history export --bash [file]";
 
 pub(super) fn history(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let operands = &args[1..];
@@ -32,13 +33,20 @@ pub(super) fn history(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             }
             Ok(0)
         }
+        Some(b"-d") => match &operands[1..] {
+            [positions] => delete(shell, positions),
+            _ => usage(shell, args, USAGE),
+        },
         // The file is appended to as commands run: there is nothing to read or write.
         Some(b"-a" | b"-n" | b"-r" | b"-w") => Ok(0),
         Some(b"-s") => {
-            let command = words(&operands[1..]).join(" ");
-            let added = shell
-                .history()
-                .and_then(|history| history.add(Entry::new(command)));
+            // Without a time the command would be the oldest of all in the next shell.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let entry = Entry {
+                started: now.map_or(0, |now| i64::try_from(now.as_secs()).unwrap_or(i64::MAX)),
+                ..Entry::new(words(&operands[1..]).join(" "))
+            };
+            let added = shell.history().and_then(|history| history.add(entry));
             Ok(i32::from(added.is_err()))
         }
         Some(b"-p") => {
@@ -75,6 +83,56 @@ pub(super) fn history(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             _ => usage(shell, args, USAGE),
         },
     }
+}
+
+/// `history -d`: forgets the command at a position, or those from one position to
+/// another. A position counts from the oldest command, a negative one back from the newest.
+fn delete(shell: &mut Shell, positions: &[u8]) -> Exec<i32> {
+    let Some(history) = &mut shell.history else {
+        return Ok(0);
+    };
+    let length = history.len();
+    let position = |word: &[u8]| -> Option<usize> {
+        let number = parse_int(word)?;
+        let back = usize::try_from(number.unsigned_abs()).ok()?;
+        match number {
+            1.. => Some(back - 1).filter(|&at| at < length),
+            0 => None,
+            _ => length.checked_sub(back),
+        }
+    };
+    // In `3-5` and `-3--1` the dash that parts the two is the first that leaves a number
+    // on either side of it.
+    let parted = || {
+        let mut dashes = (1..positions.len()).filter(|&at| positions[at] == b'-');
+        dashes.find_map(|at| {
+            let (first, last) = (&positions[..at], &positions[at + 1..]);
+            parse_int(first)?;
+            parse_int(last)?;
+            Some((position(first)?, position(last)?))
+        })
+    };
+    let range = match parse_int(positions) {
+        Some(_) => position(positions).map(|at| at..at + 1),
+        None => parted()
+            .filter(|(first, last)| first <= last)
+            .map(|(first, last)| first..last + 1),
+    };
+    let Some(range) = range else {
+        let positions = lossy(positions);
+        shell.report(format_args!(
+            "history: {positions}: history position out of range"
+        ));
+        return Ok(1);
+    };
+    if let Err(error) = history.delete(range) {
+        shell.report(format_args!(
+            "history: cannot write the file anew: {}",
+            describe(&error)
+        ));
+        return Ok(1);
+    }
+    Ok(0)
 }
 
 /// Prints the last `count` commands with their numbers.

@@ -135,3 +135,32 @@ fn fc_fails_without_a_command_to_work_on() {
         "{unknown:?}"
     );
 }
+
+#[test]
+fn history_forgets_the_commands_at_a_position() {
+    let home = home();
+    let five = "for n in 1 2 3 4 5; do history -s echo $n; done";
+    let listed = |script: &str| output(home.path(), script);
+    listed(five);
+    assert_eq!(
+        listed("history -d 2; history"),
+        "    1  echo 1\n    2  echo 3\n    3  echo 4\n    4  echo 5\n"
+    );
+    // The next shell does not have it either.
+    assert_eq!(listed("history -d -1; history | wc -l"), "3\n");
+    assert_eq!(listed("history -d 1-2; history"), "    1  echo 4\n");
+    listed(five);
+    assert_eq!(
+        listed("history -d -3--2; history"),
+        "    1  echo 1\n    2  echo 2\n    3  echo 5\n"
+    );
+    for wrong in ["0", "9", "-9", "2-1", "x", "1-9"] {
+        let refused = shell(home.path(), &format!("history -d {wrong}"));
+        assert_eq!(refused.status.code(), Some(1), "{wrong}: {refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("history position out of range"),
+            "{wrong}: {refused:?}"
+        );
+    }
+    assert_eq!(listed("history | wc -l"), "3\n");
+}
