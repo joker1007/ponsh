@@ -79,7 +79,7 @@ impl Input {
             fd,
             chunk: [0; AHEAD],
             ahead: 0..0,
-            step: if ponsh_sys::is_regular_file(fd) {
+            step: if ponsh_sys::is_stored_file(fd) {
                 AHEAD
             } else {
                 1
