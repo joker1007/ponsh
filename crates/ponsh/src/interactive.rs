@@ -238,20 +238,27 @@ fn warn(what: &str, error: &std::io::Error) {
     eprintln!("ponsh: {what}: {error}");
 }
 
-/// The files of commands a user keeps for every interactive shell, in the order they are
-/// read: `env.ponsh`, `config.ponsh` and then the files of `conf.d` in the directory of ponsh under
-/// `XDG_CONFIG_HOME`, and `~/.ponshrc`.
-fn startup_files(shell: &Shell) -> Vec<PathBuf> {
-    let path = |bytes: Vec<u8>| PathBuf::from(std::ffi::OsString::from_vec(bytes));
-    let home = shell.variable("HOME").map(path);
+fn path(bytes: Vec<u8>) -> PathBuf {
+    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+}
+
+/// The directory of ponsh under `XDG_CONFIG_HOME`, which is `~/.config` when it is not set.
+fn config_directory(shell: &Shell) -> Option<PathBuf> {
     let config = shell
         .variable("XDG_CONFIG_HOME")
         .filter(|config| !config.is_empty())
         .map(path)
-        .or_else(|| home.as_ref().map(|home| home.join(".config")));
+        .or_else(|| Some(path(shell.variable("HOME")?).join(".config")))?;
+    Some(config.join("ponsh"))
+}
+
+/// The files of commands a user keeps for every interactive shell, in the order they are
+/// read: `env.ponsh`, `config.ponsh` and then the files of `conf.d` in the directory of ponsh under
+/// `XDG_CONFIG_HOME`, and `~/.ponshrc`.
+fn startup_files(shell: &Shell) -> Vec<PathBuf> {
+    let home = shell.variable("HOME").map(path);
     let mut files = Vec::new();
-    if let Some(config) = config {
-        let directory = config.join("ponsh");
+    if let Some(directory) = config_directory(shell) {
         files.push(directory.join("env.ponsh"));
         files.push(directory.join("config.ponsh"));
         let mut parts: Vec<PathBuf> = std::fs::read_dir(directory.join("conf.d"))
@@ -270,11 +277,26 @@ fn startup_files(shell: &Shell) -> Vec<PathBuf> {
     files
 }
 
+/// Runs `env.ponsh`, the one file a login shell that nobody types to reads: what sets up
+/// the environment for the programs of a session. Returns whether the shell goes on.
+pub(crate) fn run_login_file(shell: &mut Shell) -> ControlFlow<()> {
+    let file = config_directory(shell).map(|directory| directory.join("env.ponsh"));
+    run_files(shell, file)
+}
+
 /// Runs the startup files that are there.
 fn run_startup_files(shell: &mut Shell) -> ControlFlow<()> {
-    for path in startup_files(shell) {
+    let files = startup_files(shell);
+    run_files(shell, files)
+}
+
+/// Runs those of `files` that are there, in order.
+fn run_files(shell: &mut Shell, files: impl IntoIterator<Item = PathBuf>) -> ControlFlow<()> {
+    for path in files {
         match std::fs::read(&path) {
-            Ok(source) => shell.run_line(&source)?,
+            Ok(source) => {
+                shell.run_startup_file(path.into_os_string().into_vec(), &source)?;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => warn(&path.display().to_string(), &error),
         }

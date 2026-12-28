@@ -20,22 +20,38 @@ use interactive::Startup;
 /// reserved, not used, until they do.
 const STACK_SIZE: usize = 1 << 30;
 
-const USAGE: &str = "usage: ponsh [-i] [--norc] [-c command [name [argument ...]]] [script [argument ...]]\n       ponsh --lint script ...";
+const USAGE: &str = "usage: ponsh [-il] [--login] [--norc] [-c command [name [argument ...]]] [script [argument ...]]\n       ponsh --lint script ...";
 
 /// What the command line asks the shell to run.
 struct Invocation {
     /// The name of the shell or of the script, for `$0` and for messages.
     name: Vec<u8>,
     source: Vec<u8>,
-    /// Whether the source is the argument of `-c`.
-    command_string: bool,
-    /// Whether the source is the file that `name` names.
-    script: bool,
+    origin: Origin,
     args: Vec<Vec<u8>>,
-    /// Whether commands are read from the terminal, and with which startup.
-    interactive: Option<Startup>,
+    /// Which of the user's startup files the shell reads.
+    startup: Startup,
     /// Whether the shell was started as a login shell.
     login: bool,
+}
+
+/// Where the commands of the shell come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// They are read from the terminal.
+    Terminal,
+    /// They are the argument of `-c`.
+    CommandString,
+    /// They are the file that the name of the invocation names.
+    Script,
+    /// They were read from the standard input.
+    Input,
+}
+
+/// Whether `letters`, what follows the dash of an argument, are options of one letter
+/// each that the shell takes.
+fn is_cluster(letters: &[u8]) -> bool {
+    !letters.is_empty() && letters.iter().all(|letter| b"ilc".contains(letter))
 }
 
 fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
@@ -43,48 +59,56 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
         .next()
         .map_or_else(|| b"ponsh".to_vec(), OsString::into_vec);
     // The dash is how a program is told that it is a login shell.
-    let login = shell_name.starts_with(b"-");
+    let mut login = shell_name.starts_with(b"-");
+    let mut command = false;
     let mut args = args.map(OsString::into_vec).peekable();
     let mut asked = false;
     let mut startup = Startup::File;
     loop {
         match args.peek().map(Vec::as_slice) {
-            Some(b"-i") => asked = true,
+            Some(b"--login") => login = true,
             Some(b"--norc") => startup = Startup::Bare,
+            // Letters that are written together, as in `-lc`: a `c` ends the options.
+            Some([b'-', letters @ ..]) if is_cluster(letters) => {
+                asked |= letters.contains(&b'i');
+                login |= letters.contains(&b'l');
+                if letters.contains(&b'c') {
+                    args.next();
+                    command = true;
+                    break;
+                }
+            }
             _ => break,
         }
         args.next();
     }
     let at_terminal =
         ponsh_sys::is_terminal(ponsh_sys::STDIN) && ponsh_sys::is_terminal(ponsh_sys::STDERR);
+    if command {
+        let source = args.next().ok_or("-c: option requires an argument")?;
+        return Ok(Invocation {
+            name: args.next().unwrap_or(shell_name),
+            source,
+            origin: Origin::CommandString,
+            args: args.collect(),
+            startup,
+            login,
+        });
+    }
     match args.peek().map(Vec::as_slice) {
         // Without a terminal there is nobody to prompt: the commands are read as a script.
         None if at_terminal => Ok(Invocation {
             name: shell_name,
             source: Vec::new(),
-            command_string: false,
-            script: false,
+            origin: Origin::Terminal,
             args: Vec::new(),
-            interactive: Some(startup),
+            startup,
             login,
         }),
-        Some(option) if asked && option != b"-c" => Err(format!(
+        Some(option) if asked => Err(format!(
             "{}: -i takes no script\n{USAGE}",
             String::from_utf8_lossy(option)
         )),
-        Some(b"-c") => {
-            args.next();
-            let source = args.next().ok_or("-c: option requires an argument")?;
-            Ok(Invocation {
-                name: args.next().unwrap_or(shell_name),
-                source,
-                command_string: true,
-                script: false,
-                args: args.collect(),
-                interactive: None,
-                login,
-            })
-        }
         Some(option) if option.starts_with(b"-") && option != b"-" => Err(format!(
             "{}: invalid option\n{USAGE}",
             String::from_utf8_lossy(option)
@@ -96,10 +120,9 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
             Ok(Invocation {
                 name: script,
                 source,
-                command_string: false,
-                script: true,
+                origin: Origin::Script,
                 args: args.collect(),
-                interactive: None,
+                startup,
                 login,
             })
         }
@@ -113,10 +136,9 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
             Ok(Invocation {
                 name: shell_name,
                 source,
-                command_string: false,
-                script: false,
+                origin: Origin::Input,
                 args: Vec::new(),
-                interactive: None,
+                startup,
                 login,
             })
         }
@@ -132,14 +154,22 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
     if let Some(pipe) = ponsh_sys::signal_number("PIPE") {
         let _ = ponsh_sys::set_disposition(pipe, ponsh_sys::Disposition::Default);
     }
-    let script = invocation.script.then(|| invocation.name.clone());
+    let script = (invocation.origin == Origin::Script).then(|| invocation.name.clone());
     let mut shell = Shell::new(invocation.name, invocation.args);
     if invocation.login {
         shell.set_login();
     }
-    if let Some(startup) = invocation.interactive {
-        interactive::run(&mut shell, startup);
-    } else if invocation.command_string {
+    if invocation.origin == Origin::Terminal {
+        interactive::run(&mut shell, invocation.startup);
+        return u8::try_from(shell.finish()).unwrap_or(1);
+    }
+    // A login shell that nobody types to still sets up the environment of its session,
+    // and the file that does can tell the shell to exit.
+    let reads_file = invocation.login && invocation.startup == Startup::File;
+    if reads_file && interactive::run_login_file(&mut shell).is_break() {
+        return u8::try_from(shell.finish()).unwrap_or(1);
+    }
+    if invocation.origin == Origin::CommandString {
         shell.run_command_string(&invocation.source);
     } else if let Some(script) = script {
         shell.run_file(script, &invocation.source);

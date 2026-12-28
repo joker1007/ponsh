@@ -614,6 +614,7 @@ impl Shell {
     /// Tells the shell that it is a login shell, which nobody is there to continue.
     pub fn set_login(&mut self) {
         self.login = true;
+        self.other_shopts.insert("login_shell", true);
     }
 
     /// Whether the shell was made interactive.

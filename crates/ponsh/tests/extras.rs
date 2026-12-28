@@ -232,3 +232,105 @@ fn the_example_configuration_is_read_without_complaint() {
         assert_eq!(String::from_utf8_lossy(&lint.stdout), "", "{file}");
     }
 }
+
+/// Writes `env.ponsh` and `config.ponsh` under `home`, each of which says that it was read.
+fn write_startup_files(home: &Path, env: &str) {
+    let directory = home.join(".config/ponsh");
+    std::fs::create_dir_all(&directory).expect("the home can be written");
+    std::fs::write(directory.join("env.ponsh"), env).expect("written");
+    std::fs::write(directory.join("config.ponsh"), "echo config\n").expect("written");
+}
+
+/// Runs ponsh under the name `name` with `args`, with `home` as the home.
+fn started_as(home: &Path, name: &str, args: &[&str]) -> Output {
+    use std::os::unix::process::CommandExt as _;
+
+    Command::new(env!("CARGO_BIN_EXE_ponsh"))
+        .arg0(name)
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .current_dir(home)
+        .output()
+        .expect("ponsh starts")
+}
+
+#[test]
+fn a_login_shell_nobody_types_to_reads_the_file_of_the_environment_only() {
+    let home = home();
+    write_startup_files(home.path(), "FROM=env\n");
+    let script = "echo \"from:$FROM\"; shopt -q login_shell; echo \"login:$?\"";
+    let login = "from:env\nlogin:0\n";
+    for (name, args) in [
+        ("ponsh", &["-l", "-c", script][..]),
+        ("ponsh", &["--login", "-c", script]),
+        ("ponsh", &["-lc", script]),
+        ("ponsh", &["-cl", script]),
+        ("-ponsh", &["-c", script]),
+    ] {
+        let output = started_as(home.path(), name, args);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            login,
+            "{name} {args:?}"
+        );
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+    // A script and what comes from the standard input are read after the file too.
+    std::fs::write(home.path().join("script"), script).expect("written");
+    let output = started_as(home.path(), "ponsh", &["-l", "script"]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), login);
+}
+
+#[test]
+fn a_shell_that_is_no_login_shell_or_is_told_not_to_reads_no_file() {
+    let home = home();
+    write_startup_files(home.path(), "FROM=env\n");
+    let script = "echo \"from:$FROM\"";
+    for args in [&["-c", script][..], &["-l", "--norc", "-c", script]] {
+        let output = started_as(home.path(), "ponsh", args);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "from:\n",
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn the_file_of_a_login_shell_can_end_the_shell() {
+    let home = home();
+    write_startup_files(home.path(), "echo env; exit 7\n");
+    let output = started_as(home.path(), "ponsh", &["-l", "-c", "echo not reached"]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "env\n");
+    assert_eq!(output.status.code(), Some(7));
+    // Without the file the shell runs as any other.
+    let empty = self::home();
+    let output = started_as(empty.path(), "ponsh", &["-l", "-c", "echo reached"]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "reached\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn what_goes_wrong_in_the_file_of_a_login_shell_is_told_with_its_name() {
+    let home = home();
+    // `return` ends the file, as it ends one that is sourced.
+    write_startup_files(
+        home.path(),
+        "FROM=env\nno-such-command\nreturn\nFROM=late\n",
+    );
+    let output = started_as(
+        home.path(),
+        "ponsh",
+        &["-lc", "echo \"from:$FROM\"", "name"],
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "from:env\n");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    let file = home.path().join(".config/ponsh/env.ponsh");
+    let expected = format!(
+        "{}: line 2: no-such-command: command not found\n",
+        file.display()
+    );
+    assert_eq!(errors, expected);
+}

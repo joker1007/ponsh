@@ -243,6 +243,9 @@ pub struct Shell {
     pub(crate) subshell: bool,
     /// Whether the shell was started as a login shell.
     pub(crate) login: bool,
+    /// The startup file that is being read, which is what its mistakes are reported
+    /// under in place of the name of the shell.
+    pub(crate) startup_file: Option<Bytes>,
     /// Descriptors of process substitutions, to close when the command has run.
     pub(crate) process_fds: Vec<ponsh_sys::Fd>,
     /// The source and offset of the command being run, for `LINENO`.
@@ -337,6 +340,7 @@ impl Shell {
             substitution_status: None,
             subshell: false,
             login: false,
+            startup_file: None,
             process_fds: Vec::new(),
             position: None,
             ifs: Rc::new(Ifs::default()),
@@ -426,7 +430,7 @@ impl Shell {
         let text = match &self.position {
             Some(_) => format!(
                 "{}: line {}: {message}\n",
-                lossy(&self.name),
+                lossy(self.startup_file.as_deref().unwrap_or(&self.name)),
                 self.line_number()
             ),
             None => format!("{}: {message}\n", lossy(&self.name)),

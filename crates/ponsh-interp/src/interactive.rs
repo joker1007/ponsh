@@ -141,6 +141,24 @@ impl Shell {
         }
     }
 
+    /// Runs `source`, the contents of the startup file `path`, as `source` would: what
+    /// goes wrong is reported with the name of the file, and `return` ends the file.
+    /// Returns whether the shell goes on.
+    pub fn run_startup_file(&mut self, path: Vec<u8>, source: &[u8]) -> ControlFlow<()> {
+        let _ = self.run_pending_traps();
+        self.source_depth += 1;
+        self.sources.push(path.clone());
+        let outer = self.startup_file.replace(path);
+        let result = self.run_lines(source, true);
+        self.startup_file = outer;
+        self.sources.pop();
+        self.source_depth -= 1;
+        match result {
+            Err(Flow::Exit) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
     /// Sets the exit status of the last command, as for a line that was abandoned.
     pub fn set_status(&mut self, status: i32) {
         self.status = status;
