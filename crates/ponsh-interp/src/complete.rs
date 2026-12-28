@@ -261,6 +261,9 @@ impl Completions {
 /// The line a completion is asked for.
 #[derive(Debug)]
 pub(crate) struct Call {
+    /// What the function is told the command is: its name, or what stands for a line
+    /// without one.
+    command: Bytes,
     /// `COMP_WORDS`.
     words: Vec<Bytes>,
     /// `COMP_LINE`.
@@ -459,6 +462,42 @@ impl Shell {
         names.into_iter().collect()
     }
 
+    /// Every name that can start a command, as `compgen -c` lists them: the aliases, the
+    /// reserved words, the functions, the builtins, and then what each directory of
+    /// `PATH` has, a name once for each directory it is in.
+    fn every_command_name(&self) -> Vec<Bytes> {
+        let mut names: Vec<Bytes> = self.aliases.keys().cloned().collect();
+        names.extend(
+            builtins::KEYWORDS
+                .iter()
+                .map(|name| name.as_bytes().to_vec()),
+        );
+        let mut functions: Vec<Bytes> = self.functions.keys().cloned().collect();
+        functions.sort();
+        names.extend(functions);
+        names.extend(builtins::NAMES.iter().map(|name| name.as_bytes().to_vec()));
+        let path = self
+            .lookup("PATH")
+            .map_or_default(std::borrow::Cow::into_owned);
+        for directory in path.split(|&byte| byte == b':') {
+            let directory = if directory.is_empty() {
+                b"."
+            } else {
+                directory
+            };
+            let Ok(entries) = std::fs::read_dir(os_str(directory)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                use std::os::unix::ffi::OsStrExt as _;
+                if crate::test::is_executable_file(entry.path().as_os_str().as_bytes()) {
+                    names.push(entry.file_name().as_bytes().to_vec());
+                }
+            }
+        }
+        names
+    }
+
     /// The names of the variables that are set.
     #[must_use]
     pub fn variable_names(&self) -> Vec<String> {
@@ -511,13 +550,7 @@ impl Shell {
             }),
             Action::Binding | Action::Disabled => Vec::new(),
             Action::Builtin | Action::Enabled | Action::HelpTopic => owned(builtins::NAMES),
-            Action::Command => {
-                let names = self.command_names();
-                names
-                    .into_iter()
-                    .map(|(name, _)| name.into_bytes())
-                    .collect()
-            }
+            Action::Command => self.every_command_name(),
             Action::Directory | Action::File => self.file_names(word, Some(action)),
             Action::Export => variables(self, |var| var.exported),
             Action::Function => {
@@ -544,12 +577,17 @@ impl Shell {
             Action::SetOpt => owned(&builtins::set_option_names()),
             Action::ShOpt => owned(&builtins::shopt_names()),
             Action::Signal => {
-                let signals = ponsh_sys::signals().map(|(name, _)| format!("SIG{name}"));
-                let after = ["DEBUG", "ERR", "RETURN"].map(str::to_owned);
-                let names = std::iter::once("EXIT".to_owned())
-                    .chain(signals)
-                    .chain(after);
-                names.map(String::into_bytes).collect()
+                // A number that has no name, between the last signal with one and the
+                // first that programs may use for themselves, is listed as bash lists it.
+                let mut names = vec!["EXIT".to_owned()];
+                let mut next = 1;
+                for (name, number) in ponsh_sys::signals() {
+                    names.extend((next..number).map(|unnamed| format!("SIGJUNK({unnamed})")));
+                    names.push(format!("SIG{name}"));
+                    next = number + 1;
+                }
+                names.extend(["DEBUG", "ERR", "RETURN"].map(str::to_owned));
+                names.into_iter().map(String::into_bytes).collect()
             }
             Action::User => first_fields("/etc/passwd", ':'),
             Action::Variable => variables(self, |_| true),
@@ -606,7 +644,7 @@ impl Shell {
         self.set("COMP_CWORD", int_bytes(count - 1));
         let _ = self.unset("COMPREPLY", None);
         let previous = call.words.iter().rev().nth(1).cloned().unwrap_or_default();
-        let args = vec![call.words[0].clone(), call.current.clone(), previous];
+        let args = vec![call.command.clone(), call.current.clone(), previous];
         let status = self.call_named(function, args)?;
         Ok(Reply {
             words: self.elements("COMPREPLY"),
@@ -663,7 +701,7 @@ impl Shell {
             let quoted = |text: &[u8]| lossy(&crate::escape::quote_single(text)).into_owned();
             let (name, line, previous) = match call {
                 Some(call) => (
-                    quoted(&call.words[0]),
+                    quoted(&call.command),
                     quoted(&call.line),
                     quoted(call.words.iter().rev().nth(1).map_or(b"", Vec::as_slice)),
                 ),
@@ -747,6 +785,7 @@ impl Shell {
         }
         let name = bash::dequote(&words.words[0]).into_bytes();
         let call = Call {
+            command: name.clone(),
             words: words
                 .words
                 .iter()
@@ -755,19 +794,62 @@ impl Shell {
             line: line.as_bytes().to_vec(),
             current: bash::dequote(&line[words.start..]).into_bytes(),
         };
+        let spec = |completions: &Completions| {
+            let named = completions.named(&name);
+            named.or(completions.default.as_ref()).cloned()
+        };
+        self.programmed(spec, &call, words.start)
+    }
+
+    /// Makes the words for `line`, which is the name of a command as far as it is typed,
+    /// from what `complete -I` has set up, or from what `complete -E` has when nothing
+    /// is typed. Returns `None` if that is not set up.
+    pub fn complete_command_word(&mut self, line: &str) -> Option<Programmed> {
+        if self.completions.running.is_some() {
+            return None;
+        }
+        let typed = line.trim_start();
+        let start = line.len() - typed.len();
+        // What bash tells the function in the place of the name of a command.
+        let nothing = typed.is_empty();
+        let command: &[u8] = if nothing {
+            b"_EmptycmD_"
+        } else {
+            b"_InitialWorD_"
+        };
+        let spec = |completions: &Completions| {
+            let spec = if nothing {
+                &completions.empty
+            } else {
+                &completions.initial
+            };
+            spec.clone()
+        };
+        let call = Call {
+            command: command.to_vec(),
+            words: vec![typed.as_bytes().to_vec()],
+            line: line.as_bytes().to_vec(),
+            current: bash::dequote(typed).into_bytes(),
+        };
+        self.programmed(spec, &call, start)
+    }
+
+    /// Has the spec that `spec` picks make the words for `call`, again for as long as its
+    /// function asks to be looked up anew. `start` is where in the line the word starts.
+    fn programmed(
+        &mut self,
+        spec: impl Fn(&Completions) -> Option<Spec>,
+        call: &Call,
+        start: usize,
+    ) -> Option<Programmed> {
         let status = self.status;
         let mut made = None;
         for _ in 0..MAX_RETRIES {
-            let completions = &self.completions;
-            let Some(spec) = completions
-                .named(&name)
-                .or(completions.default.as_ref())
-                .cloned()
-            else {
+            let Some(spec) = spec(&self.completions) else {
                 break;
             };
             self.completions.running = Some(spec.behavior);
-            let reply = self.completion_words(&spec, &call.current, Some(&call));
+            let reply = self.completion_words(&spec, &call.current, Some(call));
             let behavior = self.completions.running.take().unwrap_or_default();
             match reply {
                 Ok(reply) if reply.retry => {}
@@ -787,7 +869,7 @@ impl Shell {
                 .map(|reply| lossy(reply).into_owned())
                 .collect(),
             behavior,
-            start: words.start,
+            start,
         })
     }
 }

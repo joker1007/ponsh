@@ -1163,6 +1163,45 @@ fn completing(home: &Path, tools: &Path) -> Terminal {
 }
 
 #[test]
+fn a_function_completes_the_name_of_a_command_and_a_line_with_nothing_on_it() {
+    let (home, tools) = (home(), home());
+    let mut terminal = completing(home.path(), tools.path());
+    terminal.send("deploy() { echo deployed; }\r");
+    terminal.expect(PROMPT);
+    terminal.send(
+        "_first() { echo \"$1:$COMP_CWORD\" > seen; \
+         COMPREPLY=($(compgen -W 'deploy destroy' -- \"$2\")); }; complete -F _first -I\r",
+    );
+    terminal.expect(PROMPT);
+    terminal.run("dep\t", "deployed");
+    terminal.run("cat seen", "_InitialWorD_:0");
+    // Without it, nothing is completed where nothing is typed.
+    terminal.send("_none() { echo \"$1\" > seen; COMPREPLY=(deploy); }; complete -F _none -E\r");
+    terminal.expect(PROMPT);
+    terminal.run("\t", "deployed");
+    terminal.run("cat seen", "_EmptycmD_");
+}
+
+#[test]
+fn the_descriptions_that_a_function_writes_after_its_words_are_shown_apart() {
+    let (home, tools) = (home(), home());
+    let mut terminal = completing(home.path(), tools.path());
+    terminal.send("cob() { echo \"[$*]\"; }\r");
+    terminal.expect(PROMPT);
+    // The way the scripts that cobra makes for bash lay out several candidates.
+    terminal.send(
+        "_cob() { COMPREPLY=('apply   (Apply a change)' 'attach  (Attach to it)'); }; \
+         complete -F _cob cob\r",
+    );
+    terminal.expect(PROMPT);
+    terminal.send("cob a\t");
+    terminal.expect("Attach to it");
+    // The first is chosen when the menu opens; the key moves on to the second.
+    terminal.send("\t\r");
+    terminal.run("", "[attach]");
+}
+
+#[test]
 fn tab_completes_files_and_opens_a_menu_for_several() {
     let (home, tools) = (home(), home());
     for name in ["alpha.txt", "beta", "my file.txt"] {

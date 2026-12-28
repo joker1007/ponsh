@@ -517,14 +517,41 @@ impl Completer {
                 Completion::default()
             });
         }
+        Some(self.replies(shell, made, command))
+    }
+
+    /// What `complete -I` has set up for the name of a command, of which `typed` is what
+    /// there is before the cursor, or `complete -E` for a line with nothing on it.
+    /// `None` if that is not set up, or makes no words.
+    fn of_command_word(&mut self, shell: &mut Shell, typed: &str) -> Option<Completion> {
+        let made = shell.complete_command_word(typed)?;
+        (!made.replies.is_empty()).then(|| self.replies(shell, made, typed))
+    }
+
+    /// The candidates that the words `made` for `command` are.
+    fn replies(
+        &mut self,
+        shell: &mut Shell,
+        made: ponsh_interp::Programmed,
+        command: &str,
+    ) -> Completion {
+        let behavior = made.behavior;
         let mut replies = made.replies;
         if !behavior.nosort {
             replies.sort_unstable();
         }
         let after_tilde = command[made.start..].starts_with('~');
-        let candidates = replies.into_iter().map(|reply| {
+        let described = (!behavior.filenames).then(|| described(&replies)).flatten();
+        let candidates = replies.iter().enumerate().map(|(index, reply)| {
+            let reply = reply.clone();
             if !behavior.filenames {
-                let mut candidate = Candidate::new(reply);
+                let mut candidate = match &described {
+                    Some(described) => {
+                        let (word, description) = &described[index];
+                        Candidate::new(word.clone()).described(description.clone())
+                    }
+                    None => Candidate::new(reply),
+                };
                 if behavior.nospace {
                     candidate.end = End::Open;
                 }
@@ -548,11 +575,11 @@ impl Completer {
             (true, false) => Quoting::Shell,
             (false, _) => Quoting::Plain,
         };
-        Some(Completion {
+        Completion {
             start: made.start,
             quoting,
             candidates: candidates.collect(),
-        })
+        }
     }
 
     /// The completion of the argument of a command. `text` is the line up to the cursor
@@ -613,8 +640,20 @@ impl Completer {
         match line.role {
             Role::Variable => Some(Self::variables(shell, &line.current, line.start)),
             Role::Redirect => Some(self.files(shell, Typed::of(&line), Wanted::Any)),
-            Role::Command if line.current.is_empty() && depth == 0 => None,
-            Role::Command => Some(self.commands(shell, Typed::of(&line))),
+            Role::Command => {
+                // What the user set up for the names of commands comes first.
+                let set_up = self.of_command_word(shell, &text[line.start..]);
+                let set_up = set_up.map(|mut completion| {
+                    completion.start += line.start;
+                    completion
+                });
+                let nothing_typed = line.current.is_empty() && depth == 0;
+                match set_up {
+                    Some(completion) => Some(completion),
+                    None if nothing_typed => None,
+                    None => Some(self.commands(shell, Typed::of(&line))),
+                }
+            }
             Role::Argument => {
                 // An alias is completed as the command it stands for.
                 let name = &line.words[0];
@@ -672,4 +711,26 @@ impl Completer {
         self.waiting = false;
         self.unlisted = false;
     }
+}
+
+/// The words and their descriptions, if `replies` are words with descriptions the way
+/// the completion scripts of cobra write them for bash: the word, blanks, and the
+/// description in parentheses. They are taken for that only if every reply with a blank
+/// in it is of that form and at least one is, as a script may also mean what it says.
+fn described(replies: &[String]) -> Option<Vec<(String, String)>> {
+    let mut any = false;
+    let mut parts = Vec::with_capacity(replies.len());
+    for reply in replies {
+        let Some((word, rest)) = reply.split_once(' ') else {
+            parts.push((reply.clone(), String::new()));
+            continue;
+        };
+        let description = rest.trim_start().strip_prefix('(')?.strip_suffix(')')?;
+        if word.is_empty() {
+            return None;
+        }
+        any = true;
+        parts.push((word.to_owned(), description.to_owned()));
+    }
+    any.then_some(parts)
 }
