@@ -246,3 +246,13 @@ set -m; sleep 0.3 & kill -STOP %1; wait %1; echo $?; kill -CONT %1; wait; echo $
 147
 0
 ## END
+
+#### a trap ends a wait however close to its start the signal comes
+trap ':' USR1; n=0
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  sleep 4 & p=$!; (kill -USR1 $$) & wait $p; [ $? = 138 ] && n=$((n+1)); kill $p
+done
+echo $n
+## STDOUT:
+20
+## END

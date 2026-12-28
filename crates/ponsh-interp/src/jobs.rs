@@ -803,13 +803,13 @@ impl Shell {
                 // This is the interrupt key of an interactive shell, or nothing.
                 self.run_pending_traps()?;
             }
-            match ponsh_sys::wait_change(None, Wait::Block) {
+            match ponsh_sys::wait_change_or_signal() {
                 Ok(Some((pid, status))) => {
                     self.record(pid, status);
                     return Ok(None);
                 }
+                // A signal came first, and is looked at above.
                 Ok(None) => {}
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => {
                     // No child is left: whatever the table says runs has gone unseen.
                     self.unreaped = 0;

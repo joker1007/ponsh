@@ -1324,6 +1324,63 @@ pub fn wait_change(pid: Option<Pid>, wait: Wait) -> io::Result<Option<(Pid, Wait
     Ok(Some((found, wait_status(status))))
 }
 
+/// Waits until a child changes state, which is returned as by [`wait_change`], or until a
+/// signal that is caught by [`catch_signal`] has arrived, for which `None` is returned.
+///
+/// Unlike a check of [`pending_signal`] that is followed by [`wait_change`], this leaves
+/// no moment between the two in which a signal goes unseen until a child changes state:
+/// signals are held back while it looks, and let in only while it sleeps.
+///
+/// # Errors
+///
+/// Returns the system's error: `ECHILD` when there is no child.
+pub fn wait_change_or_signal() -> io::Result<Option<(Pid, WaitStatus)>> {
+    extern "C" fn wake(_signal: c_int) {}
+    let handler: extern "C" fn(c_int) = wake;
+    let mask = block_signals();
+    // SAFETY: all-zero values are valid for sigaction to fill in or to read as "no flags
+    // and an empty mask"; the handler does nothing, which is async-signal-safe; the
+    // pointers are valid for the calls. A signal for a child that is ignored, as it is
+    // unless a trap is set for it, would not end the sleep: it is given a handler for as
+    // long as this waits.
+    let before = unsafe {
+        let mut before: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGCHLD, std::ptr::null(), &raw mut before);
+        let unhandled =
+            before.sa_sigaction == libc::SIG_DFL || before.sa_sigaction == libc::SIG_IGN;
+        unhandled.then(|| {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler as libc::sighandler_t;
+            libc::sigemptyset(&raw mut action.sa_mask);
+            libc::sigaction(libc::SIGCHLD, &raw const action, std::ptr::null_mut());
+            before
+        })
+    };
+    let mut sleeping = mask.0;
+    // SAFETY: the set is valid. Whatever the shell was started with, the sleep ends when
+    // a child changes state.
+    unsafe { libc::sigdelset(&raw mut sleeping, libc::SIGCHLD) };
+    let found = loop {
+        // A child is looked for first: the signal for it is no reason to stop waiting.
+        match wait_change(None, Wait::Poll) {
+            Ok(None) => {}
+            found => break found,
+        }
+        if pending_signal().is_some() {
+            break Ok(None);
+        }
+        // SAFETY: the set is valid. The signals that were held back since they were
+        // blocked arrive now, and end the sleep at once.
+        unsafe { libc::sigsuspend(&raw const sleeping) };
+    };
+    if let Some(before) = before {
+        // SAFETY: `before` is what sigaction filled in above.
+        unsafe { libc::sigaction(libc::SIGCHLD, &raw const before, std::ptr::null_mut()) };
+    }
+    restore_signals(&mask);
+    found
+}
+
 /// Reads from `fd` into `buffer` once and returns how many bytes arrived; zero is the end.
 ///
 /// Unlike [`read`], this does not go on reading when a signal handler runs.
