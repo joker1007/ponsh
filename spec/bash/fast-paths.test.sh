@@ -531,3 +531,71 @@ b
 25 2
 x
 ## END
+
+#### a function that could leave something behind is called in a subshell
+a() { echo first; echo second > /dev/stdout; echo third; }
+r=$(a); echo "1 [$r]"
+b() { echo first; echo second >> /dev/stdout; echo third; }
+r=$(b); echo "2 [$r]"
+c() { echo first; : > /dev/stdout; echo third; }
+r=$(c); echo "3 [$r]"
+d() { echo a | tee /dev/stdout; }
+r=$(d); echo "4 [$r]"
+e() { ( { sleep 0.2; echo late; } & ); echo now; }
+r=$(e); echo "5 [$r]"
+f() { [[ "v=7" -eq 7 ]]; echo ok; }
+v=1; r=$(f); echo "6 $r $v"
+g() { [[ -v 'arr[v=7]' ]]; echo ok; }
+v=1; r=$(g); echo "7 $r $v"
+h() { test -v 'arr[v=7]'; echo ok; }
+v=1; r=$(h); echo "8 $r $v"
+op=-v; i() { [ "$op" "$1" ]; echo ok; }
+v=1; r=$(i 'arr[v=7]'); echo "9 $r $v"
+j() { [ $1 ]; echo ok; }
+v=1; r=$(j '-v arr[v=7]'); echo "10 $r $v"
+count=0
+bump() { local count 2>&7; count=5; echo x; }
+r=$(bump 2>/dev/null); echo "11 $r $count"
+k() { local x </nonexistent; x=leak; echo y; }
+x=keep; r=$(k 2>/dev/null); echo "12 $r $x"
+declare -i n; v=1
+l() { n='v=9' /bin/true; echo z; }
+r=$(l); echo "13 $r $v"
+m() { echo "x" >&2; echo to-out 2>/dev/stdout; }
+r=$(m 2>/dev/null); echo "14 [$r]"
+o() { local s=$1; [ -n "$s" ] && [ "$s" != no ] && echo "yes:$s"; [ $# -gt 0 ] || echo none; }
+echo "15 $(o a) $(o no) $(o)"
+exec 3>&1 >&-
+q() { echo hi; }
+r=$(q) 2>/dev/null; echo "16 [$r] $?" >&3
+if [ -e /proc/$$/fd/1 ]; then echo "17 open" >&3; else echo "17 closed" >&3; fi
+exec >&3 3>&-
+s() { local i; for i in 1 2 3; do printf '%s' "$i"; done; }
+echo "18 $(s)"
+## STDOUT:
+1 [first
+second
+third]
+2 [first
+second
+third]
+3 [first
+third]
+4 [a
+a]
+5 [now
+late]
+6 ok 1
+7 ok 1
+8 ok 1
+9 ok 1
+10 ok 1
+11 x 0
+12 y keep
+13 z 1
+14 [to-out]
+15 yes:a  none
+16 [hi] 0
+17 closed
+18 123
+## END

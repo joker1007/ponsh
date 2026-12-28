@@ -174,6 +174,9 @@ impl Shell {
             ));
             return None;
         }
+        if let Some(fd) = self.open_captured(path) {
+            return Some(fd);
+        }
         match ponsh_sys::open(&c_string(path), mode) {
             Ok(fd) => Some(fd),
             Err(error) => {

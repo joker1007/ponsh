@@ -468,6 +468,20 @@ pub fn memory_file() -> io::Result<Fd> {
     check(unsafe { libc::memfd_create(c"ponsh".as_ptr(), libc::MFD_CLOEXEC) })
 }
 
+/// The device and the number that tell the file of `fd` from every other file.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `EBADF`.
+pub fn identity(fd: Fd) -> io::Result<(u64, u64)> {
+    let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat writes a stat to the pointer, which is to room for one.
+    check(unsafe { libc::fstat(fd, status.as_mut_ptr()) })?;
+    // SAFETY: fstat succeeded, so it has filled the stat in.
+    let status = unsafe { status.assume_init() };
+    Ok((status.st_dev, status.st_ino))
+}
+
 /// Sets the position that `fd` is read from and written at back to the start of its file.
 ///
 /// # Errors

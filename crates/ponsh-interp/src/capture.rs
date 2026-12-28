@@ -131,13 +131,18 @@ impl Shell {
             || self.is_aliased(name)
             || !self.is_unwatched()
             || self.options.errexit
-            || !self.coprocesses.is_empty()
             || self.traps_a_subshell_drops()
             || !simple.args.iter().all(|arg| purity.arg(arg))
             || !Confined::new(self).function(&function)
         {
             return Ok(None);
         }
+        // What the function writes goes to a file in memory, which is standard output for
+        // as long as it runs. It is made before anything is expanded: there is no going
+        // back to a subshell after that.
+        let Some(capture) = self.open_capture() else {
+            return Ok(None);
+        };
         let mut args = Vec::with_capacity(simple.args.len());
         // The substitutions among the words are those of a subshell.
         self.subshell_depth += 1;
@@ -146,46 +151,27 @@ impl Shell {
             Arg::Assignment(_) => Ok(()),
         });
         self.subshell_depth -= 1;
-        expanded?;
-        // What the function and the programs it runs write goes to a file in memory,
-        // which is standard output for as long as it runs.
-        let Ok(file) = ponsh_sys::memory_file() else {
-            return Ok(None);
-        };
-        let kept = if ponsh_sys::is_open(ponsh_sys::STDOUT) {
-            let Ok(kept) = self.own_fds.copy(ponsh_sys::STDOUT, FIRST_PRIVATE_FD) else {
-                ponsh_sys::close(file);
-                return Ok(None);
-            };
-            Some(kept)
-        } else {
-            None
-        };
-        let _ = ponsh_sys::dup2(file, ponsh_sys::STDOUT);
-        ponsh_sys::close(file);
+        if let Err(flow) = expanded {
+            self.own_fds.close(capture.file);
+            if let Some(kept) = capture.kept {
+                self.own_fds.close(kept);
+            }
+            return Err(flow);
+        }
+        let _ = ponsh_sys::dup2(self.own_fds.now(capture.file), ponsh_sys::STDOUT);
         // What a subshell would have had for itself alone is put back afterwards.
         let outer = self.captured.replace(None);
+        let capturing = self.capturing.replace(capture.identity);
         let pipestatus = self.pipestatus.clone();
-        let command_paths = self.command_paths.clone();
         let was_subshell = std::mem::replace(&mut self.subshell, true);
         self.subshell_depth += 1;
         let result = self.call_function(&function, args);
         self.subshell_depth -= 1;
         self.subshell = was_subshell;
-        self.command_paths = command_paths;
         self.pipestatus = pipestatus;
+        self.capturing = capturing;
         self.captured.replace(outer);
-        let output = match ponsh_sys::rewind(ponsh_sys::STDOUT) {
-            Ok(()) => read_to_end(ponsh_sys::STDOUT),
-            Err(_) => Bytes::new(),
-        };
-        match kept {
-            Some(kept) => {
-                let _ = ponsh_sys::dup2(self.own_fds.now(kept), ponsh_sys::STDOUT);
-                self.own_fds.close(kept);
-            }
-            None => ponsh_sys::close(ponsh_sys::STDOUT),
-        }
+        let output = self.close_capture(&capture);
         match result {
             // The interrupt key ends the command line, as it does when a subshell dies of it.
             Err(Flow::Abort) if self.interactive && self.status == 128 + ponsh_sys::SIGINT => {
@@ -195,6 +181,71 @@ impl Shell {
             // and no more than that.
             Ok(()) | Err(_) => Ok(Some(output)),
         }
+    }
+
+    /// Makes the file that a function writes to in the place of standard output, and
+    /// keeps standard output for afterwards. Nothing is changed yet. `None` if the system
+    /// has no descriptor to spare.
+    fn open_capture(&mut self) -> Option<Capture> {
+        // Asked first: with standard output closed, the file would be opened as it.
+        let was_open = ponsh_sys::is_open(ponsh_sys::STDOUT);
+        let made = ponsh_sys::memory_file().ok()?;
+        let file = self.own_fds.copy(made, FIRST_PRIVATE_FD);
+        ponsh_sys::close(made);
+        let file = file.ok()?;
+        let identity = ponsh_sys::identity(self.own_fds.now(file)).ok();
+        let kept = if was_open {
+            self.own_fds.copy(ponsh_sys::STDOUT, FIRST_PRIVATE_FD).ok()
+        } else {
+            None
+        };
+        let (Some((device, inode)), true) = (identity, kept.is_some() == was_open) else {
+            self.own_fds.close(file);
+            if let Some(kept) = kept {
+                self.own_fds.close(kept);
+            }
+            return None;
+        };
+        Some(Capture {
+            file,
+            kept,
+            identity: Capturing {
+                file,
+                device,
+                inode,
+            },
+        })
+    }
+
+    /// Puts standard output back, and returns what was written to the file in its place.
+    fn close_capture(&mut self, capture: &Capture) -> Bytes {
+        match capture.kept {
+            Some(kept) => {
+                let _ = ponsh_sys::dup2(self.own_fds.now(kept), ponsh_sys::STDOUT);
+                self.own_fds.close(kept);
+            }
+            None => ponsh_sys::close(ponsh_sys::STDOUT),
+        }
+        let file = self.own_fds.now(capture.file);
+        let output = match ponsh_sys::rewind(file) {
+            Ok(()) => read_to_end(file),
+            Err(_) => Bytes::new(),
+        };
+        self.own_fds.close(capture.file);
+        output
+    }
+
+    /// A descriptor for the file that a function writes to in the place of standard
+    /// output, if `path` names that file, as `/dev/stdout` does. Opening the file by its
+    /// name would write over what is there, where a pipe takes what comes after it.
+    pub(crate) fn open_captured(&self, path: &[u8]) -> Option<Fd> {
+        use std::os::unix::fs::MetadataExt as _;
+        let capturing = self.capturing?;
+        let named = std::fs::metadata(crate::util::os_str(path)).ok()?;
+        if (named.dev(), named.ino()) != (capturing.device, capturing.inode) {
+            return None;
+        }
+        ponsh_sys::dup_above(self.own_fds.now(capturing.file), 0).ok()
     }
 
     /// Whether a trap is set that the shell would run while a function runs in it, and a
@@ -378,12 +429,32 @@ impl Shell {
     }
 }
 
+/// The file that a function writes to in the place of standard output, and what is kept
+/// to put standard output back.
+struct Capture {
+    /// The name the shell keeps the file under.
+    file: Fd,
+    /// The name it keeps standard output under, if that was open.
+    kept: Option<Fd>,
+    identity: Capturing,
+}
+
+/// The file that standard output is while a function runs in the shell for a command
+/// substitution.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Capturing {
+    /// The name the shell keeps the file under.
+    file: Fd,
+    device: u64,
+    inode: u64,
+}
+
 /// How deep the functions that a function calls are looked into.
 const MAX_CONFINED_CALLS: usize = 8;
 
 /// The builtins that only write, test, or end what they are in.
-const CONFINED_BUILTINS: [&str; 10] = [
-    ":", "[", "break", "continue", "echo", "false", "pwd", "return", "test", "true",
+const CONFINED_BUILTINS: [&str; 8] = [
+    ":", "break", "continue", "echo", "false", "pwd", "return", "true",
 ];
 
 /// The options of `local` that make variables of a kind, and nothing else. A number is
@@ -393,12 +464,17 @@ const LOCAL_KINDS: &[u8] = b"aAlrux";
 /// Tells whether a function is confined: whether running it in the shell leaves nothing
 /// behind but what it wrote and its status, as running it in a subshell does.
 ///
-/// That is so when all it does is write, test, run programs and other functions that are
-/// confined, and assign to variables that it has made its own with `local` before, in a
-/// command that is sure to run: one of the commands of its body itself. What its words
-/// expand to must change nothing either. Anything else, such as an assignment to another
-/// variable, `cd`, `eval`, a trap or a command in the background, is taken for something
-/// that only a subshell may do.
+/// That is so when all it does is write, test, call other functions that are confined,
+/// and assign to variables that it has made its own with `local` before, in a command
+/// that is sure to run: one of the commands of its body itself. What its words expand to
+/// must change nothing either. Anything else, such as an assignment to another variable,
+/// `cd`, `eval`, a trap or a command in the background, is taken for something that only
+/// a subshell may do.
+///
+/// So is anything that makes a process: a program, a pipeline, a subshell. The file that
+/// stands for standard output is no pipe. A program can tell, and can open it anew by
+/// the name of `/dev/stdout` and write over what is there; and what a process writes
+/// after the function has returned would be lost, where a pipe waits for it.
 struct Confined<'a> {
     shell: &'a Shell,
     /// The functions being looked into, the outermost first.
@@ -454,18 +530,13 @@ impl<'a> Confined<'a> {
             let pipelines = std::iter::once(&item.list.first)
                 .chain(item.list.rest.iter().map(|(_, next)| next));
             // Only a command that nothing stands before is sure to run.
-            let alone = item.list.rest.is_empty()
-                && item.list.first.rest.is_empty()
-                && !item.list.first.negated;
+            let alone = item.list.rest.is_empty() && !item.list.first.negated;
             let level = if alone { level } else { Level::Within };
             !item.background
                 && pipelines.into_iter().all(|pipeline| {
-                    let commands = std::iter::once(&pipeline.first)
-                        .chain(pipeline.rest.iter().map(|(_, next)| next));
                     pipeline.timed.is_none()
-                        && commands
-                            .into_iter()
-                            .all(|command| self.command(chunk, command, locals, level))
+                        && pipeline.rest.is_empty()
+                        && self.command(chunk, &pipeline.first, locals, level)
                 })
         })
     }
@@ -483,10 +554,17 @@ impl<'a> Confined<'a> {
         }
         let within = Level::Within;
         match &command.kind {
-            CommandKind::Simple(simple) => self.simple(chunk, simple, locals, level),
+            CommandKind::Simple(simple) => {
+                // A redirection that fails keeps the command from running at all.
+                let level = if command.redirects.is_empty() {
+                    level
+                } else {
+                    Level::Within
+                };
+                (command.redirects.is_empty() || !declares(chunk, simple))
+                    && self.simple(chunk, simple, locals, level)
+            }
             CommandKind::BraceGroup(list) => self.list(chunk, list, locals, within),
-            // What a subshell does stays in it.
-            CommandKind::Subshell(_) => true,
             CommandKind::If(command) => {
                 command.branches.iter().all(|branch| {
                     self.list(chunk, &branch.condition, locals, within)
@@ -517,8 +595,10 @@ impl<'a> Confined<'a> {
                     })
             }
             CommandKind::Cond(test) => condition_is_pure(purity, test),
-            // Arithmetic can assign; the others make things that stay.
+            // Arithmetic can assign, a subshell is a process, and the others make things
+            // that stay.
             CommandKind::Arith(_)
+            | CommandKind::Subshell(_)
             | CommandKind::ArithFor(_)
             | CommandKind::Select(_)
             | CommandKind::Function(_)
@@ -559,18 +639,6 @@ impl<'a> Confined<'a> {
         let pure_args = || rest.iter().all(|arg| purity.arg(arg));
         if let Some(function) = shell.functions.get(name.as_bytes()) {
             return simple.assignments.is_empty() && pure_args() && self.function(function);
-        }
-        if shell.is_program_name(name.as_bytes()) {
-            // What is assigned before a program is for the program alone. A function that
-            // runs for a program that is not there may do anything.
-            return !shell
-                .functions
-                .contains_key(b"command_not_found_handle".as_slice())
-                && simple
-                    .assignments
-                    .iter()
-                    .all(|assignment| value_is_pure(purity, assignment))
-                && pure_args();
         }
         if !simple.assignments.is_empty() {
             return false;
@@ -621,9 +689,76 @@ impl<'a> Confined<'a> {
                     Arg::Assignment(_) => false,
                 }) && pure_args()
             }
+            "[" | "test" => pure_args() && tests_no_variable(chunk, rest),
             _ => CONFINED_BUILTINS.contains(&name) && pure_args(),
         }
     }
+}
+
+/// Whether `simple` is `local`.
+fn declares(chunk: &Chunk, simple: &SimpleCommand) -> bool {
+    matches!(simple.args.first(), Some(Arg::Word(first)) if chunk.word(first.span) == "local")
+}
+
+/// What a word that `test` is given can be known to be before it is expanded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operand {
+    /// One word that is not the operator `-v`.
+    Fixed,
+    /// One word, which may be anything.
+    Single,
+    /// Any number of words.
+    Unknown,
+}
+
+/// Whether `test` with `args` is sure not to be asked whether a variable is set: the
+/// index of an element is arithmetic, which can assign. It is asked that by `-v` and the
+/// word after it, so neither two words of which nothing is known may follow each other,
+/// nor may a word become several.
+fn tests_no_variable(chunk: &Chunk, args: &[Arg]) -> bool {
+    let operand = |arg: &Arg| {
+        let Arg::Word(word) = arg else {
+            return Operand::Unknown;
+        };
+        match word.parts.as_slice() {
+            [first, ..] if matches!(first.kind, WordPartKind::Literal) => {
+                let text = chunk.word(first.span);
+                let quoted = word.parts[1..].iter().all(|part| {
+                    matches!(
+                        part.kind,
+                        WordPartKind::Literal
+                            | WordPartKind::Escaped
+                            | WordPartKind::SingleQuoted
+                            | WordPartKind::DoubleQuoted(_)
+                    )
+                });
+                let expands = text.bytes().any(|byte| EXPANDING.contains(&byte));
+                match (quoted && !expands, word.parts.len()) {
+                    (false, _) => Operand::Unknown,
+                    (true, 1) if text == "-v" => Operand::Single,
+                    (true, 1) => Operand::Fixed,
+                    (true, _) if text.starts_with('-') => Operand::Single,
+                    (true, _) => Operand::Fixed,
+                }
+            }
+            [part] => match &part.kind {
+                WordPartKind::SingleQuoted | WordPartKind::DoubleQuoted(_) => Operand::Single,
+                // The number of arguments and the last status are numbers.
+                WordPartKind::Param(param)
+                    if param.op.is_none() && matches!(chunk.word(param.name), "#" | "?") =>
+                {
+                    Operand::Fixed
+                }
+                _ => Operand::Unknown,
+            },
+            _ => Operand::Unknown,
+        }
+    };
+    let operands: Vec<Operand> = args.iter().map(operand).collect();
+    !operands.contains(&Operand::Unknown)
+        && !operands
+            .windows(2)
+            .any(|pair| pair == [Operand::Single, Operand::Single])
 }
 
 /// Where a command stands in a function.
@@ -658,17 +793,28 @@ fn value_is_pure(purity: Purity, assignment: &Assignment) -> bool {
     }
 }
 
+/// The operators of `[[` that take their operands for arithmetic, which can assign.
+const ARITHMETIC_TESTS: [&str; 6] = ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
+
 /// Whether evaluating `test` leaves the shell as it was. A match against a regular
-/// expression leaves what matched in a variable.
+/// expression leaves what matched in a variable, and the index of an element that is
+/// asked for with `-v` is arithmetic.
 fn condition_is_pure(purity: Purity, test: &CondExpr) -> bool {
     match test {
         CondExpr::Or(left, right) | CondExpr::And(left, right) => {
             condition_is_pure(purity, left) && condition_is_pure(purity, right)
         }
         CondExpr::Not(inner) | CondExpr::Group(inner) => condition_is_pure(purity, inner),
-        CondExpr::Unary(_, word) | CondExpr::Word(word) => purity.word(word),
+        CondExpr::Unary(operator, word) => {
+            purity.chunk.word(*operator) != "-v" && purity.word(word)
+        }
+        CondExpr::Word(word) => purity.word(word),
         CondExpr::Binary(left, operator, right) => {
-            purity.chunk.word(*operator) != "=~" && purity.word(left) && purity.word(right)
+            let operator = purity.chunk.word(*operator);
+            operator != "=~"
+                && !ARITHMETIC_TESTS.contains(&operator)
+                && purity.word(left)
+                && purity.word(right)
         }
     }
 }

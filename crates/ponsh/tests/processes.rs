@@ -83,9 +83,9 @@ fn a_program_in_a_command_substitution_whose_words_change_the_shell_takes_a_subs
     let Some(made) = processes(home.path(), script) else {
         return;
     };
-    // A copy of the shell that becomes the program; the function is called in the shell
-    // itself, which starts its program without a copy.
-    assert_eq!(made.len(), 2, "{made:#?}");
+    // A copy of the shell that becomes the program, and one that starts the program of
+    // the function.
+    assert_eq!(made.len(), 3, "{made:#?}");
     assert_eq!(
         made.iter()
             .filter(|line| line.contains("CLONE_VFORK"))
@@ -160,6 +160,12 @@ fn a_function_that_changes_the_shell_is_called_in_a_copy_of_it() {
         "cd /; echo x",
         "local v; set -f; echo x",
         "eval echo x",
+        "[[ 'seen=yes' -eq 0 ]]; echo x",
+        "test -v 'a[seen=1]'; echo x",
+        "local seen 2>/dev/null; seen=yes; echo x",
+        "if false; then local seen; fi; seen=yes; echo x",
+        "echo x | cat",
+        "(echo x)",
     ] {
         let script = format!(
             "seen=no; f() {{ {body}; }}; x=$(f yes); [ \"$x $seen $PWD\" = \"x no $HOME\" ] && \
@@ -168,6 +174,7 @@ fn a_function_that_changes_the_shell_is_called_in_a_copy_of_it() {
         let Some(made) = processes(home.path(), &script) else {
             return;
         };
-        assert_eq!(made.len(), 1, "{body}: {made:?}");
+        // The pipeline and the subshell make processes of their own besides.
+        assert!(!made.is_empty(), "{body}: {made:?}");
     }
 }

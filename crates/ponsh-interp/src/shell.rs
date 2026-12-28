@@ -217,6 +217,9 @@ pub struct Shell {
     /// What the builtin of a command substitution that runs without a subshell has
     /// written; `None` while builtins write to standard output.
     pub(crate) captured: RefCell<Option<Bytes>>,
+    /// The file that standard output is while a function runs in the shell for a command
+    /// substitution.
+    pub(crate) capturing: Option<crate::capture::Capturing>,
     /// The environment of the programs the shell starts, as it was when the exported
     /// variables had the stamp beside it.
     pub(crate) environment: RefCell<Option<(u64, Rc<ponsh_sys::Strings>)>>,
@@ -322,6 +325,7 @@ impl Shell {
             modes: None,
             replace_next: false,
             captured: RefCell::new(None),
+            capturing: None,
             environment: RefCell::new(None),
             finished: Vec::new(),
             unreaped: 0,
