@@ -149,10 +149,14 @@ impl Job {
         self.signal(ponsh_sys::SIGCONT)
     }
 
-    fn state_text(&self) -> String {
+    /// What `jobs` says the job is doing. Which signal stopped it is only said in the long
+    /// listing.
+    fn state_text(&self, listing: Listing) -> String {
         match self.state() {
             State::Running | State::Done(WaitStatus::Continued) => "Running".to_owned(),
-            State::Stopped(ponsh_sys::SIGTSTP) => "Stopped".to_owned(),
+            State::Stopped(signal) if listing == Listing::Plain || signal == ponsh_sys::SIGTSTP => {
+                "Stopped".to_owned()
+            }
             State::Done(WaitStatus::Exited(0)) => "Done".to_owned(),
             State::Done(WaitStatus::Exited(status)) => format!("Exit {status}"),
             State::Stopped(signal)
@@ -300,7 +304,7 @@ impl Jobs {
             id if id == previous => '-',
             _ => ' ',
         };
-        let state = job.state_text();
+        let state = job.state_text(listing);
         let suffix = if job.state() == State::Running {
             " &"
         } else {
@@ -732,6 +736,11 @@ impl Shell {
         if matches!(status, WaitStatus::Exited(_) | WaitStatus::Signaled(_)) {
             self.unreaped = self.unreaped.saturating_sub(1);
             self.coprocess_ended(pid);
+        }
+        // Without job control a process that stops still counts as running: nobody but
+        // whoever stopped it can let it go on.
+        if matches!(status, WaitStatus::Stopped(_)) && !self.options.monitor {
+            return;
         }
         self.jobs.record(pid, status);
     }

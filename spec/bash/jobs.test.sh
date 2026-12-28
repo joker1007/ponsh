@@ -256,3 +256,29 @@ echo $n
 ## STDOUT:
 20
 ## END
+
+#### what jobs says of a job that was stopped, with job control and without it
+sleep 30 &
+p=$!
+kill -STOP $p; sleep 0.2
+jobs
+kill -CONT $p; kill $p; wait $p 2>/dev/null
+echo "st $?"
+set -m
+sleep 30 & p=$!
+kill -STOP $p; sleep 0.2; jobs; jobs -l | sed 's/[0-9][0-9][0-9]*/N/'
+kill -TTIN $p; kill -CONT $p; sleep 0.2; kill -TTIN $p; sleep 0.2; jobs; jobs -l | sed 's/[0-9][0-9][0-9]*/N/'
+wait $p; echo "w $?"
+kill -CONT $p; sleep 0.1; jobs
+kill $p; wait $p; echo "w $?"
+## STDOUT:
+[1]+  Running                    sleep 30 &
+st 143
+[1]+  Stopped                    sleep 30
+[1]+ N Stopped (signal)           sleep 30
+[1]+  Stopped                    sleep 30
+[1]+ N Stopped (tty input)        sleep 30
+w 149
+[1]+  Running                    sleep 30 &
+w 143
+## END
