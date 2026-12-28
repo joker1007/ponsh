@@ -164,6 +164,8 @@ fn a_function_that_changes_the_shell_is_called_in_a_copy_of_it() {
         "test -v 'a[seen=1]'; echo x",
         "local seen 2>/dev/null; seen=yes; echo x",
         "if false; then local seen; fi; seen=yes; echo x",
+        "[ -v a\"[seen=1]\" ]; echo x",
+        "local v; v=$(echo y); echo x 2>&1",
         "echo x | cat",
         "(echo x)",
     ] {

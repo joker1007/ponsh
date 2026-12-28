@@ -20,7 +20,7 @@ use crate::exec::read_to_end;
 use crate::jobs::Launch;
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Chunk, Exec, Flow, Function, Shell};
-use crate::util::Bytes;
+use crate::util::{Bytes, describe};
 
 /// Parameters whose value in a subshell is not the one they have in the shell.
 const SUBSHELL_PARAMS: [&str; 5] = [
@@ -132,8 +132,10 @@ impl Shell {
             || !self.is_unwatched()
             || self.options.errexit
             || self.traps_a_subshell_drops()
+            // The name is looked up as it is written, and run as what it expands to.
+            || name.bytes().any(|byte| EXPANDING.contains(&byte))
             || !simple.args.iter().all(|arg| purity.arg(arg))
-            || !Confined::new(self).function(&function)
+            || !Confined::holds(self, &function)
         {
             return Ok(None);
         }
@@ -158,7 +160,13 @@ impl Shell {
             }
             return Err(flow);
         }
-        let _ = ponsh_sys::dup2(self.own_fds.now(capture.file), ponsh_sys::STDOUT);
+        if let Err(error) = ponsh_sys::dup2(self.own_fds.now(capture.file), ponsh_sys::STDOUT) {
+            self.own_fds.close(capture.file);
+            if let Some(kept) = capture.kept {
+                self.own_fds.close(kept);
+            }
+            return self.fail(format_args!("standard output: {}", describe(&error)));
+        }
         // What a subshell would have had for itself alone is put back afterwards.
         let outer = self.captured.replace(None);
         let capturing = self.capturing.replace(capture.identity);
@@ -187,6 +195,11 @@ impl Shell {
     /// keeps standard output for afterwards. Nothing is changed yet. `None` if the system
     /// has no descriptor to spare.
     fn open_capture(&mut self) -> Option<Capture> {
+        // A file may be limited in its size, and writing more to it ends the shell.
+        let (unlimited, _) = ponsh_sys::resource_limit(ponsh_sys::Resource::FileSize).ok()?;
+        if unlimited.is_some() {
+            return None;
+        }
         // Asked first: with standard output closed, the file would be opened as it.
         let was_open = ponsh_sys::is_open(ponsh_sys::STDOUT);
         let made = ponsh_sys::memory_file().ok()?;
@@ -475,25 +488,46 @@ const LOCAL_KINDS: &[u8] = b"aAlrux";
 /// stands for standard output is no pipe. A program can tell, and can open it anew by
 /// the name of `/dev/stdout` and write over what is there; and what a process writes
 /// after the function has returned would be lost, where a pipe waits for it.
+///
+/// A command substitution among its words makes processes too, but they write to a pipe
+/// of their own. They can reach the file only where a redirection has made another
+/// descriptor a copy of standard output, so a function that has both is not confined.
 struct Confined<'a> {
     shell: &'a Shell,
     /// The functions being looked into, the outermost first.
     calls: Vec<&'a [u8]>,
+    /// The functions that have been found to be confined.
+    proven: Vec<&'a [u8]>,
+    /// What a command substitution among the words is taken for.
+    substitutions: Substitutions,
+    /// Whether a redirection may make another descriptor a copy of standard output.
+    copies: bool,
 }
 
 /// The variables a function has made its own so far.
 type Locals = Vec<String>;
 
 impl<'a> Confined<'a> {
-    fn new(shell: &'a Shell) -> Self {
-        Confined {
+    /// Whether `function` is confined.
+    fn holds(shell: &'a Shell, function: &'a Function) -> bool {
+        let confined = |substitutions| Confined {
             shell,
             calls: Vec::new(),
-        }
+            proven: Vec::new(),
+            substitutions,
+            copies: false,
+        };
+        let mut lenient = confined(Substitutions::Pure);
+        lenient.function(function)
+            // With a copy of standard output about, no word may make a process.
+            && (!lenient.copies || confined(Substitutions::Impure).function(function))
     }
 
     fn function(&mut self, function: &'a Function) -> bool {
         let name = function.name.as_slice();
+        if self.proven.contains(&name) {
+            return true;
+        }
         if self.calls.len() >= MAX_CONFINED_CALLS || self.calls.contains(&name) {
             return false;
         }
@@ -502,12 +536,15 @@ impl<'a> Confined<'a> {
         let chunk = &function.chunk;
         let confined = match &function.body.kind {
             CommandKind::BraceGroup(list) => {
-                self.purity(chunk).redirects(&function.body.redirects)
+                self.redirects(chunk, &function.body.redirects)
                     && self.list(chunk, list, &mut locals, Level::Body)
             }
             _ => self.command(chunk, &function.body, &mut locals, Level::Within),
         };
         self.calls.pop();
+        if confined {
+            self.proven.push(name);
+        }
         confined
     }
 
@@ -515,8 +552,17 @@ impl<'a> Confined<'a> {
         Purity {
             shell: self.shell,
             chunk,
-            substitutions: Substitutions::Pure,
+            substitutions: self.substitutions,
         }
+    }
+
+    /// Whether performing `redirects` changes nothing but the descriptors. It is noted
+    /// if one of them may make another descriptor a copy of standard output.
+    fn redirects(&mut self, chunk: &'a Chunk, redirects: &[Redirect]) -> bool {
+        self.copies |= redirects
+            .iter()
+            .any(|redirect| copies_stdout(chunk, redirect));
+        self.purity(chunk).redirects(redirects)
     }
 
     fn list(
@@ -548,10 +594,10 @@ impl<'a> Confined<'a> {
         locals: &mut Locals,
         level: Level,
     ) -> bool {
-        let purity = self.purity(chunk);
-        if !purity.redirects(&command.redirects) {
+        if !self.redirects(chunk, &command.redirects) {
             return false;
         }
+        let purity = self.purity(chunk);
         let within = Level::Within;
         match &command.kind {
             CommandKind::Simple(simple) => {
@@ -632,7 +678,9 @@ impl<'a> Confined<'a> {
         };
         let name = chunk.word(first.span);
         let shell = self.shell;
-        if !matches!(part.kind, WordPartKind::Literal) || shell.is_aliased(name) {
+        // A name with a pattern in it is run as what it expands to.
+        let patterned = name != "[" && name.bytes().any(|byte| EXPANDING.contains(&byte));
+        if !matches!(part.kind, WordPartKind::Literal) || shell.is_aliased(name) || patterned {
             return false;
         }
         let rest = &simple.args[1..];
@@ -640,7 +688,8 @@ impl<'a> Confined<'a> {
         if let Some(function) = shell.functions.get(name.as_bytes()) {
             return simple.assignments.is_empty() && pure_args() && self.function(function);
         }
-        if !simple.assignments.is_empty() {
+        // A builtin that is turned off is a program.
+        if !simple.assignments.is_empty() || shell.disabled_builtins.contains(name.as_bytes()) {
             return false;
         }
         match name {
@@ -695,6 +744,44 @@ impl<'a> Confined<'a> {
     }
 }
 
+/// Whether `redirect` may make a descriptor other than standard output a copy of it: by
+/// copying it, or by opening it under a name such as `/dev/stdout`.
+fn copies_stdout(chunk: &Chunk, redirect: &Redirect) -> bool {
+    use ponsh_syntax::ast::RedirectOp;
+    let text = match &redirect.target {
+        RedirectTarget::Word(word) => match word.parts.as_slice() {
+            [part] if matches!(part.kind, WordPartKind::Literal) => Some(chunk.word(part.span)),
+            _ => None,
+        },
+        RedirectTarget::HereDoc(_) => None,
+    };
+    let (default, copies) = match redirect.op {
+        // What is opened for reading cannot be written to.
+        RedirectOp::Input
+        | RedirectOp::HereString
+        | RedirectOp::HereDoc
+        | RedirectOp::HereDocStripTabs => return false,
+        RedirectOp::OutputBoth | RedirectOp::AppendBoth => return text != Some("/dev/null"),
+        RedirectOp::Output | RedirectOp::Append | RedirectOp::Clobber => {
+            (1, text != Some("/dev/null"))
+        }
+        RedirectOp::ReadWrite => (0, text != Some("/dev/null")),
+        RedirectOp::DupInput | RedirectOp::DupOutput => {
+            // Another descriptor that is named by its number, or none.
+            let other = text.is_some_and(|text| {
+                let number = text.strip_suffix('-').unwrap_or(text);
+                number != "1" && number.bytes().all(|byte| byte.is_ascii_digit())
+            });
+            (i32::from(redirect.op == RedirectOp::DupOutput), !other)
+        }
+    };
+    let fd = match redirect.fd {
+        Some(RedirectFd::Number(fd)) => i64::from(fd),
+        Some(RedirectFd::Variable(_)) | None => i64::from(default),
+    };
+    fd != 1 && copies
+}
+
 /// Whether `simple` is `local`.
 fn declares(chunk: &Chunk, simple: &SimpleCommand) -> bool {
     matches!(simple.args.first(), Some(Arg::Word(first)) if chunk.word(first.span) == "local")
@@ -722,23 +809,21 @@ fn tests_no_variable(chunk: &Chunk, args: &[Arg]) -> bool {
         };
         match word.parts.as_slice() {
             [first, ..] if matches!(first.kind, WordPartKind::Literal) => {
-                let text = chunk.word(first.span);
-                let quoted = word.parts[1..].iter().all(|part| {
-                    matches!(
-                        part.kind,
-                        WordPartKind::Literal
-                            | WordPartKind::Escaped
-                            | WordPartKind::SingleQuoted
-                            | WordPartKind::DoubleQuoted(_)
-                    )
+                let quoted = word.parts.iter().all(|part| match part.kind {
+                    WordPartKind::Literal => !chunk
+                        .word(part.span)
+                        .bytes()
+                        .any(|byte| EXPANDING.contains(&byte)),
+                    WordPartKind::Escaped
+                    | WordPartKind::SingleQuoted
+                    | WordPartKind::DoubleQuoted(_) => true,
+                    _ => false,
                 });
-                let expands = text.bytes().any(|byte| EXPANDING.contains(&byte));
-                match (quoted && !expands, word.parts.len()) {
+                // Only text that is all there to see is known not to be the operator.
+                match (quoted, word.parts.len()) {
                     (false, _) => Operand::Unknown,
-                    (true, 1) if text == "-v" => Operand::Single,
-                    (true, 1) => Operand::Fixed,
-                    (true, _) if text.starts_with('-') => Operand::Single,
-                    (true, _) => Operand::Fixed,
+                    (true, 1) if chunk.word(first.span) != "-v" => Operand::Fixed,
+                    (true, _) => Operand::Single,
                 }
             }
             [part] => match &part.kind {

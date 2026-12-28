@@ -599,3 +599,55 @@ late]
 17 closed
 18 123
 ## END
+
+#### a function is not called in the shell where a copy of its output could be reached
+cd "$(mktemp -d)"
+y=0; a=(1 2); f1() { [ -v a"[y=5]" ] && echo set; }; out=$(f1); echo "1 y=$y $out"
+k='[y=6]'; f2() { [ -v a"$k" ] && echo set; }; out=$(f2); echo "2 y=$y $out"
+f3() { [ -n x -a -v a'[y=7]' ] && echo set; }; out=$(f3); echo "3 y=$y $out"
+g4() { echo warn >/dev/stderr; echo val; }
+f4() { echo header-long-line; local x; x=$(g4); echo "x=$x"; } 2>&1
+out=$(f4); echo "4 [$out]"
+f5() { echo first-long-line; echo "$(bash -c 'echo over >/dev/stderr')"; echo tail; } 2>&1
+out=$(f5); echo "5 [$out]"
+f6() { echo first; echo "$( sh -c '(sleep 0.2; echo late >&2) >/dev/null &' )"; echo last; } 2>&1
+out=$(f6); echo "6 [$out]"
+f7() { echo hello; }
+out=$( ulimit -f 0; x=$(f7); echo "alive $x" ); echo "7 $out"
+f8() { echo a; echo b >/dev/stdout; echo c; }
+set -C; out=$(f8); set +C; echo "8 [$out]"
+touch gx; G=0; gx() { G=1; echo real-gx; }; function g? { echo glob-fn; }
+f9() { g?; }; out=$(f9); echo "9 G=$G $out"; rm -f gx
+f10() { local e; e=$(echo inner); echo "got $e" 2>/dev/null; }
+echo "10 $(f10)"
+f11() { echo out; echo err >&2; } 
+echo "11 $(f11 2>/dev/null)"
+enable -n echo; f12() { echo hi; }; out=$(f12); hash | wc -l | tr -d ' '; enable echo
+f13() { [ x"$1" = xa ] && echo eq; [ "$1" != b ] && echo ne; }
+echo "13 $(f13 a)"
+## STDOUT:
+1 y=0 
+2 y=0 
+3 y=0 
+4 [header-long-line
+warn
+x=val]
+5 [first-long-line
+over
+
+tail]
+6 [first
+
+last
+late]
+7 alive hello
+8 [a
+b
+c]
+9 G=0 real-gx
+10 got inner
+11 out
+3
+13 eq
+ne
+## END

@@ -165,6 +165,12 @@ impl Shell {
             RedirectOp::ReadWrite => OpenMode::ReadWrite,
             _ => OpenMode::Truncate,
         };
+        // What is opened for reading is another matter: it cannot be written to.
+        if op != RedirectOp::Input
+            && let Some(fd) = self.open_captured(path)
+        {
+            return Some(fd);
+        }
         let protects = self.options.noclobber && op == RedirectOp::Output;
         if protects && std::fs::metadata(crate::util::os_str(path)).is_ok_and(|file| file.is_file())
         {
@@ -173,9 +179,6 @@ impl Shell {
                 lossy(path)
             ));
             return None;
-        }
-        if let Some(fd) = self.open_captured(path) {
-            return Some(fd);
         }
         match ponsh_sys::open(&c_string(path), mode) {
             Ok(fd) => Some(fd),
