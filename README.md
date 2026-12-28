@@ -67,7 +67,7 @@ that bash does not have.
 
 | | |
 |---|---|
-| `bindkey`, `zle` | Key bindings and widgets as in zsh. `zle -N name function` makes a shell function a widget, which sees the line as `BUFFER`, `LBUFFER`, `RBUFFER`, `CURSOR` and the key as `KEYS`. Widgets written for zsh, such as those around peco or fzf, need little change. |
+| `bindkey`, `zle` | Key bindings and widgets as in zsh. `cancel-completion`, on Escape, leaves the completion menu. `zle -N name function` makes a shell function a widget, which sees the line as `BUFFER`, `LBUFFER`, `RBUFFER`, `CURSOR` and the key as `KEYS`. Widgets written for zsh, such as those around peco or fzf, need little change. |
 | `abbr` | Abbreviations that expand in the line as you type a space or Return, so that you see what will run. `abbr -g` ones expand anywhere, and stand in for zsh's global aliases. |
 | `hook` | `hook add precmd\|preexec\|chpwd\|addhistory function`. `add-zsh-hook` is accepted too. |
 | `defer` | Runs a command after the first prompt is drawn, while the shell waits for a key. What is still waiting runs before the next command line and before a completion, so nothing is ever missing when it is needed. `zsh-defer` is accepted too. |

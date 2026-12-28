@@ -96,6 +96,7 @@ const EMACS: &[(&str, &str)] = &[
     ("^[[1;5D", "backward-word"),
     ("^[[1;3D", "backward-word"),
     ("^[[Z", "reverse-menu-complete"),
+    ("^[", "cancel-completion"),
     ("^[[200~", "bracketed-paste"),
 ];
 

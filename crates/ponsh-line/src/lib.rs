@@ -227,11 +227,19 @@ const PASTE_PAUSE: Duration = Duration::from_millis(500);
 /// The byte of the interrupt key, Control-C.
 const INTERRUPT: u8 = 0x03;
 
+/// The byte of the escape key, with which the sequences of the keys without a letter start.
+const ESCAPE: u8 = 0x1b;
+
 /// The width assumed for a terminal that does not tell its size.
 const DEFAULT_COLUMNS: usize = 80;
 
 /// How long a key that is also the start of a longer sequence waits for the rest.
 const KEY_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// The same while a menu is open, where the key that leaves it is, unless it is bound
+/// anew, the one that the sequences of other keys start with: long enough for the rest of
+/// a sequence that a terminal sends, too short to be seen.
+const MENU_KEY_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// The styles of what the editor draws itself, each as the parameters of the control
 /// sequence for it; an empty one leaves the text as it is.
@@ -305,6 +313,9 @@ pub struct Editor {
     depth: usize,
     /// The lines of the menu of a completion, while one is open.
     menu: Vec<String>,
+    /// How long the rest of a key sequence is waited for when what has come of it is
+    /// bound by itself too.
+    key_timeout: Duration,
     /// The styles of the line that is being read.
     styles: Styles,
     /// The keys that led to the widget that runs.
@@ -460,6 +471,7 @@ impl Editor {
             hops: 0,
             depth: 0,
             menu: Vec::new(),
+            key_timeout: KEY_TIMEOUT,
             styles: Styles::default(),
             keys: Vec::new(),
         }
@@ -693,7 +705,7 @@ impl Editor {
     fn next_input(&mut self, context: &mut dyn Context) -> io::Result<Input> {
         loop {
             let ambiguous = matches!(context.keymap().lookup(&self.pending), Lookup::Ambiguous(_));
-            let wait = (ambiguous && !self.pending.is_empty()).then_some(KEY_TIMEOUT);
+            let wait = (ambiguous && !self.pending.is_empty()).then_some(self.key_timeout);
             match self.next_byte(context, wait)? {
                 Byte::Read(byte) => self.pending.push(byte),
                 Byte::Late => {
@@ -713,11 +725,15 @@ impl Editor {
                 Lookup::Bound(binding) => Some((binding.clone(), None)),
                 Lookup::Prefix | Lookup::Ambiguous(_) => continue,
                 // The longest start of the keys that is a sequence of its own is taken,
-                // and what follows it is read again.
-                Lookup::Unbound => (1..self.pending.len()).rev().find_map(|cut| {
-                    let binding = context.keymap().get(&self.pending[..cut])?.clone();
-                    Some((binding, Some(self.pending[cut..].to_vec())))
-                }),
+                // and what follows it is read again. An escape is not such a start: what
+                // came right after it is the rest of one key, not a key of its own.
+                Lookup::Unbound => (1..self.pending.len())
+                    .rev()
+                    .filter(|&cut| self.pending[..cut] != [ESCAPE])
+                    .find_map(|cut| {
+                        let binding = context.keymap().get(&self.pending[..cut])?.clone();
+                        Some((binding, Some(self.pending[cut..].to_vec())))
+                    }),
             };
             let input = match found {
                 Some((binding, unread)) => self.take(binding, &unread.unwrap_or_default()),
@@ -734,7 +750,7 @@ impl Editor {
     fn unbound(&mut self) -> Option<Input> {
         let first = *self.pending.first()?;
         match first {
-            0x1b => {
+            ESCAPE => {
                 // A sequence for a key that is not bound is read to its end and dropped.
                 let whole = match self.pending.get(1) {
                     Some(b'[') => {
@@ -785,6 +801,11 @@ impl Editor {
         context: &mut dyn Context,
         modes: (&TerminalModes, &TerminalModes),
     ) -> io::Result<Step> {
+        // Outside a menu the key that leaves one does nothing at all: it ends neither a
+        // search nor a row of kills, as any other widget would.
+        if name == "cancel-completion" && !context.has_widget(name) {
+            return Ok(Step::Continue);
+        }
         let before = (self.buffer.text().to_owned(), self.buffer.cursor());
         let searching = self.prefix.take();
         if name.contains("-search") || name.ends_with("-history") {
@@ -882,7 +903,8 @@ impl Editor {
                 let taken = self.suggestion[..word.cursor()].to_owned();
                 self.buffer.insert(&taken);
             }
-            "redisplay" | "autosuggest-accept" => {}
+            // There is nothing to leave: a menu takes the key itself.
+            "redisplay" | "autosuggest-accept" | "cancel-completion" => {}
             "up-line-or-history" | "up-history" => {
                 if name == "up-history" || !self.buffer.line_up() {
                     self.step_history(Toward::Older, context);
@@ -1026,8 +1048,11 @@ impl Editor {
             if grows {
                 self.buffer.replace_before_cursor(completion.start, &common);
             }
-            let chosen = self.choose(&completion, context)?;
+            self.key_timeout = MENU_KEY_TIMEOUT;
+            let chosen = self.choose(&completion, context);
+            self.key_timeout = KEY_TIMEOUT;
             self.menu.clear();
+            let chosen = chosen?;
             match chosen {
                 Chosen::Closed => break,
                 Chosen::Into => {}
@@ -1096,7 +1121,9 @@ impl Editor {
                     }
                     return Ok(Chosen::Closed);
                 }
-                "send-break" | "backward-delete-char" => return Ok(Chosen::Closed),
+                "cancel-completion" | "send-break" | "backward-delete-char" => {
+                    return Ok(Chosen::Closed);
+                }
                 _ => return Ok(Chosen::Widget(name)),
             }
         }

@@ -1130,6 +1130,46 @@ fn tab_completes_files_and_opens_a_menu_for_several() {
 }
 
 #[test]
+fn escape_leaves_a_menu_and_so_does_the_key_bound_to_that() {
+    let (home, tools) = (home(), home());
+    for name in ["alpha.txt", "alto.txt"] {
+        std::fs::write(home.path().join(name), "").expect("the scratch directory can be written");
+    }
+    let mut terminal = completing(home.path(), tools.path());
+    // With the menu open, a letter would narrow it and Return would take a candidate.
+    // After the escape, which is told from the start of another key by nothing following
+    // it at once, the letter is typed into the line.
+    let pause = Duration::from_millis(300);
+    terminal.send("echo al\t");
+    terminal.expect("alto.txt");
+    terminal.send(ESCAPE);
+    std::thread::sleep(pause);
+    terminal.run("x", "alx");
+    // The keys of the cursor still move in the menu.
+    terminal.send("echo al\t");
+    terminal.expect("alto.txt");
+    terminal.send("\x1b[C\r");
+    terminal.run("", "alto.txt");
+    // Another key does the same once it is bound to the widget.
+    terminal.send("bindkey '^O' cancel-completion\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo al\t");
+    terminal.expect("alto.txt");
+    terminal.send("\x0f");
+    terminal.run("x", "alx");
+    // Outside a menu the escape does nothing, and a key that is not bound, sent as an
+    // escape and a letter at once, is not taken for the letter.
+    terminal.send("echo a");
+    terminal.send(ESCAPE);
+    // Three times what the editor waits, for a machine that is busy.
+    std::thread::sleep(Duration::from_millis(1200));
+    terminal.send("b");
+    terminal.send(ESCAPE);
+    terminal.send("q");
+    terminal.run("", "ab");
+}
+
+#[test]
 fn tab_completes_a_path_after_a_variable() {
     let (home, tools) = (home(), home());
     std::fs::create_dir_all(home.path().join("store/my dir")).expect("a directory");
