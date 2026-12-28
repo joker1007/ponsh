@@ -146,6 +146,8 @@ pub struct Shell {
     pub(crate) shopts: Shopts,
     /// The commands of `trap`, by condition: `EXIT`, `ERR` or a signal name.
     pub(crate) traps: BTreeMap<String, Bytes>,
+    /// The descriptors the shell keeps where a script does not see them.
+    pub(crate) own_fds: crate::redirect::OwnFds,
     /// The options that `setopt` turned on, by their names in zsh.
     pub(crate) zsh_options: std::collections::BTreeSet<&'static str>,
     /// The builtins that `enable -n` turned off.
@@ -286,6 +288,7 @@ impl Shell {
             options: Options::default(),
             shopts: Shopts::default(),
             traps: BTreeMap::new(),
+            own_fds: crate::redirect::OwnFds::default(),
             zsh_options: std::collections::BTreeSet::new(),
             disabled_builtins: std::collections::BTreeSet::new(),
             local_options: Vec::new(),

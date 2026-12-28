@@ -531,7 +531,7 @@ impl Shell {
 
     /// Runs `command`, the last of a pipeline, in the shell itself, reading from `input`.
     fn run_last_pipe(&mut self, chunk: &Chunk, command: &Command, input: Option<Fd>) -> Exec {
-        let saved = ponsh_sys::dup_above(ponsh_sys::STDIN, SAVED_FDS_FROM).ok();
+        let saved = self.own_fds.copy(ponsh_sys::STDIN, SAVED_FDS_FROM).ok();
         if let Some(input) = input {
             let _ = ponsh_sys::dup2(input, ponsh_sys::STDIN);
             ponsh_sys::close(input);
@@ -539,8 +539,8 @@ impl Shell {
         let result = self.run_command(chunk, command);
         match saved {
             Some(saved) => {
-                let _ = ponsh_sys::dup2(saved, ponsh_sys::STDIN);
-                ponsh_sys::close(saved);
+                let _ = ponsh_sys::dup2(self.own_fds.now(saved), ponsh_sys::STDIN);
+                self.own_fds.close(saved);
             }
             // The shell had no standard input before.
             None => ponsh_sys::close(ponsh_sys::STDIN),

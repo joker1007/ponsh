@@ -17,6 +17,72 @@ pub(crate) struct Saved {
     backup: Option<Fd>,
 }
 
+/// The descriptors the shell keeps for itself where a script cannot see them, such as the
+/// copies it restores redirections from.
+///
+/// A script may still name the number of one, as in `exec 10>file`: the number is the
+/// script's then, and what the shell kept there moves to another. Who keeps such a
+/// descriptor therefore knows it by the number it first had, and asks where it is now.
+#[derive(Debug, Default)]
+pub(crate) struct OwnFds {
+    /// The number each was first given, and the one it has now.
+    kept: Vec<(Fd, Fd)>,
+}
+
+impl OwnFds {
+    /// Copies `fd` to a descriptor of the shell's own that is at least `min`, and returns
+    /// the number to know it by.
+    pub(crate) fn copy(&mut self, fd: Fd, min: Fd) -> std::io::Result<Fd> {
+        let copy = self.free_copy(fd, min)?;
+        self.kept.push((copy, copy));
+        Ok(copy)
+    }
+
+    /// Where the descriptor that was first given the number `name` is now.
+    pub(crate) fn now(&self, name: Fd) -> Fd {
+        let entry = self.kept.iter().find(|&&(known, _)| known == name);
+        entry.map_or(name, |&(_, now)| now)
+    }
+
+    /// Closes the descriptor known as `name`.
+    pub(crate) fn close(&mut self, name: Fd) {
+        ponsh_sys::close(self.now(name));
+        self.kept.retain(|&(known, _)| known != name);
+    }
+
+    /// Whether `fd` is one of these descriptors.
+    pub(crate) fn has(&self, fd: Fd) -> bool {
+        self.kept.iter().any(|&(_, now)| now == fd)
+    }
+
+    /// Frees the number `fd` for a script, if the shell keeps a descriptor there, by
+    /// moving that one. Returns the number it moved to.
+    pub(crate) fn give_way(&mut self, fd: Fd) -> std::io::Result<Option<Fd>> {
+        let Some(at) = self.kept.iter().position(|&(_, now)| now == fd) else {
+            return Ok(None);
+        };
+        let moved = self.free_copy(fd, FIRST_PRIVATE_FD)?;
+        ponsh_sys::close(fd);
+        self.kept[at].1 = moved;
+        Ok(Some(moved))
+    }
+
+    /// A copy of `fd` at a number that is at least `min` and that none of these
+    /// descriptors is known by: one that moved away has left the number it is known by
+    /// free.
+    fn free_copy(&self, fd: Fd, min: Fd) -> std::io::Result<Fd> {
+        let mut min = min;
+        loop {
+            let copy = ponsh_sys::dup_above(fd, min)?;
+            if !self.kept.iter().any(|&(known, _)| known == copy) {
+                return Ok(copy);
+            }
+            ponsh_sys::close(copy);
+            min = copy + 1;
+        }
+    }
+}
+
 /// Where a redirection takes its descriptor from.
 enum Source {
     /// A descriptor opened for this redirection, which moves to the target.
@@ -50,16 +116,12 @@ impl Shell {
     }
 
     /// Undoes the redirections recorded in `saved`.
-    #[expect(
-        clippy::unused_self,
-        reason = "a method for symmetry with redirect; the descriptors belong to the shell"
-    )]
     pub(crate) fn restore(&mut self, saved: Vec<Saved>) {
         for entry in saved.into_iter().rev() {
             match entry.backup {
                 Some(backup) => {
-                    let _ = ponsh_sys::dup2(backup, entry.fd);
-                    ponsh_sys::close(backup);
+                    let _ = ponsh_sys::dup2(self.own_fds.now(backup), entry.fd);
+                    self.own_fds.close(backup);
                 }
                 None => ponsh_sys::close(entry.fd),
             }
@@ -68,7 +130,7 @@ impl Shell {
 
     /// Makes `to` refer to what `from` refers to until `saved` is restored. Returns `false`
     /// after reporting an error.
-    pub(crate) fn divert(&self, saved: &mut Vec<Saved>, from: Fd, to: Fd) -> bool {
+    pub(crate) fn divert(&mut self, saved: &mut Vec<Saved>, from: Fd, to: Fd) -> bool {
         if !self.save(Some(saved), to) {
             return false;
         }
@@ -79,6 +141,21 @@ impl Shell {
                 false
             }
         }
+    }
+
+    /// Whether `fd` is a descriptor the shell keeps for itself.
+    fn is_own_fd(&self, fd: Fd) -> bool {
+        self.own_fds.has(fd) || self.terminal == Some(fd)
+    }
+
+    /// Frees the number `fd` for the script: what the shell keeps there moves away.
+    fn give_way(&mut self, fd: Fd) -> std::io::Result<()> {
+        if self.terminal == Some(fd) {
+            let moved = ponsh_sys::dup_above(fd, FIRST_PRIVATE_FD)?;
+            ponsh_sys::close(fd);
+            self.terminal = Some(moved);
+        }
+        self.own_fds.give_way(fd).map(drop)
     }
 
     fn open_file(&mut self, path: &[u8], op: RedirectOp) -> Option<Fd> {
@@ -108,12 +185,12 @@ impl Shell {
 
     /// Keeps a copy of `fd` so that [`Self::restore`] can put it back. Returns `false`, after
     /// a message, if the copy cannot be made: redirecting anyway would lose `fd` for good.
-    fn save(&self, saved: Option<&mut Vec<Saved>>, fd: Fd) -> bool {
+    fn save(&mut self, saved: Option<&mut Vec<Saved>>, fd: Fd) -> bool {
         let Some(saved) = saved else {
             return true;
         };
         let backup = if ponsh_sys::is_open(fd) {
-            match ponsh_sys::dup_above(fd, FIRST_PRIVATE_FD) {
+            match self.own_fds.copy(fd, FIRST_PRIVATE_FD) {
                 Ok(copy) => Some(copy),
                 Err(error) => {
                     self.report(format_args!("{fd}: {}", describe(&error)));
@@ -179,8 +256,9 @@ impl Shell {
                 match fd {
                     _ if text == b"-" => Source::Close,
                     Some(fd) if number.iter().all(u8::is_ascii_digit) => {
-                        if !ponsh_sys::is_open(fd) {
-                            self.report(format_args!("{fd}: bad file descriptor"));
+                        // What the shell keeps for itself is not open, as a script sees it.
+                        if !ponsh_sys::is_open(fd) || self.is_own_fd(fd) {
+                            self.report(format_args!("{fd}: Bad file descriptor"));
                             return Ok(false);
                         }
                         if moved {
@@ -235,6 +313,13 @@ impl Shell {
         if saved.is_none() {
             // What stays is the script's own from here on.
             self.release_coprocess_fd(target);
+        }
+        if let Err(error) = self.give_way(target) {
+            self.report(format_args!("{target}: {}", describe(&error)));
+            if let Source::Opened(fd) = source {
+                ponsh_sys::close(fd);
+            }
+            return Ok(false);
         }
         // A descriptor that was opened for this and got the number of the target tells that
         // the target was closed, which is what undoing the redirection goes back to.
