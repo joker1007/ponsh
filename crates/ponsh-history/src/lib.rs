@@ -268,8 +268,9 @@ impl History {
     }
 
     /// Whether the file had, when it was last read whole, so much that nobody reads any
-    /// more that it is worth writing anew: runs of commands that were run again since, and
-    /// what is beyond the limit. It is not for a history that keeps nothing, which says
+    /// more that it is worth writing anew: runs of commands that were run again since, the
+    /// records that commands started, which those of their ends have replaced, and what
+    /// is beyond the limit. It is not for a history that keeps nothing, which says
     /// nothing about what the file is to keep, nor where the file has records of a newer
     /// version, which writing it anew would lose.
     #[must_use]
@@ -538,6 +539,11 @@ fn settled(entries: Vec<Entry>) -> Vec<Entry> {
     let mut starts: HashMap<(u64, i64, String), usize> = HashMap::new();
     let mut settled: Vec<Option<Entry>> = Vec::with_capacity(entries.len());
     for entry in entries {
+        // Most records are of commands that ended with no start waiting for them.
+        if entry.stage == Stage::Ended && starts.is_empty() {
+            settled.push(Some(entry));
+            continue;
+        }
         let run = (entry.session, entry.started, entry.command.clone());
         match entry.stage {
             Stage::Started => {

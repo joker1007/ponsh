@@ -196,6 +196,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // A shell that was started with the signal for its children ignored would have them
+    // taken away by the system before it learns how they ended.
+    let _ = ponsh_sys::set_disposition(ponsh_sys::SIGCHLD, ponsh_sys::Disposition::Default);
     let inherited = ponsh_sys::block_signals();
     let shell = thread::Builder::new()
         .stack_size(STACK_SIZE)

@@ -282,3 +282,11 @@ w 149
 [1]+  Running                    sleep 30 &
 w 143
 ## END
+
+#### a trap for children that changed state does not end a wait
+trap 'echo child' CHLD; sleep 0.2 & sleep 0.4 & wait; echo $?
+## STDOUT:
+child
+child
+0
+## END

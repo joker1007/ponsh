@@ -1167,6 +1167,18 @@ pub fn restore_signals(mask: &SignalMask) {
 /// One flag for each signal number that [`catch_signal`] can record.
 static PENDING: [AtomicBool; 65] = [const { AtomicBool::new(false) }; 65];
 
+/// The lowest caught signal other than `signal` that has arrived and has not been taken
+/// yet.
+#[must_use]
+pub fn pending_signal_except(signal: i32) -> Option<i32> {
+    let skipped = usize::try_from(signal).ok();
+    let at = PENDING
+        .iter()
+        .enumerate()
+        .position(|(at, flag)| Some(at) != skipped && flag.load(Ordering::Relaxed))?;
+    i32::try_from(at).ok()
+}
+
 /// The lowest caught signal that has arrived and has not been taken yet.
 #[must_use]
 pub fn pending_signal() -> Option<i32> {
@@ -1190,6 +1202,8 @@ pub const SIGPIPE: i32 = libc::SIGPIPE;
 pub const SIGTERM: i32 = libc::SIGTERM;
 /// The number of the signal that lets a stopped process go on.
 pub const SIGCONT: i32 = libc::SIGCONT;
+/// The number of the signal that tells a process one of its children changed state.
+pub const SIGCHLD: i32 = libc::SIGCHLD;
 /// The number of the signal that stops a process whatever it has arranged.
 pub const SIGSTOP: i32 = libc::SIGSTOP;
 /// The number of the signal a terminal sends for its suspend key.
@@ -1326,6 +1340,7 @@ pub fn wait_change(pid: Option<Pid>, wait: Wait) -> io::Result<Option<(Pid, Wait
 
 /// Waits until a child changes state, which is returned as by [`wait_change`], or until a
 /// signal that is caught by [`catch_signal`] has arrived, for which `None` is returned.
+/// The signal for a child that changed state is not one to return for.
 ///
 /// Unlike a check of [`pending_signal`] that is followed by [`wait_change`], this leaves
 /// no moment between the two in which a signal goes unseen until a child changes state:
@@ -1366,7 +1381,9 @@ pub fn wait_change_or_signal() -> io::Result<Option<(Pid, WaitStatus)>> {
             Ok(None) => {}
             found => break found,
         }
-        if pending_signal().is_some() {
+        // Nor is that signal one when a trap is set for it: the trap runs, the wait
+        // goes on.
+        if pending_signal_except(libc::SIGCHLD).is_some() {
             break Ok(None);
         }
         // SAFETY: the set is valid. The signals that were held back since they were

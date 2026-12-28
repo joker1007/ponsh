@@ -804,12 +804,15 @@ impl Shell {
     /// signal with a trap arrives first.
     pub(crate) fn wait_for_change(&mut self) -> Exec<Option<i32>> {
         loop {
-            if let Some(signal) = ponsh_sys::pending_signal() {
+            if let Some(signal) = ponsh_sys::pending_signal_except(ponsh_sys::SIGCHLD) {
                 let name = ponsh_sys::signal_name(signal);
                 if name.is_some_and(|name| self.traps.contains_key(name)) {
                     return Ok(Some(128 + signal));
                 }
                 // This is the interrupt key of an interactive shell, or nothing.
+                self.run_pending_traps()?;
+            } else if ponsh_sys::pending_signal().is_some() {
+                // A trap for children that changed state runs, and the wait goes on.
                 self.run_pending_traps()?;
             }
             match ponsh_sys::wait_change_or_signal() {
