@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::str::Chars;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ponsh_history::{Duplicates, Entry, History, Keeping};
+use ponsh_history::{Duplicates, Entry, History, Keeping, Stage};
 use ponsh_syntax::ast::{Arg, CommandKind};
 
 use crate::shell::{BASH_VERSION, Flow, Shell};
@@ -489,6 +489,26 @@ impl Shell {
         self.history.as_ref()
     }
 
+    /// Writes into the history file that the command line `command` starts at `started`,
+    /// so that it is kept even if the shell does not see it end: [`Shell::remember`], with
+    /// the same line and time, then says how it ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading or writing the history file.
+    pub fn begin_command(&mut self, command: &str, started: SystemTime) -> io::Result<()> {
+        let command = command.trim_end();
+        if command.is_empty() {
+            return Ok(());
+        }
+        let entry = Entry {
+            started: seconds_since_epoch(started),
+            cwd: self.variable("PWD").unwrap_or_default(),
+            ..Entry::new(command)
+        };
+        self.history()?.begin(entry)
+    }
+
     /// Adds the command line `command`, which started at `started` and has just ended, to
     /// the history. Whether it belongs there is asked before it runs: see
     /// [`Shell::wants_in_history`].
@@ -504,7 +524,6 @@ impl Shell {
         } else {
             reran.iter().map(String::as_str).collect()
         };
-        let seconds = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap_or_default();
         let mut written = Ok(());
         for command in commands {
             let command = command.trim_end();
@@ -513,15 +532,23 @@ impl Shell {
             }
             let entry = Entry {
                 command: command.to_owned(),
-                started: i64::try_from(seconds(started).as_secs()).unwrap_or(i64::MAX),
+                started: seconds_since_epoch(started),
                 duration_ms: u64::try_from(started.elapsed().unwrap_or_default().as_millis())
                     .unwrap_or(u64::MAX),
                 status: self.status,
                 cwd: self.variable("PWD").unwrap_or_default(),
                 session: 0,
+                stage: Stage::Ended,
             };
             written = self.history()?.add(entry).and(written);
         }
-        written
+        // What `fc` ran took the place of the line that was written as started.
+        self.history()?.end().and(written)
     }
+}
+
+/// `time` as the history keeps it.
+fn seconds_since_epoch(time: SystemTime) -> i64 {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
 }

@@ -1,6 +1,6 @@
 //! Checks that the history file can be written anew while shells go on appending to it.
 
-use ponsh_history::{Duplicates, Entry, Found, History, Keeping, Store};
+use ponsh_history::{Duplicates, Entry, Found, History, Keeping, Stage, Store};
 
 fn commands(history: &History) -> Vec<&str> {
     history
@@ -466,4 +466,95 @@ fn a_history_that_keeps_nothing_does_not_tidy_the_file() {
     keeping.file_limit = 0;
     let nothing = History::open_with(&path, 2, keeping).expect("the history opens");
     assert!(!nothing.is_worth_tidying());
+}
+
+#[test]
+fn a_command_that_started_is_kept_by_a_shell_that_does_not_see_it_end() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut history = History::open(&path, 1).expect("the history opens");
+    history.add(at(1, "echo a")).expect("the entry is written");
+    history
+        .begin(at(2, "exec vim"))
+        .expect("the start is written");
+    // It is not remembered before it has ended, but it is in the file.
+    assert_eq!(commands(&history), ["echo a"]);
+    let mut other = History::open(&path, 2).expect("the history opens");
+    assert_eq!(commands(&other), ["echo a", "exec vim"]);
+    assert_eq!(other.entries()[1].stage, Stage::Started);
+    // A shell that reads on finds how it ended in the place of that it started.
+    let ended = Entry {
+        status: 3,
+        duration_ms: 40,
+        ..at(2, "exec vim")
+    };
+    history.add(ended).expect("the entry is written");
+    assert_eq!(commands(&history), ["echo a", "exec vim"]);
+    other.sync().expect("the file is read");
+    assert_eq!(commands(&other), ["echo a", "exec vim"]);
+    assert_eq!(other.entries()[1].status, 3);
+    assert_eq!(other.entries()[1].stage, Stage::Ended);
+    let reopened = History::open(&path, 3).expect("the history opens");
+    assert_eq!(commands(&reopened), ["echo a", "exec vim"]);
+    assert_eq!(reopened.entries()[1].status, 3);
+}
+
+#[test]
+fn a_start_is_taken_back_when_something_else_is_kept_for_the_line() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut history = History::open(&path, 1).expect("the history opens");
+    history.begin(at(1, "fc -s")).expect("the start is written");
+    let mut other = History::open(&path, 2).expect("the history opens");
+    assert_eq!(commands(&other), ["fc -s"]);
+    history.add(at(1, "make")).expect("the entry is written");
+    history.end().expect("the start is taken back");
+    assert_eq!(commands(&history), ["make"]);
+    other.sync().expect("the file is read");
+    assert_eq!(commands(&other), ["make"]);
+    assert_eq!(
+        commands(&History::open(&path, 3).expect("the history opens")),
+        ["make"]
+    );
+    // Nothing is left to take back, and a start that nothing follows is taken back by
+    // the next one.
+    history.end().expect("nothing is written");
+    history.begin(at(2, "one")).expect("the start is written");
+    history.begin(at(3, "two")).expect("the start is written");
+    assert_eq!(
+        commands(&History::open(&path, 4).expect("the history opens")),
+        ["make", "two"]
+    );
+}
+
+#[test]
+fn writing_the_file_anew_leaves_one_record_of_each_run() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let path = scratch.path().join("history");
+    let mut history = History::open(&path, 1).expect("the history opens");
+    for started in 1..=50 {
+        let command = format!("echo {started}");
+        history
+            .begin(at(started, &command))
+            .expect("the start is written");
+        history
+            .add(at(started, &command))
+            .expect("the entry is written");
+    }
+    history
+        .begin(at(51, "exec sh"))
+        .expect("the start is written");
+    let before = std::fs::metadata(&path).expect("the file is there").len();
+    let mut tidy = History::open(&path, 2).expect("the history opens");
+    assert_eq!(tidy.len(), 51);
+    tidy.tidy().expect("the file is written anew");
+    let after = std::fs::metadata(&path).expect("the file is there").len();
+    assert!(after * 3 < before * 2, "{after} bytes are left of {before}");
+    // The run that has not ended is still there, and its end still finds it.
+    history
+        .add(at(51, "exec sh"))
+        .expect("the entry is written");
+    let reopened = History::open(&path, 3).expect("the history opens");
+    assert_eq!(reopened.len(), 51);
+    assert_eq!(reopened.entries()[50].stage, Stage::Ended);
 }

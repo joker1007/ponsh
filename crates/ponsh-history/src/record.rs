@@ -13,8 +13,39 @@
 /// Starts every record. The first byte never occurs in UTF-8 text.
 const MAGIC: [u8; 2] = [0xff, b'H'];
 
-/// The version of the payload layout that this code writes and reads.
-const VERSION: u8 = 1;
+/// What a record says of its command. The payload starts with a byte for it, which was
+/// the version of the layout when there was but one kind of record: code from then passes
+/// over the other kinds as over records of a newer version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[non_exhaustive]
+pub enum Stage {
+    /// It ran and has ended, or is known of without having run here.
+    #[default]
+    Ended,
+    /// It has started. The record is written before the command runs, so that the command
+    /// is not lost with a shell that does not live to see it end; the record that it ended
+    /// follows and takes the place of this one.
+    Started,
+    /// It was started, but is not to be kept after all: this takes the record that it
+    /// started away.
+    Withdrawn,
+}
+
+impl Stage {
+    fn byte(self) -> u8 {
+        match self {
+            Stage::Ended => 1,
+            Stage::Started => 2,
+            Stage::Withdrawn => 3,
+        }
+    }
+
+    fn of(byte: u8) -> Option<Self> {
+        [Stage::Ended, Stage::Started, Stage::Withdrawn]
+            .into_iter()
+            .find(|stage| stage.byte() == byte)
+    }
+}
 
 /// The payload before the working directory: version, start, duration, status, session and
 /// the length of the directory.
@@ -38,9 +69,19 @@ pub struct Entry {
     pub cwd: Vec<u8>,
     /// The shell session that ran it; zero for imported entries.
     pub session: u64,
+    /// How far it is known to have come.
+    pub stage: Stage,
 }
 
 impl Entry {
+    /// Whether this and `other` are records of the same run of a command.
+    #[must_use]
+    pub fn is_same_run(&self, other: &Entry) -> bool {
+        self.session == other.session
+            && self.started == other.started
+            && self.command == other.command
+    }
+
     /// An entry for `command` with nothing else known about it.
     #[must_use]
     pub fn new(command: impl Into<String>) -> Self {
@@ -69,7 +110,7 @@ impl Entry {
             .expect("the payload is at most MAX_PAYLOAD bytes");
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&length.to_le_bytes());
-        out.push(VERSION);
+        out.push(self.stage.byte());
         out.extend_from_slice(&self.started.to_le_bytes());
         out.extend_from_slice(&self.duration_ms.to_le_bytes());
         out.extend_from_slice(&self.status.to_le_bytes());
@@ -134,10 +175,10 @@ fn step(bytes: &[u8]) -> Step {
         return Step::Damage;
     }
     let payload = &bytes[header..header + length];
-    if payload[0] != VERSION {
+    let Some(stage) = Stage::of(payload[0]) else {
         // A record of a newer version: well-formed, but not for this code to read.
         return Step::Record(None, total);
-    }
+    };
     let fields = (
         array(payload, 1).map(i64::from_le_bytes),
         array(payload, 9).map(u64::from_le_bytes),
@@ -161,6 +202,7 @@ fn step(bytes: &[u8]) -> Step {
         status,
         cwd: cwd.to_vec(),
         session,
+        stage,
     };
     Step::Record(Some(entry), total)
 }

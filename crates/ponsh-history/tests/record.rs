@@ -21,6 +21,7 @@ fn entry() -> impl Strategy<Value = Entry> {
                 status,
                 cwd,
                 session,
+                ..Entry::default()
             },
         )
 }

@@ -315,6 +315,40 @@ fn a_line_that_starts_with_a_blank_is_kept_out_unless_the_variable_says_otherwis
     );
 }
 
+/// The commands that the history file at `path` has, once `wanted` is among them.
+fn history_with(path: &Path, wanted: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    for _ in 0..100 {
+        let history = ponsh_history::History::open(path, 9).expect("the history opens");
+        commands = history
+            .entries()
+            .iter()
+            .map(|entry| entry.command.clone())
+            .collect();
+        if commands.iter().any(|command| command == wanted) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    commands
+}
+
+#[test]
+fn a_command_is_in_the_history_though_the_shell_does_not_see_it_end() {
+    // The shell is gone when the command has run: a program has taken its place, or it
+    // was killed.
+    for last in ["exec sleep 0.1", "kill -KILL $$"] {
+        let home = home();
+        let path = home.path().join("kept");
+        let file = path.display().to_string();
+        let mut terminal = Terminal::start_with(home.path(), &[("PONSH_HISTFILE", &file)], PROMPT);
+        terminal.run("echo first", "first");
+        terminal.send(last);
+        terminal.send("\r");
+        assert_eq!(history_with(&path, last), ["echo first", last]);
+    }
+}
+
 /// A history file with the same two commands run over and over, and its size.
 fn crowded_history(home: &Path) -> (String, u64) {
     let path = home.join("history");

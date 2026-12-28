@@ -357,6 +357,9 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
             return;
         }
         let started = SystemTime::now();
+        if kept && let Err(error) = shell.begin_command(&line, started) {
+            warn("cannot write the history", &error);
+        }
         let clock = Instant::now();
         let next = shell.run_line(line.as_bytes());
         prompter.duration = Some(clock.elapsed());

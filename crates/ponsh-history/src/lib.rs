@@ -9,13 +9,13 @@ pub mod record;
 pub mod store;
 pub mod zsh;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use expand::{ExpandError, Expansion};
-pub use record::Entry;
+pub use record::{Entry, Stage};
 pub use store::{Found, Store};
 
 /// How many commands a history keeps unless told otherwise.
@@ -74,6 +74,8 @@ pub struct History {
     /// When the commands were last forgotten: what the file has from before is not taken
     /// back from it.
     cleared: Option<i64>,
+    /// The command of this session that the file says has started and nothing more.
+    running: Option<Entry>,
 }
 
 impl History {
@@ -88,6 +90,7 @@ impl History {
             left: 0,
             surplus: 0,
             cleared: None,
+            running: None,
         }
     }
 
@@ -118,6 +121,7 @@ impl History {
             left: 0,
             surplus: 0,
             cleared: None,
+            running: None,
         };
         history.load(entries);
         Ok(history)
@@ -155,13 +159,72 @@ impl History {
     /// Returns the error of writing the file; the command is remembered all the same.
     pub fn add(&mut self, mut entry: Entry) -> io::Result<()> {
         entry.session = self.session;
-        // A history that is to keep nothing keeps nothing in its file either.
-        let written = match &self.store {
-            Some(store) if self.keeping.limit > 0 => store.append(&entry),
-            _ => Ok(()),
-        };
+        entry.stage = Stage::Ended;
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.is_same_run(&entry))
+        {
+            // This is the record that takes the place of the one that it started.
+            self.running = None;
+        }
+        // A file that another shell wrote anew may have given the start back.
+        self.settle_start(&entry);
+        let written = self.append(&entry);
         self.remember(entry);
         written
+    }
+
+    /// Writes into the file that the command of `entry` has started, before it runs: a
+    /// shell that does not see it end, as one that the command takes the place of or one
+    /// that is killed, leaves it there. [`History::add`] with the same command and time
+    /// puts what is known at the end in its place, and [`History::end`] takes it away if
+    /// that did not come. The command is not remembered here before it has ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of writing the file.
+    pub fn begin(&mut self, mut entry: Entry) -> io::Result<()> {
+        let ended = self.end();
+        entry.session = self.session;
+        entry.stage = Stage::Started;
+        let written = self.append(&entry);
+        if written.is_ok() && self.store.is_some() && self.keeping.limit > 0 {
+            self.running = Some(entry);
+        }
+        ended.and(written)
+    }
+
+    /// Takes the command that [`History::begin`] wrote out of the file again, unless
+    /// [`History::add`] has put its end there: it is not to be kept after all.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of writing the file.
+    pub fn end(&mut self) -> io::Result<()> {
+        let Some(mut running) = self.running.take() else {
+            return Ok(());
+        };
+        running.stage = Stage::Withdrawn;
+        self.append(&running)
+    }
+
+    /// Appends `entry` to the file. A history that is to keep nothing keeps nothing in
+    /// its file either.
+    fn append(&self, entry: &Entry) -> io::Result<()> {
+        match &self.store {
+            Some(store) if self.keeping.limit > 0 => store.append(entry),
+            _ => Ok(()),
+        }
+    }
+
+    /// Forgets the start of the run that `entry` is a later record of, if it is
+    /// remembered.
+    fn settle_start(&mut self, entry: &Entry) {
+        let start = |other: &Entry| other.stage == Stage::Started && other.is_same_run(entry);
+        if let Some(at) = self.entries.iter().rposition(start) {
+            self.entries.remove(at);
+        }
     }
 
     /// Takes in what other shells have added to the file, and returns how many commands. If
@@ -198,7 +261,7 @@ impl History {
     /// Makes `entries`, which are what the file has, what is remembered.
     fn load(&mut self, entries: Vec<Entry>) {
         let read = entries.len();
-        self.entries = tidied(entries, self.keeping.duplicates, usize::MAX);
+        self.entries = tidied(settled(entries), self.keeping.duplicates, usize::MAX);
         self.left = self.entries.len().min(self.keeping.file_limit);
         self.surplus = read - self.left;
         self.trim();
@@ -239,8 +302,9 @@ impl History {
             ));
         }
         let keeping = self.keeping;
-        let found =
-            store.replace(|entries, _| tidied(entries, keeping.duplicates, keeping.file_limit))?;
+        let found = store.replace(|entries, _| {
+            tidied(settled(entries), keeping.duplicates, keeping.file_limit)
+        })?;
         self.surplus = 0;
         self.settle(found);
         Ok(())
@@ -268,6 +332,7 @@ impl History {
             let others = entries.into_iter().skip(read_before.unwrap_or(usize::MAX));
             let mut all = remembered.clone();
             all.extend(others.filter(|entry| entry.session != session));
+            let mut all = settled(all);
             let excess = all.len().saturating_sub(limit);
             all.drain(..excess);
             all
@@ -294,7 +359,13 @@ impl History {
         let session = self.session;
         let mut added = 0;
         for entry in entries {
-            if entry.session != session {
+            if entry.session == session {
+                continue;
+            }
+            if entry.stage != Stage::Started {
+                self.settle_start(&entry);
+            }
+            if entry.stage != Stage::Withdrawn {
                 self.remember(entry);
                 added += 1;
             }
@@ -454,6 +525,36 @@ impl History {
         let excess = self.entries.len().saturating_sub(self.keeping.limit);
         self.entries.drain(..excess);
     }
+}
+
+/// What the records `entries`, in the order of the file, come to: a command that started
+/// is there once, with what its last record says of it, and one that was withdrawn is not
+/// there.
+fn settled(entries: Vec<Entry>) -> Vec<Entry> {
+    if entries.iter().all(|entry| entry.stage == Stage::Ended) {
+        return entries;
+    }
+    // Where the start of each run that has nothing later yet is.
+    let mut starts: HashMap<(u64, i64, String), usize> = HashMap::new();
+    let mut settled: Vec<Option<Entry>> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let run = (entry.session, entry.started, entry.command.clone());
+        match entry.stage {
+            Stage::Started => {
+                starts.insert(run, settled.len());
+                settled.push(Some(entry));
+            }
+            Stage::Ended | Stage::Withdrawn => {
+                if let Some(at) = starts.remove(&run) {
+                    settled[at] = None;
+                }
+                if entry.stage == Stage::Ended {
+                    settled.push(Some(entry));
+                }
+            }
+        }
+    }
+    settled.into_iter().flatten().collect()
 }
 
 /// What a history that keeps duplicates as `duplicates` says makes of `entries`: in the
