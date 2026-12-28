@@ -761,6 +761,39 @@ fork しない起動の拡張 (2026-12-28)。`posix_spawn` で起動する範囲
 - `git_status` と `git_metrics` は git の作業が要るので、今までどおり starship の結果で差し替える。
 - 実際の設定での確認: `git checkout -b`、`git commit`、リポジトリ内の `cd`、2 回目以降の長いコマンドの後で、最初に描いたプロンプトが starship の結果と同じだった。コマンド 1 回の時間は 7.2 ms で変わらない。
 
+### 10.10 2026-12-28 の計測と、次の性能改善の候補
+
+`bench/results/m8-2026-12-28` (`make bench`)。ponsh は通常のリリースビルド。`ponsh-pgo` の行は関数のコマンド置換を入れる前のビルドなので、function-substitution の値は比較に使えない。
+
+| 測るもの | zsh | bash | dash | ponsh |
+|---|---|---|---|---|
+| command-substitution (`$(echo a)` 2000 回) | 625 ms | 755 ms | 403 ms | 2.9 ms |
+| function-substitution (`$(f a b)` 2000 回) | 722 ms | 810 ms | 440 ms | 40 ms |
+| function-call | 1211 ms | 663 ms | 176 ms | 194 ms |
+| loop | 752 ms | 700 ms | 278 ms | 166 ms |
+| string-ops | 820 ms | 1000 ms | 460 ms | 247 ms |
+| glob | 484 ms | 370 ms | 294 ms | 80 ms |
+| word-splitting | 77 ms | 477 ms | 161 ms | 135 ms |
+| external-command | 1315 ms | 1082 ms | 679 ms | 694 ms |
+| path-lookup | 1478 ms | 1252 ms | 806 ms | 824 ms |
+| pipeline | 471 ms | 429 ms | 333 ms | 314 ms |
+| 対話: 最初のプロンプト / 入力可能 | 85 / 88 ms | — | — | 38 / 55 ms |
+| 対話: コマンド 1 回の往復 | 66.6 ms | — | — | 6.2 ms |
+| 対話: キー入力の反映 | 2.4 ms | — | — | 0.08 ms |
+| 対話: 補完 | 43 ms | — | — | 46 ms |
+
+次の候補 (効果が見込める順):
+
+1. **word-splitting**。zsh に負けている唯一のスクリプト (135 ms 対 77 ms、命令数は 3 倍)。分割した語ごとの確保を減らす。
+2. **対話の起動 (最初のプロンプト 38 ms、入力可能まで 55 ms)**。設定ファイルが呼ぶ外部コマンド (`carapace`、`starship init` など) の出力をキャッシュする、補完の定義を最初の Tab まで読まない。
+3. **コマンド 1 回の往復 6.2 ms**。ほぼ starship の起動時間。段階 3 (starship を呼ばずに確定できるときは呼ばない、6.3) が効く。当面は見送り。
+4. **補完 46 ms**。zsh と同じ程度で、carapace の起動が大半。結果のキャッシュか、よく使うコマンドの先読み。
+5. **関数のコマンド置換 1 回 20 µs** (`echo` だけなら 1.5 µs)。置換のたびに解析し、memfd を作って閉じている (システムコール約 10 回)。解析結果を関数とシェルの状態の印で覚える、memfd を使い回す。
+6. **まだ fork するコマンド置換**。`$(pwd)` のような他のビルトイン、外部コマンドを呼ぶ関数 (本物のパイプを読みながら実行する仕組みが要る)。
+7. **function-call** は dash と同じ程度 (194 ms 対 176 ms)。呼び出しごとの退避 (trap、位置、オプション) を必要なときだけにする。
+8. **PGO を普段のビルドにする**。インタプリタのループで 1.3〜1.7 倍 (loop 166 → 97 ms、string-ops 247 → 151 ms)。
+9. external-command、path-lookup、pipeline は dash と同じで、fork と exec の時間。これ以上はカーネル側の仕事なので後回し。
+
 ## 11. 実装の方針
 
 - テスト駆動で進める。失敗するテストを先に書く。

@@ -1,0 +1,469 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "hyperfine_version": "2.0.0",
+    "start_time": "2026-12-28T09:29:18Z",
+    "platform": {
+      "os": "Linux",
+      "architecture": "x86_64"
+    }
+  },
+  "primary_metric": "time_wall_clock",
+  "results": [
+    {
+      "command": "zsh -f /home/joker/ghq/github.com/joker1007/ponsh/bench/scripts/word-splitting.sh",
+      "name": "zsh",
+      "summary": {
+        "branch_misses": {
+          "count": 39,
+          "mean": 438781.8717948718,
+          "stddev": 24232.332736481476,
+          "median": 442501.0,
+          "min": 381627.0,
+          "max": 474061.0
+        },
+        "cache_misses": {
+          "count": 39,
+          "mean": 37735.4358974359,
+          "stddev": 8611.319214892845,
+          "median": 35605.0,
+          "min": 23772.0,
+          "max": 66869.0
+        },
+        "cache_references": {
+          "count": 39,
+          "mean": 32677883.666666668,
+          "stddev": 512550.4809072767,
+          "median": 32705071.0,
+          "min": 31630433.0,
+          "max": 34114562.0
+        },
+        "cpu_cycles": {
+          "count": 39,
+          "mean": 230330933.76923078,
+          "stddev": 2127477.535484829,
+          "median": 230540623.0,
+          "min": 226518210.0,
+          "max": 235935751.0
+        },
+        "instructions": {
+          "count": 39,
+          "mean": 597541375.2307693,
+          "stddev": 305593.4627699168,
+          "median": 597563619.0,
+          "min": 596900499.0,
+          "max": 598225010.0
+        },
+        "memory_peak_resident": {
+          "unit": "byte",
+          "count": 39,
+          "mean": 3497563.8974358975,
+          "stddev": 167951.23409392804,
+          "median": 3493888.0,
+          "min": 3186688.0,
+          "max": 3837952.0
+        },
+        "time_cpu": {
+          "unit": "second",
+          "count": 39,
+          "mean": 0.07647541025641025,
+          "stddev": 0.0006175854391328216,
+          "median": 0.07636599999999999,
+          "min": 0.07545500000000001,
+          "max": 0.078108
+        },
+        "time_system": {
+          "unit": "second",
+          "count": 39,
+          "mean": 0.008449974358974358,
+          "stddev": 0.003347059255110368,
+          "median": 0.008131,
+          "min": 0.0008179999999999999,
+          "max": 0.017561999999999998
+        },
+        "time_user": {
+          "unit": "second",
+          "count": 39,
+          "mean": 0.0680254358974359,
+          "stddev": 0.0034782511016379874,
+          "median": 0.068106,
+          "min": 0.060256,
+          "max": 0.07570299999999999
+        },
+        "time_wall_clock": {
+          "unit": "second",
+          "count": 39,
+          "mean": 0.07679926671794873,
+          "stddev": 0.0006177942405648102,
+          "median": 0.07674763200000001,
+          "min": 0.07574508,
+          "max": 0.078278733
+        }
+      }
+    },
+    {
+      "command": "bash --norc --noprofile /home/joker/ghq/github.com/joker1007/ponsh/bench/scripts/word-splitting.sh",
+      "name": "bash",
+      "summary": {
+        "branch_misses": {
+          "count": 10,
+          "mean": 939543.3,
+          "stddev": 267519.0684647233,
+          "median": 792596.0,
+          "min": 746093.0,
+          "max": 1448358.0
+        },
+        "cache_misses": {
+          "count": 10,
+          "mean": 115916.6,
+          "stddev": 22658.376607534992,
+          "median": 110701.5,
+          "min": 88566.0,
+          "max": 158077.0
+        },
+        "cache_references": {
+          "count": 10,
+          "mean": 147173219.4,
+          "stddev": 9109716.11677665,
+          "median": 146143380.0,
+          "min": 134585366.0,
+          "max": 162213199.0
+        },
+        "cpu_cycles": {
+          "count": 10,
+          "mean": 2115009712.4,
+          "stddev": 26153562.417272672,
+          "median": 2122817967.0,
+          "min": 2064969019.0,
+          "max": 2156971001.0
+        },
+        "instructions": {
+          "count": 10,
+          "mean": 5566601268.9,
+          "stddev": 7139556.264232525,
+          "median": 5565252568.0,
+          "min": 5560371563.0,
+          "max": 5581372324.0
+        },
+        "memory_peak_resident": {
+          "unit": "byte",
+          "count": 10,
+          "mean": 3858432.0,
+          "stddev": 92902.88243345545,
+          "median": 3854336.0,
+          "min": 3719168.0,
+          "max": 4009984.0
+        },
+        "time_cpu": {
+          "unit": "second",
+          "count": 10,
+          "mean": 0.4759333,
+          "stddev": 0.027872810666589688,
+          "median": 0.46699549999999995,
+          "min": 0.445513,
+          "max": 0.512211
+        },
+        "time_system": {
+          "unit": "second",
+          "count": 10,
+          "mean": 0.0015346000000000001,
+          "stddev": 0.001038840293575271,
+          "median": 0.0011145,
+          "min": 0.0,
+          "max": 0.0033339999999999997
+        },
+        "time_user": {
+          "unit": "second",
+          "count": 10,
+          "mean": 0.47439869999999995,
+          "stddev": 0.02819285701516925,
+          "median": 0.46491099999999996,
+          "min": 0.443505,
+          "max": 0.512211
+        },
+        "time_wall_clock": {
+          "unit": "second",
+          "count": 10,
+          "mean": 0.4773684675,
+          "stddev": 0.02799998053584122,
+          "median": 0.468580971,
+          "min": 0.44715317800000004,
+          "max": 0.513592952
+        }
+      }
+    },
+    {
+      "command": "dash /home/joker/ghq/github.com/joker1007/ponsh/bench/scripts/word-splitting.sh",
+      "name": "dash",
+      "summary": {
+        "branch_misses": {
+          "count": 18,
+          "mean": 370980.8888888889,
+          "stddev": 7616.338976089024,
+          "median": 368591.0,
+          "min": 361459.0,
+          "max": 394618.0
+        },
+        "cache_misses": {
+          "count": 18,
+          "mean": 26420.722222222223,
+          "stddev": 11433.630316413868,
+          "median": 23711.5,
+          "min": 15195.0,
+          "max": 55303.0
+        },
+        "cache_references": {
+          "count": 18,
+          "mean": 6679699.277777778,
+          "stddev": 1054796.7234618524,
+          "median": 6676552.0,
+          "min": 5334612.0,
+          "max": 8917370.0
+        },
+        "cpu_cycles": {
+          "count": 18,
+          "mean": 671725922.5,
+          "stddev": 5708976.969518076,
+          "median": 673657859.0,
+          "min": 660627308.0,
+          "max": 677557030.0
+        },
+        "instructions": {
+          "count": 18,
+          "mean": 1955804643.2777777,
+          "stddev": 158.52103425304037,
+          "median": 1955804603.5,
+          "min": 1955804481.0,
+          "max": 1955805169.0
+        },
+        "memory_peak_resident": {
+          "unit": "byte",
+          "count": 18,
+          "mean": 3186688.0,
+          "stddev": 0.0,
+          "median": 3186688.0,
+          "min": 3186688.0,
+          "max": 3186688.0
+        },
+        "time_cpu": {
+          "unit": "second",
+          "count": 18,
+          "mean": 0.1605025,
+          "stddev": 0.0018399122501454516,
+          "median": 0.16058,
+          "min": 0.15739999999999998,
+          "max": 0.164244
+        },
+        "time_system": {
+          "unit": "second",
+          "count": 18,
+          "mean": 0.0004588333333333333,
+          "stddev": 0.0006212983795814925,
+          "median": 0.000047,
+          "min": 0.0,
+          "max": 0.0021089999999999998
+        },
+        "time_user": {
+          "unit": "second",
+          "count": 18,
+          "mean": 0.16004366666666667,
+          "stddev": 0.0021558416945046577,
+          "median": 0.159986,
+          "min": 0.15639699999999998,
+          "max": 0.164244
+        },
+        "time_wall_clock": {
+          "unit": "second",
+          "count": 18,
+          "mean": 0.1610750846111111,
+          "stddev": 0.0018058812815581568,
+          "median": 0.160950944,
+          "min": 0.15806804700000002,
+          "max": 0.164896757
+        }
+      }
+    },
+    {
+      "command": "/home/joker/ghq/github.com/joker1007/ponsh/target/release/ponsh /home/joker/ghq/github.com/joker1007/ponsh/bench/scripts/word-splitting.sh",
+      "name": "ponsh",
+      "summary": {
+        "branch_misses": {
+          "count": 20,
+          "mean": 238692.8,
+          "stddev": 2373.4905363863977,
+          "median": 237915.5,
+          "min": 235863.0,
+          "max": 245361.0
+        },
+        "cache_misses": {
+          "count": 20,
+          "mean": 31705.0,
+          "stddev": 6240.264754842242,
+          "median": 29740.5,
+          "min": 23154.0,
+          "max": 47113.0
+        },
+        "cache_references": {
+          "count": 20,
+          "mean": 11608191.45,
+          "stddev": 1163033.1121883744,
+          "median": 11160932.0,
+          "min": 10281943.0,
+          "max": 13833368.0
+        },
+        "cpu_cycles": {
+          "count": 20,
+          "mean": 586246247.3,
+          "stddev": 5355863.6962367175,
+          "median": 585698979.0,
+          "min": 578331642.0,
+          "max": 600398482.0
+        },
+        "instructions": {
+          "count": 20,
+          "mean": 1888406356.65,
+          "stddev": 1200843.8072252306,
+          "median": 1887878726.5,
+          "min": 1887877663.0,
+          "max": 1891398345.0
+        },
+        "memory_peak_resident": {
+          "unit": "byte",
+          "count": 20,
+          "mean": 3866214.4,
+          "stddev": 217134.3648601022,
+          "median": 3868672.0,
+          "min": 3457024.0,
+          "max": 4263936.0
+        },
+        "time_cpu": {
+          "unit": "second",
+          "count": 20,
+          "mean": 0.13494290000000003,
+          "stddev": 0.00666963877266938,
+          "median": 0.1388315,
+          "min": 0.12592499999999998,
+          "max": 0.143259
+        },
+        "time_system": {
+          "unit": "second",
+          "count": 20,
+          "mean": 0.0005799,
+          "stddev": 0.000581884045240341,
+          "median": 0.0005325,
+          "min": 0.0,
+          "max": 0.001994
+        },
+        "time_user": {
+          "unit": "second",
+          "count": 20,
+          "mean": 0.134363,
+          "stddev": 0.006686388986905452,
+          "median": 0.13736299999999999,
+          "min": 0.12493199999999999,
+          "max": 0.143259
+        },
+        "time_wall_clock": {
+          "unit": "second",
+          "count": 20,
+          "mean": 0.13537528385,
+          "stddev": 0.006651888447030936,
+          "median": 0.13934412750000003,
+          "min": 0.126283569,
+          "max": 0.143696178
+        }
+      }
+    },
+    {
+      "command": "/home/joker/ghq/github.com/joker1007/ponsh/target/pgo/release/ponsh /home/joker/ghq/github.com/joker1007/ponsh/bench/scripts/word-splitting.sh",
+      "name": "ponsh-pgo",
+      "summary": {
+        "branch_misses": {
+          "count": 32,
+          "mean": 202027.84375,
+          "stddev": 18490.388750269387,
+          "median": 209722.5,
+          "min": 176994.0,
+          "max": 254533.0
+        },
+        "cache_misses": {
+          "count": 32,
+          "mean": 25896.6875,
+          "stddev": 5127.419658152281,
+          "median": 24639.0,
+          "min": 19213.0,
+          "max": 38578.0
+        },
+        "cache_references": {
+          "count": 32,
+          "mean": 4182919.46875,
+          "stddev": 1854907.0660021682,
+          "median": 3754945.0,
+          "min": 3166197.0,
+          "max": 13384836.0
+        },
+        "cpu_cycles": {
+          "count": 32,
+          "mean": 379512664.5,
+          "stddev": 4059979.171101696,
+          "median": 379256816.0,
+          "min": 373966840.0,
+          "max": 388784904.0
+        },
+        "instructions": {
+          "count": 32,
+          "mean": 1272552931.40625,
+          "stddev": 147530.17615211743,
+          "median": 1272649943.5,
+          "min": 1272409785.0,
+          "max": 1272970414.0
+        },
+        "memory_peak_resident": {
+          "unit": "byte",
+          "count": 32,
+          "mean": 3189376.0,
+          "stddev": 10589.94308065973,
+          "median": 3186688.0,
+          "min": 3186688.0,
+          "max": 3231744.0
+        },
+        "time_cpu": {
+          "unit": "second",
+          "count": 32,
+          "mean": 0.09101940625000002,
+          "stddev": 0.0009700117677827918,
+          "median": 0.090903,
+          "min": 0.089385,
+          "max": 0.092996
+        },
+        "time_system": {
+          "unit": "second",
+          "count": 32,
+          "mean": 0.0003986562499999999,
+          "stddev": 0.0004250349214779963,
+          "median": 0.0002655,
+          "min": 0.0,
+          "max": 0.001013
+        },
+        "time_user": {
+          "unit": "second",
+          "count": 32,
+          "mean": 0.09062075000000001,
+          "stddev": 0.0011866727135281478,
+          "median": 0.0905185,
+          "min": 0.08879999999999999,
+          "max": 0.092996
+        },
+        "time_wall_clock": {
+          "unit": "second",
+          "count": 32,
+          "mean": 0.09131828471875,
+          "stddev": 0.000992318824905658,
+          "median": 0.09121291249999999,
+          "min": 0.08965421600000001,
+          "max": 0.093329464
+        }
+      }
+    }
+  ]
+}
