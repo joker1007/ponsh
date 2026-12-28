@@ -95,19 +95,21 @@ Measured on the author's machine against bash 5.3, zsh 5.9 and dash. The scripts
 
 | Workload | ponsh | ponsh (PGO) | bash | zsh | dash |
 |---|---|---|---|---|---|
-| `-c exit` | 1.0 | 0.9 | | | 0.5 |
-| loop | 165 | 98 | 670 | 757 | 273 |
-| function calls | 189 | 135 | 656 | 1194 | 180 |
-| string operations | 250 | 162 | 971 | 772 | 481 |
-| glob | 79 | 68 | | | 291 |
-| `x=$(echo a)`, 2000 times | 2.8 | 2.0 | 766 | 633 | 417 |
-| `x=$(f a b)`, a function, 2000 times | 40 | | 810 | 722 | 440 |
+| `-c exit` | 1.1 | 1.0 | 1.1 | 1.1 | 0.6 |
+| loop | 167 | 114 | 670 | 753 | 252 |
+| function calls | 191 | 141 | 663 | 1119 | 176 |
+| string operations | 256 | 168 | 1004 | 833 | 494 |
+| word splitting | 144 | 91 | 502 | 77 | 162 |
+| glob | 79 | 66 | 371 | 464 | 294 |
+| `x=$(echo a)`, 2000 times | 2.9 | 2.3 | 768 | 624 | 411 |
+| `x=$(f a b)`, a function, 2000 times | 40 | 37 | 822 | 718 | 449 |
 | `x=$(/bin/true)`, 2000 times (CPU) | 667 | | 1214 | | 920 |
 | `while read` over 200,000 lines | 560 | | 990 | 3030 | |
 
 Interactively, with the author's configuration: the first output after start comes after
-7 ms (zsh: 51 ms), a prompt after a command after 7 ms, and a key is drawn, with
-highlighting and suggestion, in about 0.1 ms.
+7 ms (zsh: 52 ms), the prompt of starship after 39 ms (zsh: 86 ms), a prompt after a
+command after 6.5 ms (zsh: 68 ms), and a key is drawn, with highlighting and suggestion,
+in about 0.1 ms (zsh: 2 ms).
 
 How it gets there:
 
@@ -134,8 +136,8 @@ How it gets there:
   the places it can be in, `read` takes a file in blocks and seeks back, the environment of a
   program is built once and reused until an exported variable changes, and the location of
   commands is remembered.
-- **`lto = "fat"`, one codegen unit, and optionally PGO**, which makes the interpreter a
-  quarter to two fifths faster.
+- **`lto = "fat"`, one codegen unit, and optionally PGO**, which takes a sixth to
+  two fifths off the time the interpreter needs.
 
 ## Building
 
