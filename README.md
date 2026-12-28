@@ -62,7 +62,8 @@ about 900 cases, and both shells have to pass it. What differs is the interactiv
   `fg`, `unset`, ...), carapace, a bash completion loaded on demand, and file names.
 - **`BASH_VERSION`** is `5.2.0(1)-release`, so that scripts which test for bash go on;
   `PONSH_VERSION` tells ponsh apart.
-- A few outputs are formatted differently, such as the indentation of `declare -f`.
+- **The build without the GPL crate** (see [Building](#building)) shows a function in a
+  layout of its own; the default build lays it out as bash does.
 
 ## Extensions
 
@@ -78,7 +79,7 @@ that bash does not have.
 | `eval-cached` | `eval-cached starship init bash` evaluates the output of a program and keeps it until the program changes. |
 | `completer` | `completer carapace\|bash\|files name...` says where the completions of a command come from. |
 | `path` | `path prepend\|append\|remove\|dedup dir...` edits `PATH`, adding only directories that exist. |
-| `setopt`, `unsetopt`, `cd -N` | zsh's option names (`setopt autocd`, `autopushd`, ...) and its way through the directory stack. |
+| `setopt`, `unsetopt`, `cd -N` | zsh's option names for directories, the history and completion (`autocd`, `autopushd`, `hist_verify`, `share_history`, `always_to_end`, ...) and its way through the directory stack. An option the shell cannot follow is refused, not ignored. |
 | `history import --zsh file` | Reads a zsh history file, with its times and its encoding of non-ASCII text. |
 | `PONSH_PROMPT=starship` | Lets starship draw the prompt. `PONSH_PROMPT_WAIT` is how many milliseconds a prompt may wait for it. |
 | `PONSH_COLORS` | The colors of the highlighting, suggestions and menu, in the format of `LS_COLORS`: `command=1;32:unknown=31:file=4`. |
@@ -100,6 +101,7 @@ Measured on the author's machine against bash 5.3, zsh 5.9 and dash. The scripts
 | string operations | 250 | 162 | 971 | 772 | 481 |
 | glob | 79 | 68 | | | 291 |
 | `x=$(echo a)`, 2000 times | 2.8 | 2.0 | 766 | 633 | 417 |
+| `x=$(f a b)`, a function, 2000 times | 40 | | 810 | 722 | 440 |
 | `x=$(/bin/true)`, 2000 times (CPU) | 667 | | 1214 | | 920 |
 | `while read` over 200,000 lines | 560 | | 990 | 3030 | |
 
@@ -110,7 +112,8 @@ highlighting and suggestion, in about 0.1 ms.
 How it gets there:
 
 - **Fewer processes.** `$(echo ...)` and `$(printf ...)` run in the shell itself when
-  nothing they expand can change it. A program alone in a command substitution, the programs
+  nothing they expand can change it, and so does `$(function ...)` when the function is
+  seen to do nothing but write, test and set its own local variables. A program alone in a command substitution, the programs
   of a pipeline and plain commands are started with `posix_spawn` instead of a copy of the
   shell, also in an interactive shell, where the process group and the terminal are handed
   over by the spawn itself. Each fast path is taken only when it cannot be told from the
@@ -123,7 +126,7 @@ How it gets there:
   the next prompt together from that, so a command returns to a prompt at once.
 - **Typing never waits for the disk.** Whether a word names a file or a program is asked on
   another thread with a deadline of 10 ms, so a dead network mount in `PATH` does not freeze
-  the line.
+  the line. A completion that carapace is slow to answer is dropped by the next key.
 - **One working thread, no async runtime.** A shell forks, and a fork with other threads
   holding locks deadlocks; an event loop over `poll` does the waiting. Start-up makes 120
   system calls.
