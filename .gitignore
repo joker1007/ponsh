@@ -7,6 +7,10 @@
 # bench outputs that are not recorded results
 /bench/tmp/
 
+# agent skills: installed from skills-lock.json, not kept here
+/.agents/
+/.claude/skills/
+
 # local settings
 .claude/settings.local.json
 .mcp.json
