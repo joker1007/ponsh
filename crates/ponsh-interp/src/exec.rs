@@ -1504,6 +1504,11 @@ impl Shell {
             finish_substitution(&mut output);
             return Ok(output);
         }
+        if let Some(mut output) = self.capture_function(chunk, list)? {
+            self.substitution_status = Some(self.status);
+            finish_substitution(&mut output);
+            return Ok(output);
+        }
         let (read, write) = self.pipe()?;
         match self.fork()? {
             Fork::Child => {

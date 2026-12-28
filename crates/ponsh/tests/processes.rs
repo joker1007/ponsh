@@ -83,9 +83,9 @@ fn a_program_in_a_command_substitution_whose_words_change_the_shell_takes_a_subs
     let Some(made) = processes(home.path(), script) else {
         return;
     };
-    // A copy of the shell that becomes the program, and one that starts the program of
-    // the function.
-    assert_eq!(made.len(), 3, "{made:#?}");
+    // A copy of the shell that becomes the program; the function is called in the shell
+    // itself, which starts its program without a copy.
+    assert_eq!(made.len(), 2, "{made:#?}");
     assert_eq!(
         made.iter()
             .filter(|line| line.contains("CLONE_VFORK"))
@@ -136,4 +136,38 @@ fn a_redirection_that_changes_the_shell_is_done_in_a_copy_of_it() {
     };
     assert_eq!(made.len(), 1, "{made:#?}");
     assert!(!made[0].contains("CLONE_VFORK"), "{made:#?}");
+}
+
+#[test]
+fn a_function_that_only_writes_is_called_without_a_copy_of_the_shell() {
+    let home = home();
+    let script = "plain() { local a b=2; a=$1; if [ \"$a\" = 2 ]; then echo \"$a-$b\"; fi; }; \
+                  outer() { local v; v=$(plain 2); printf '[%s]' \"$v\"; }; \
+                  i=0; while [ \"$i\" -lt 3 ]; do x=$(outer); i=$((i + 1)); done; [ \"$x\" = '[2-2]' ]";
+    let Some(made) = processes(home.path(), script) else {
+        return;
+    };
+    assert!(made.is_empty(), "{made:?}");
+}
+
+#[test]
+fn a_function_that_changes_the_shell_is_called_in_a_copy_of_it() {
+    let home = home();
+    // Each of these would leave something behind: a variable that is not the function's
+    // own, another directory, an option.
+    for body in [
+        "seen=$1; echo x",
+        "cd /; echo x",
+        "local v; set -f; echo x",
+        "eval echo x",
+    ] {
+        let script = format!(
+            "seen=no; f() {{ {body}; }}; x=$(f yes); [ \"$x $seen $PWD\" = \"x no $HOME\" ] && \
+             case $- in *f*) false;; esac"
+        );
+        let Some(made) = processes(home.path(), &script) else {
+            return;
+        };
+        assert_eq!(made.len(), 1, "{body}: {made:?}");
+    }
 }

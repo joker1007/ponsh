@@ -465,3 +465,69 @@ s
 [in]
 out
 ## END
+
+#### a function in a command substitution gives what it would give in a subshell
+plain() { echo "plain $1"; }
+loc() { local a b=2; a=$1; echo "$a-$b"; }
+status() { echo out; return 7; }
+caller_() { local v; v=$(plain x); echo "[$v]"; plain y; }
+prog() { local d; d=$(dirname /a/b/c) || return 3; echo "$d"; basename /x/y; }
+cond() { local x=$1; if [[ $x == a* ]]; then echo yes; else echo no; fi; case $x in b*) echo b;; *) echo other;; esac; }
+loop() { local i; for i in 1 2 3; do printf '%s,' "$i"; done; echo; while read -r i; do echo "r:$i"; done; }
+impure() { glob=$1; echo set; }
+cdf() { cd /; pwd; }
+err() { echo oops >&2; echo fine; }
+piped() { echo "b a" | tr ' ' '\n' | sort; }
+sub() { (cd /; pwd); echo "$PWD" >/dev/null; }
+redir() { echo hidden >/dev/null; echo shown; }
+nested() { echo "$(loc 5) $(status)"; }
+args() { echo "$# $1 $2 $*"; }
+big() { local i; for i in 1 2 3 4 5 6 7 8 9 10; do echo "line $i ........................................"; done; }
+glob=before
+echo "1 $(plain a)"; echo "2 $(loc 9)"; x=$(status); echo "3 $x $?"
+echo "4 $(caller_)"; echo "5 $(prog)"; echo "6 $(cond abc) $(cond bcd)"
+echo "7 $(printf 'q\nw\n' | loop)"
+echo "8 $(impure after) $glob"; echo "9 $(cdf) $PWD" | sed "s|$PWD|PWD|"
+echo "10 $(err 2>/dev/null)"; echo "11 $(piped)"; echo "12 $(sub)"; echo "13 $(redir)"; echo "14 $(nested)"
+echo "15 $(args 'a b' c)"; echo "16 $(big | wc -l) $(big | tail -1)"
+v=$(loc 1); echo "17 $v ${a-unset} ${b-unset}"
+f() { local r; r=$(status); echo "in:$?:$r"; }; echo "18 $(f)"
+true | false; y=$(piped); echo "19 ${PIPESTATUS[*]}"
+echo "20 $(plain "$(plain deep)")"
+out=$(plain to-stdout); echo "21 $out"; echo "22 $(plain q)" >/dev/null; echo 23
+z=$(loop </dev/null); echo "24 [$z]"
+rec() { if [ "$1" -gt 0 ]; then echo "$1"; rec2 "$1"; fi; }; rec2() { echo x; }; echo "25 $(rec 2)"
+## STDOUT:
+1 plain a
+2 9-2
+3 out 7
+4 [plain x]
+plain y
+5 /a/b
+y
+6 yes
+other no
+b
+7 1,2,3,
+r:q
+r:w
+8 set before
+9 / PWD
+10 fine
+11 a
+b
+12 /
+13 shown
+14 5-2 out
+15 2 a b c a b c
+16 10 line 10 ........................................
+17 1-2 unset unset
+18 in:7:out
+19 0
+20 plain plain deep
+21 plain to-stdout
+23
+24 [1,2,3,]
+25 2
+x
+## END

@@ -8,8 +8,9 @@
 use std::rc::Rc;
 
 use ponsh_syntax::ast::{
-    Arg, Command, CommandKind, ListItem, Param, ParamOp, Redirect, RedirectFd, RedirectTarget,
-    SimpleCommand, Subscript, TestKind, Word, WordPart, WordPartKind,
+    Arg, AssignValue, Assignment, Command, CommandKind, CondExpr, ListItem, Param, ParamOp,
+    Redirect, RedirectFd, RedirectTarget, SimpleCommand, Subscript, TestKind, Word, WordPart,
+    WordPartKind,
 };
 
 use ponsh_sys::{Fd, Strings};
@@ -17,7 +18,8 @@ use ponsh_sys::{Fd, Strings};
 use crate::builtins;
 use crate::exec::read_to_end;
 use crate::jobs::Launch;
-use crate::shell::{Chunk, Exec, Shell};
+use crate::redirect::FIRST_PRIVATE_FD;
+use crate::shell::{Chunk, Exec, Flow, Function, Shell};
 use crate::util::Bytes;
 
 /// Parameters whose value in a subshell is not the one they have in the shell.
@@ -95,6 +97,112 @@ impl Shell {
         let status = result?;
         self.status = status;
         Ok(Some(output))
+    }
+
+    /// What `list` writes, if it is one call of a function that can run in the shell itself
+    /// with nothing but its output and its status to show for it: see [`Confined`].
+    /// `None` if it needs a subshell.
+    pub(crate) fn capture_function(
+        &mut self,
+        chunk: &Chunk,
+        list: &[ListItem],
+    ) -> Exec<Option<Bytes>> {
+        let Some(simple) = lone_simple(list) else {
+            return Ok(None);
+        };
+        let Some(Arg::Word(first)) = simple.args.first() else {
+            return Ok(None);
+        };
+        let [part] = first.parts.as_slice() else {
+            return Ok(None);
+        };
+        let name = chunk.word(first.span);
+        let Some(function) = self.functions.get(name.as_bytes()).cloned() else {
+            return Ok(None);
+        };
+        let purity = Purity {
+            shell: self,
+            chunk,
+            substitutions: Substitutions::Pure,
+        };
+        // A subshell does not end the shell where a command fails, has no part in the
+        // coprocesses, and runs none of the traps for what functions do.
+        if !matches!(part.kind, WordPartKind::Literal)
+            || self.is_aliased(name)
+            || !self.is_unwatched()
+            || self.options.errexit
+            || !self.coprocesses.is_empty()
+            || self.traps_a_subshell_drops()
+            || !simple.args.iter().all(|arg| purity.arg(arg))
+            || !Confined::new(self).function(&function)
+        {
+            return Ok(None);
+        }
+        let mut args = Vec::with_capacity(simple.args.len());
+        // The substitutions among the words are those of a subshell.
+        self.subshell_depth += 1;
+        let expanded = simple.args[1..].iter().try_for_each(|arg| match arg {
+            Arg::Word(word) => self.expand_word_into(chunk, word, &mut args),
+            Arg::Assignment(_) => Ok(()),
+        });
+        self.subshell_depth -= 1;
+        expanded?;
+        // What the function and the programs it runs write goes to a file in memory,
+        // which is standard output for as long as it runs.
+        let Ok(file) = ponsh_sys::memory_file() else {
+            return Ok(None);
+        };
+        let kept = if ponsh_sys::is_open(ponsh_sys::STDOUT) {
+            let Ok(kept) = self.own_fds.copy(ponsh_sys::STDOUT, FIRST_PRIVATE_FD) else {
+                ponsh_sys::close(file);
+                return Ok(None);
+            };
+            Some(kept)
+        } else {
+            None
+        };
+        let _ = ponsh_sys::dup2(file, ponsh_sys::STDOUT);
+        ponsh_sys::close(file);
+        // What a subshell would have had for itself alone is put back afterwards.
+        let outer = self.captured.replace(None);
+        let pipestatus = self.pipestatus.clone();
+        let command_paths = self.command_paths.clone();
+        let was_subshell = std::mem::replace(&mut self.subshell, true);
+        self.subshell_depth += 1;
+        let result = self.call_function(&function, args);
+        self.subshell_depth -= 1;
+        self.subshell = was_subshell;
+        self.command_paths = command_paths;
+        self.pipestatus = pipestatus;
+        self.captured.replace(outer);
+        let output = match ponsh_sys::rewind(ponsh_sys::STDOUT) {
+            Ok(()) => read_to_end(ponsh_sys::STDOUT),
+            Err(_) => Bytes::new(),
+        };
+        match kept {
+            Some(kept) => {
+                let _ = ponsh_sys::dup2(self.own_fds.now(kept), ponsh_sys::STDOUT);
+                self.own_fds.close(kept);
+            }
+            None => ponsh_sys::close(ponsh_sys::STDOUT),
+        }
+        match result {
+            // The interrupt key ends the command line, as it does when a subshell dies of it.
+            Err(Flow::Abort) if self.interactive && self.status == 128 + ponsh_sys::SIGINT => {
+                Err(Flow::Abort)
+            }
+            // Anything else that ends the function early would have ended the subshell,
+            // and no more than that.
+            Ok(()) | Err(_) => Ok(Some(output)),
+        }
+    }
+
+    /// Whether a trap is set that the shell would run while a function runs in it, and a
+    /// subshell would not: any that has commands, but for the one for the end of the shell.
+    fn traps_a_subshell_drops(&self) -> bool {
+        self.traps
+            .iter()
+            .any(|(name, command)| name != "EXIT" && !command.is_empty())
     }
 
     /// Whether the word `name` runs the builtin of that name, and nothing shows or follows
@@ -267,6 +375,301 @@ impl Shell {
         };
         ponsh_sys::close(read);
         output
+    }
+}
+
+/// How deep the functions that a function calls are looked into.
+const MAX_CONFINED_CALLS: usize = 8;
+
+/// The builtins that only write, test, or end what they are in.
+const CONFINED_BUILTINS: [&str; 10] = [
+    ":", "[", "break", "continue", "echo", "false", "pwd", "return", "test", "true",
+];
+
+/// The options of `local` that make variables of a kind, and nothing else. A number is
+/// none: what is assigned to it is arithmetic, which can assign.
+const LOCAL_KINDS: &[u8] = b"aAlrux";
+
+/// Tells whether a function is confined: whether running it in the shell leaves nothing
+/// behind but what it wrote and its status, as running it in a subshell does.
+///
+/// That is so when all it does is write, test, run programs and other functions that are
+/// confined, and assign to variables that it has made its own with `local` before, in a
+/// command that is sure to run: one of the commands of its body itself. What its words
+/// expand to must change nothing either. Anything else, such as an assignment to another
+/// variable, `cd`, `eval`, a trap or a command in the background, is taken for something
+/// that only a subshell may do.
+struct Confined<'a> {
+    shell: &'a Shell,
+    /// The functions being looked into, the outermost first.
+    calls: Vec<&'a [u8]>,
+}
+
+/// The variables a function has made its own so far.
+type Locals = Vec<String>;
+
+impl<'a> Confined<'a> {
+    fn new(shell: &'a Shell) -> Self {
+        Confined {
+            shell,
+            calls: Vec::new(),
+        }
+    }
+
+    fn function(&mut self, function: &'a Function) -> bool {
+        let name = function.name.as_slice();
+        if self.calls.len() >= MAX_CONFINED_CALLS || self.calls.contains(&name) {
+            return false;
+        }
+        self.calls.push(name);
+        let mut locals = Locals::new();
+        let chunk = &function.chunk;
+        let confined = match &function.body.kind {
+            CommandKind::BraceGroup(list) => {
+                self.purity(chunk).redirects(&function.body.redirects)
+                    && self.list(chunk, list, &mut locals, Level::Body)
+            }
+            _ => self.command(chunk, &function.body, &mut locals, Level::Within),
+        };
+        self.calls.pop();
+        confined
+    }
+
+    fn purity(&self, chunk: &'a Chunk) -> Purity<'a> {
+        Purity {
+            shell: self.shell,
+            chunk,
+            substitutions: Substitutions::Pure,
+        }
+    }
+
+    fn list(
+        &mut self,
+        chunk: &'a Chunk,
+        list: &'a [ListItem],
+        locals: &mut Locals,
+        level: Level,
+    ) -> bool {
+        list.iter().all(|item| {
+            let pipelines = std::iter::once(&item.list.first)
+                .chain(item.list.rest.iter().map(|(_, next)| next));
+            // Only a command that nothing stands before is sure to run.
+            let alone = item.list.rest.is_empty()
+                && item.list.first.rest.is_empty()
+                && !item.list.first.negated;
+            let level = if alone { level } else { Level::Within };
+            !item.background
+                && pipelines.into_iter().all(|pipeline| {
+                    let commands = std::iter::once(&pipeline.first)
+                        .chain(pipeline.rest.iter().map(|(_, next)| next));
+                    pipeline.timed.is_none()
+                        && commands
+                            .into_iter()
+                            .all(|command| self.command(chunk, command, locals, level))
+                })
+        })
+    }
+
+    fn command(
+        &mut self,
+        chunk: &'a Chunk,
+        command: &'a Command,
+        locals: &mut Locals,
+        level: Level,
+    ) -> bool {
+        let purity = self.purity(chunk);
+        if !purity.redirects(&command.redirects) {
+            return false;
+        }
+        let within = Level::Within;
+        match &command.kind {
+            CommandKind::Simple(simple) => self.simple(chunk, simple, locals, level),
+            CommandKind::BraceGroup(list) => self.list(chunk, list, locals, within),
+            // What a subshell does stays in it.
+            CommandKind::Subshell(_) => true,
+            CommandKind::If(command) => {
+                command.branches.iter().all(|branch| {
+                    self.list(chunk, &branch.condition, locals, within)
+                        && self.list(chunk, &branch.body, locals, within)
+                }) && command
+                    .else_body
+                    .as_ref()
+                    .is_none_or(|body| self.list(chunk, body, locals, within))
+            }
+            CommandKind::While(command) | CommandKind::Until(command) => {
+                self.list(chunk, &command.condition, locals, within)
+                    && self.list(chunk, &command.body, locals, within)
+            }
+            CommandKind::For(command) => {
+                let variable = chunk.word(command.variable);
+                locals.iter().any(|local| local == variable)
+                    && command
+                        .words
+                        .as_ref()
+                        .is_none_or(|words| words.iter().all(|word| purity.word(word)))
+                    && self.list(chunk, &command.body, locals, within)
+            }
+            CommandKind::Case(command) => {
+                purity.word(&command.subject)
+                    && command.arms.iter().all(|arm| {
+                        arm.patterns.iter().all(|pattern| purity.word(pattern))
+                            && self.list(chunk, &arm.body, locals, within)
+                    })
+            }
+            CommandKind::Cond(test) => condition_is_pure(purity, test),
+            // Arithmetic can assign; the others make things that stay.
+            CommandKind::Arith(_)
+            | CommandKind::ArithFor(_)
+            | CommandKind::Select(_)
+            | CommandKind::Function(_)
+            | CommandKind::Coproc(_) => false,
+        }
+    }
+
+    fn simple(
+        &mut self,
+        chunk: &'a Chunk,
+        simple: &'a SimpleCommand,
+        locals: &mut Locals,
+        level: Level,
+    ) -> bool {
+        let purity = self.purity(chunk);
+        let assigns_local = |assignment: &Assignment, locals: &Locals| {
+            let name = chunk.word(assignment.name);
+            locals.iter().any(|local| local == name) && value_is_pure(purity, assignment)
+        };
+        let Some(first) = simple.args.first() else {
+            return simple
+                .assignments
+                .iter()
+                .all(|assignment| assigns_local(assignment, locals));
+        };
+        let Arg::Word(first) = first else {
+            return false;
+        };
+        let [part] = first.parts.as_slice() else {
+            return false;
+        };
+        let name = chunk.word(first.span);
+        let shell = self.shell;
+        if !matches!(part.kind, WordPartKind::Literal) || shell.is_aliased(name) {
+            return false;
+        }
+        let rest = &simple.args[1..];
+        let pure_args = || rest.iter().all(|arg| purity.arg(arg));
+        if let Some(function) = shell.functions.get(name.as_bytes()) {
+            return simple.assignments.is_empty() && pure_args() && self.function(function);
+        }
+        if shell.is_program_name(name.as_bytes()) {
+            // What is assigned before a program is for the program alone. A function that
+            // runs for a program that is not there may do anything.
+            return !shell
+                .functions
+                .contains_key(b"command_not_found_handle".as_slice())
+                && simple
+                    .assignments
+                    .iter()
+                    .all(|assignment| value_is_pure(purity, assignment))
+                && pure_args();
+        }
+        if !simple.assignments.is_empty() {
+            return false;
+        }
+        match name {
+            "local" => rest.iter().all(|arg| {
+                let declared = match arg {
+                    Arg::Word(word) => {
+                        let text = chunk.word(word.span);
+                        if let Some(kinds) = text.strip_prefix('-') {
+                            return kinds.bytes().all(|kind| LOCAL_KINDS.contains(&kind));
+                        }
+                        text
+                    }
+                    Arg::Assignment(assignment) => {
+                        if !value_is_pure(purity, assignment) {
+                            return false;
+                        }
+                        chunk.word(assignment.name)
+                    }
+                };
+                if !is_plain_name(declared) {
+                    return false;
+                }
+                if level == Level::Body {
+                    locals.push(declared.to_owned());
+                }
+                true
+            }),
+            "read" => {
+                let names = match rest.split_first() {
+                    Some((Arg::Word(option), names)) if chunk.word(option.span) == "-r" => names,
+                    _ => rest,
+                };
+                !names.is_empty()
+                    && names.iter().all(|arg| match arg {
+                        Arg::Word(word) => {
+                            let name = chunk.word(word.span);
+                            locals.iter().any(|local| local == name)
+                        }
+                        Arg::Assignment(_) => false,
+                    })
+            }
+            // With -v it assigns. An option can only come first.
+            "printf" => {
+                rest.first().is_some_and(|format| match format {
+                    Arg::Word(format) => starts_as_operand(&chunk.source, format),
+                    Arg::Assignment(_) => false,
+                }) && pure_args()
+            }
+            _ => CONFINED_BUILTINS.contains(&name) && pure_args(),
+        }
+    }
+}
+
+/// Where a command stands in a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    /// It is one of the commands of the body, with nothing before it that decides whether
+    /// it runs: what it declares is declared for all that follows.
+    Body,
+    /// It is within another command, which may not run it.
+    Within,
+}
+
+/// Whether `text` can be the name of a variable that a confined function makes its own.
+/// The variables that mean something to the shell are spelled in capitals, and giving one
+/// of them a value may do more than that: none but `IFS` and `REPLY` is taken.
+fn is_plain_name(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    let spelled = bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    let plain = text.bytes().any(|byte| byte.is_ascii_lowercase());
+    spelled && (plain || matches!(text, "IFS" | "REPLY"))
+}
+
+/// Whether `assignment` gives a whole variable one value that expanding changes nothing
+/// for.
+fn value_is_pure(purity: Purity, assignment: &Assignment) -> bool {
+    match &assignment.value {
+        AssignValue::Scalar(word) => assignment.subscript.is_none() && purity.word(word),
+        AssignValue::Array(_) => false,
+    }
+}
+
+/// Whether evaluating `test` leaves the shell as it was. A match against a regular
+/// expression leaves what matched in a variable.
+fn condition_is_pure(purity: Purity, test: &CondExpr) -> bool {
+    match test {
+        CondExpr::Or(left, right) | CondExpr::And(left, right) => {
+            condition_is_pure(purity, left) && condition_is_pure(purity, right)
+        }
+        CondExpr::Not(inner) | CondExpr::Group(inner) => condition_is_pure(purity, inner),
+        CondExpr::Unary(_, word) | CondExpr::Word(word) => purity.word(word),
+        CondExpr::Binary(left, operator, right) => {
+            purity.chunk.word(*operator) != "=~" && purity.word(left) && purity.word(right)
+        }
     }
 }
 

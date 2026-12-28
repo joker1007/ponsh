@@ -457,6 +457,30 @@ pub fn dup_above(fd: Fd, min: Fd) -> io::Result<Fd> {
     check(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min) })
 }
 
+/// A file that is kept in memory and has no name, open for reading and writing. It is
+/// closed when the process executes another program.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `EMFILE`.
+pub fn memory_file() -> io::Result<Fd> {
+    // SAFETY: the name is a NUL-terminated string that outlives the call.
+    check(unsafe { libc::memfd_create(c"ponsh".as_ptr(), libc::MFD_CLOEXEC) })
+}
+
+/// Sets the position that `fd` is read from and written at back to the start of its file.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ESPIPE` for a pipe.
+pub fn rewind(fd: Fd) -> io::Result<()> {
+    // SAFETY: lseek takes integers and no pointers.
+    if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Closes `fd`. An error is ignored: the descriptor is gone either way.
 pub fn close(fd: Fd) {
     // SAFETY: close takes an integer. Closing a descriptor that is not open is an error the
