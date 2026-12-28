@@ -48,7 +48,11 @@ fn named_jobs(shell: &Shell, name: &str, operands: &[Bytes]) -> (Vec<usize>, i32
 
 pub(super) fn jobs(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut operands = operands(args);
-    let mut listing = Listing::Plain;
+    let mut listing = if shell.zsh_options.contains("longlistjobs") {
+        Listing::Long
+    } else {
+        Listing::Plain
+    };
     let (mut pids_only, mut running_only, mut stopped_only) = (false, false, false);
     while let Some((first, rest)) = operands.split_first() {
         let Some(flags) = first.strip_prefix(b"-").filter(|flags| !flags.is_empty()) else {

@@ -349,6 +349,44 @@ fn a_command_is_in_the_history_though_the_shell_does_not_see_it_end() {
     }
 }
 
+#[test]
+fn a_line_that_names_an_earlier_command_runs_at_once_when_the_option_is_off() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.run("echo $((40 + 2))", "42");
+    // The line is first shown with the command in its place, and runs on the next Return.
+    terminal.send("!!\r");
+    terminal.expect("+ 2))");
+    assert!(!terminal.unseen().contains("42"), "{:?}", terminal.unseen());
+    terminal.run("", "42");
+    terminal.send("unsetopt hist_verify\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo $((40 + 2))", "42");
+    terminal.run("!!", "42");
+}
+
+#[test]
+fn what_other_shells_ran_is_taken_in_unless_the_option_is_off() {
+    for (option, found) in [
+        ("setopt share_history", "1"),
+        ("unsetopt share_history", "0"),
+    ] {
+        let home = home();
+        let path = home.path().join("shared");
+        let file = path.display().to_string();
+        let mut terminal = Terminal::start_with(home.path(), &[("PONSH_HISTFILE", &file)], PROMPT);
+        terminal.send(&format!("{option}\r"));
+        terminal.expect(PROMPT);
+        terminal.run("echo here", "here");
+        let mut other = ponsh_history::History::open(&path, 7).expect("the history opens");
+        let entry = ponsh_history::Entry::new("echo elsewhere");
+        other.add(entry).expect("the entry is written");
+        // The file is read again when the next prompt is drawn.
+        terminal.run("echo again", "again");
+        terminal.run("history | grep -c 'else[w]here'", found);
+    }
+}
+
 /// A history file with the same two commands run over and over, and its size.
 fn crowded_history(home: &Path) -> (String, u64) {
     let path = home.join("history");
@@ -1161,6 +1199,21 @@ fn tab_completes_files_and_opens_a_menu_for_several() {
     terminal.send("cd al\t\r");
     terminal.expect(PROMPT);
     terminal.run("pwd", &home.path().join("alpine").display().to_string());
+}
+
+#[test]
+fn the_cursor_goes_to_the_end_of_a_word_completed_within_it_when_the_option_is_on() {
+    let (home, tools) = (home(), home());
+    std::fs::write(home.path().join("alpha.txt"), "")
+        .expect("the scratch directory can be written");
+    let mut terminal = completing(home.path(), tools.path());
+    // The cursor is before the two last letters of the word when it is completed.
+    terminal.send("echo alZZ\x02\x02\t");
+    terminal.run("Q", "alpha.txt QZZ");
+    terminal.send("setopt always_to_end\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo alZZ\x02\x02\t");
+    terminal.run("Q", "alpha.txtZZ Q");
 }
 
 #[test]

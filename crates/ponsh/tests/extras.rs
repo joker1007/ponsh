@@ -143,12 +143,44 @@ fn the_options_of_zsh_for_directories_are_taken() {
     }
     let script = "setopt AUTO_PUSHD pushdminus pushd_ignore_dups; cd a; cd b; cd ../../c; cd -1; \
                   dirs; cd -2; dirs; cd +0; dirs; cd -9 2>/dev/null || echo none; \
-                  setopt | tr '\\n' ' '; echo; unsetopt autopushd; cd /; dirs; \
+                  setopt | grep pushd | tr '\\n' ' '; echo; unsetopt autopushd; cd /; dirs; \
                   setopt extended_glob; shopt -q extglob && echo extglob; setopt nosuch 2>/dev/null || echo unknown";
     assert_eq!(
         output(home.path(), script),
         "~/a/b ~/c ~/a ~\n~/a ~/a/b ~/c ~\n~ ~/a ~/a/b ~/c\nnone\n\
          autopushd pushdignoredups pushdminus \n/ ~/a ~/a/b ~/c\nextglob\nunknown\n"
+    );
+}
+
+#[test]
+fn the_options_of_zsh_for_the_history_and_others_change_what_the_shell_does() {
+    let home = home();
+    let script = "echo \"[${HISTCONTROL-unset}]\"; setopt | grep histignore | tr '\\n' ' '; echo; \
+                  unsetopt hist_ignore_all_dups; setopt HIST_IGNORE_DUPS; echo \"[$HISTCONTROL]\"; \
+                  setopt nohistignorespace; echo \"[$HISTCONTROL]\"; \
+                  HISTCONTROL=ignoreboth; setopt | grep histignore | tr '\\n' ' '; echo; \
+                  setopt pipe_fail; false | true; echo $?; unsetopt pipefail; false | true; echo $?; \
+                  setopt pushdsilent; pushd /; popd; unsetopt pushdsilent; pushd /; \
+                  setopt longlistjobs; sleep 0.1 & jobs | grep -c \"$!\"; wait";
+    assert_eq!(
+        output(home.path(), script),
+        "[unset]\nhistignorealldups histignorespace \n[ignorespace:ignoredups]\n[ignoredups]\n\
+         histignoredups histignorespace \n1\n0\n/ ~\n1\n"
+    );
+}
+
+#[test]
+fn an_option_of_zsh_that_the_shell_cannot_follow_is_refused() {
+    let home = home();
+    // What the shell does anyway can be asked for, and what it cannot do can be asked
+    // against: a configuration for zsh says both.
+    let script = "setopt auto_menu complete_in_word extended_history no_auto_remove_slash && echo taken; \
+                  unsetopt menu_complete flowcontrol && echo taken; \
+                  setopt menu_complete 2>/dev/null || echo refused; \
+                  unsetopt complete_in_word 2>/dev/null || echo refused";
+    assert_eq!(
+        output(home.path(), script),
+        "taken\ntaken\nrefused\nrefused\n"
     );
 }
 

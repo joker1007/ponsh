@@ -322,7 +322,7 @@ bash 互換の残り、zsh の設定を移すための組み込み、lint を入
 
 **zsh の設定を移すための組み込み**。どれも bash にない名前で、bash のスクリプトの挙動は変えない。
 
-- **`setopt` / `unsetopt`**: zsh のオプション名をそのまま受ける (大文字と `_` は無視、`no` を前に付けると逆)。`autocd` `extendedglob` `nullglob` などは対応する `shopt` を切り替える。`autopushd` `pushdminus` `pushdignoredups` は `cd` の挙動を変える。履歴や補完のオプションは、ponsh が元からそう動くか対応するものがないので、受け取って覚えるだけ。知らない名前はエラーにする。
+- **`setopt` / `unsetopt`**: zsh のオプション名をそのまま受ける (大文字と `_` は無視、`no` を前に付けると逆)。`autocd` `extendedglob` `nullglob` などは対応する `shopt` を切り替える。`autopushd` `pushdminus` `pushdignoredups` は `cd` の挙動を変える。履歴と補完のオプションも切り替わる: `histignoredups` `histignorealldups` `histignorespace` は `HISTCONTROL` の語を足し引きする (どちらから変えても同じ状態を見る)。`sharehistory` は、ほかのシェルが足した履歴をプロンプトごとに取り込むかどうか、`histverify` は、履歴展開のある行を実行前に展開した形で見せるかどうか (どちらも既定で入)。`alwaystoend` は語の途中で補完したあとカーソルを語の終わりへ進める。`longlistjobs` は `jobs` を `-l` の形にし、`pushdsilent` は `pushd` と `popd` の表示を止め、`pipefail` は `set -o pipefail`、`promptsubst` は `shopt promptvars`。ponsh がいつもそう動くもの (`completeinword` `automenu` `autoparamslash` `extendedhistory` `incappendhistory` `histexpiredupsfirst`) は入のままで、切ろうとするとエラーにする。できないもの (`menucomplete` `autoremoveslash` `flowcontrol`) は切のままで、入れようとするとエラーにする。設定が「効いていないことを当てにする」のを避けるため。知らない名前はエラーにする。
 - **`autocd`** (`shopt -s autocd` でも同じ): 対話シェルで、コマンド名がディレクトリなら `cd` する。同じ名前のプログラムがあればそちらが先。
 - **`cd -N` / `cd +N`**: ディレクトリスタックの N 番目へ移り、その項目をスタックから抜く。スタックが空で `autopushd` もないときは、bash と同じく不正なオプションとして扱う。
 - **`path`**: `path prepend dir ...` はあるディレクトリだけを `PATH` の前に足し、重複を消す。zsh の `typeset -U path; path=(dir(N-/) $path)` に当たる。`append` `remove` `dedup` もある。
@@ -344,7 +344,7 @@ M6 の時点で未対応のもの。
 - 引数のない `time` (`time;`) は構文エラーになる
 - `declare -p` の連想配列の順は bash のハッシュ順に合わせていない (キーの順で出す)
 - `DEBUG` トラップは単純コマンドの前だけで走る (bash は `for` や `case` の頭でも走る)。関数の中では走らない。`set -T` と `extdebug` はない
-- `setopt` の履歴と補完のオプションは覚えるだけで、切り替えはできない
+- (修正済み) `setopt` の履歴と補完のオプションは覚えるだけだった。いまは切り替わるか、切り替えられないものは断る (上の `setopt` の項)
 
 ## 6. 対話機能
 

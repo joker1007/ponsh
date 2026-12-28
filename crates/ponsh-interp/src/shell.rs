@@ -289,7 +289,7 @@ impl Shell {
             shopts: Shopts::default(),
             traps: BTreeMap::new(),
             own_fds: crate::redirect::OwnFds::default(),
-            zsh_options: std::collections::BTreeSet::new(),
+            zsh_options: crate::builtins::ZSH_OPTIONS_ON.into_iter().collect(),
             disabled_builtins: std::collections::BTreeSet::new(),
             local_options: Vec::new(),
             coprocesses: Vec::new(),

@@ -15,38 +15,88 @@ use crate::util::{Bytes, describe, lossy, os_str};
 enum Effect {
     /// It is the option of `shopt` of this name.
     Shopt(&'static str),
-    /// The shell acts on it itself.
+    /// It is `set -o pipefail`.
+    Pipefail,
+    /// It is this word of `HISTCONTROL`.
+    History(&'static str),
+    /// The shell acts on it itself, and keeps whether it is on.
     Own,
-    /// It is taken and kept, and changes nothing: the shell does what it asks anyway, or
-    /// has nothing that it applies to.
-    Kept,
+    /// The shell does what it asks and cannot do otherwise: it is on, and stays on.
+    Always,
+    /// The shell cannot do what it asks: it is off, and stays off.
+    Never,
 }
 
 /// The options of `setopt`, spelled in lower case without underscores.
 const ZSH_OPTIONS: &[(&str, Effect)] = &[
-    ("alwaystoend", Effect::Kept),
+    ("alwaystoend", Effect::Own),
     ("autocd", Effect::Shopt("autocd")),
+    ("automenu", Effect::Always),
+    ("autoparamslash", Effect::Always),
     ("autopushd", Effect::Own),
-    ("completeinword", Effect::Kept),
+    ("autoremoveslash", Effect::Never),
+    ("completeinword", Effect::Always),
     ("extendedglob", Effect::Shopt("extglob")),
-    ("extendedhistory", Effect::Kept),
-    ("flowcontrol", Effect::Kept),
+    ("extendedhistory", Effect::Always),
+    ("flowcontrol", Effect::Never),
     ("globdots", Effect::Shopt("dotglob")),
-    ("histexpiredupsfirst", Effect::Kept),
-    ("histignorealldups", Effect::Kept),
-    ("histignoredups", Effect::Kept),
-    ("histignorespace", Effect::Kept),
-    ("histverify", Effect::Kept),
-    ("incappendhistory", Effect::Kept),
+    ("histexpiredupsfirst", Effect::Always),
+    ("histignorealldups", Effect::History("erasedups")),
+    ("histignoredups", Effect::History("ignoredups")),
+    ("histignorespace", Effect::History("ignorespace")),
+    ("histverify", Effect::Own),
+    ("incappendhistory", Effect::Always),
     ("interactivecomments", Effect::Shopt("interactive_comments")),
-    ("longlistjobs", Effect::Kept),
+    ("longlistjobs", Effect::Own),
+    ("menucomplete", Effect::Never),
     ("nullglob", Effect::Shopt("nullglob")),
-    ("promptsubst", Effect::Kept),
+    ("pipefail", Effect::Pipefail),
+    ("promptsubst", Effect::Shopt("promptvars")),
     ("pushdignoredups", Effect::Own),
     ("pushdminus", Effect::Own),
-    ("pushdsilent", Effect::Kept),
-    ("sharehistory", Effect::Kept),
+    ("pushdsilent", Effect::Own),
+    ("sharehistory", Effect::Own),
 ];
+
+/// The options of the shell's own that are on before a configuration says otherwise: what
+/// the shell did before these could be turned off.
+pub(crate) const ZSH_OPTIONS_ON: [&str; 2] = ["histverify", "sharehistory"];
+
+/// The words of `HISTCONTROL` that are in effect: those of the variable, or, when it is
+/// not set, those the shell goes by then.
+fn history_control(shell: &Shell) -> Vec<&'static str> {
+    let Some(control) = shell.variable("HISTCONTROL") else {
+        return vec!["ignorespace", "erasedups"];
+    };
+    let mut words = Vec::new();
+    for word in control.split(|&byte| byte == b':') {
+        let named: &[&'static str] = match word {
+            b"ignorespace" => &["ignorespace"],
+            b"ignoredups" => &["ignoredups"],
+            b"erasedups" => &["erasedups"],
+            b"ignoreboth" => &["ignorespace", "ignoredups"],
+            _ => &[],
+        };
+        for name in named {
+            if !words.contains(name) {
+                words.push(*name);
+            }
+        }
+    }
+    words
+}
+
+/// Whether the option `name`, which does `effect`, is on.
+fn is_on(shell: &mut Shell, name: &str, effect: Effect) -> bool {
+    match effect {
+        Effect::Shopt(shopt) => shell.shopt(shopt),
+        Effect::Pipefail => shell.options.pipefail,
+        Effect::History(word) => history_control(shell).contains(&word),
+        Effect::Own => shell.zsh_options.contains(name),
+        Effect::Always => true,
+        Effect::Never => false,
+    }
+}
 
 /// The option that `word` names the way zsh reads it, without regard to case and
 /// underscores, and whether a `no` before it turns the meaning around.
@@ -66,14 +116,18 @@ fn zsh_option(word: &[u8]) -> Option<(&'static str, Effect, bool)> {
 
 /// `setopt [option ...]` and `unsetopt [option ...]`: turns on or off the options a
 /// configuration for zsh asks for, by their names there. Without operands, lists those
-/// that are on.
+/// that are on, or off.
+///
+/// An option that the shell cannot follow is refused, so that a configuration does not
+/// count on what does not happen: asking for what the shell does anyway, or against what
+/// it cannot do, is taken.
 pub(super) fn setopt(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let on = args[0] == b"setopt";
     let names = operands(args);
     if names.is_empty() {
         let mut listing = String::new();
-        for (name, _) in ZSH_OPTIONS {
-            if shell.zsh_options.contains(name) == on {
+        for &(name, effect) in ZSH_OPTIONS {
+            if is_on(shell, name, effect) == on {
                 let _ = writeln!(listing, "{name}");
             }
         }
@@ -81,20 +135,37 @@ pub(super) fn setopt(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     }
     let mut status = 0;
     for word in names {
+        let command = lossy(&args[0]);
         let Some((name, effect, negated)) = zsh_option(word) else {
-            let command = lossy(&args[0]);
             shell.report(format_args!("{command}: no such option: {}", lossy(word)));
             status = 1;
             continue;
         };
         let wanted = on != negated;
-        if wanted {
-            shell.zsh_options.insert(name);
-        } else {
-            shell.zsh_options.remove(name);
-        }
-        if let Effect::Shopt(shopt) = effect {
-            shell.set_shopt(shopt, wanted);
+        match effect {
+            Effect::Shopt(shopt) => shell.set_shopt(shopt, wanted),
+            Effect::Pipefail => shell.options.pipefail = wanted,
+            Effect::History(control) => {
+                let mut words = history_control(shell);
+                words.retain(|&word| word != control);
+                if wanted {
+                    words.push(control);
+                }
+                shell.assign("HISTCONTROL", None, words.join(":").into_bytes(), false)?;
+            }
+            Effect::Own if wanted => {
+                shell.zsh_options.insert(name);
+            }
+            Effect::Own => {
+                shell.zsh_options.remove(name);
+            }
+            Effect::Always | Effect::Never => {
+                if wanted != (effect == Effect::Always) {
+                    let can = if wanted { "on" } else { "off" };
+                    shell.report(format_args!("{command}: {name}: cannot be turned {can}"));
+                    status = 1;
+                }
+            }
         }
     }
     Ok(status)

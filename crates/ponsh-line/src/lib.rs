@@ -107,6 +107,17 @@ pub trait Context {
         None
     }
 
+    /// Whether a line that names earlier commands is shown with them in their place before
+    /// it runs, for the user to look at. Otherwise it runs at once.
+    fn verifies_history(&self) -> bool {
+        true
+    }
+
+    /// Whether the cursor goes to the end of a word that was completed within it.
+    fn completes_to_end(&self) -> bool {
+        false
+    }
+
     /// Whether the shell has a widget `name`, which then is run in the place of one of the
     /// editor with that name.
     fn has_widget(&self, name: &str) -> bool {
@@ -316,6 +327,8 @@ pub struct Editor {
     /// How long the rest of a key sequence is waited for when what has come of it is
     /// bound by itself too.
     key_timeout: Duration,
+    /// Whether a completion leaves the cursor at the end of the word it was made in.
+    to_end: bool,
     /// The styles of the line that is being read.
     styles: Styles,
     /// The keys that led to the widget that runs.
@@ -472,6 +485,7 @@ impl Editor {
             depth: 0,
             menu: Vec::new(),
             key_timeout: KEY_TIMEOUT,
+            to_end: false,
             styles: Styles::default(),
             keys: Vec::new(),
         }
@@ -989,6 +1003,13 @@ impl Editor {
         let written = completion.written(&candidate.value);
         self.buffer
             .replace_before_cursor(completion.start, &written);
+        if self.to_end {
+            // What follows the cursor up to the next blank is the rest of the word.
+            let cursor = self.buffer.cursor();
+            let rest = &self.buffer.text()[cursor..];
+            let word = rest.find([' ', '\t', '\n']).unwrap_or(rest.len());
+            self.buffer.set_cursor(cursor + word);
+        }
         let cursor = self.buffer.cursor();
         let spaced = self.buffer.text()[cursor..].starts_with([' ', '\t']);
         if candidate.end == End::Space && !spaced {
@@ -1003,6 +1024,7 @@ impl Editor {
         context: &mut dyn Context,
         (cooked, editing): (&TerminalModes, &TerminalModes),
     ) -> io::Result<Step> {
+        self.to_end = context.completes_to_end();
         for _ in 0..MAX_FOLLOWS {
             let before = self.buffer.text()[..self.buffer.cursor()].to_owned();
             let hold = Instant::now() + COMPLETION_HOLD;
@@ -1226,7 +1248,9 @@ impl Editor {
         match context.expand(self.buffer.text()) {
             Ok(Some(expanded)) => {
                 self.buffer.set(&expanded);
-                return Step::Continue;
+                if context.verifies_history() {
+                    return Step::Continue;
+                }
             }
             Ok(None) => {}
             Err(error) => {

@@ -150,6 +150,14 @@ impl Context for Typing<'_> {
         }
     }
 
+    fn verifies_history(&self) -> bool {
+        self.shell.verifies_history()
+    }
+
+    fn completes_to_end(&self) -> bool {
+        self.shell.completes_to_end()
+    }
+
     fn highlight(&mut self, text: &str) -> Vec<Span> {
         if text.len() > MAX_HIGHLIGHTED {
             return Vec::new();
@@ -307,7 +315,13 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
             if std::mem::take(&mut tidies) {
                 shell.tidy_history();
             }
-            if let Err(error) = shell.history().and_then(History::sync) {
+            // A shell that does not share the history still reads it, the first time.
+            let read = if shell.shares_history() {
+                shell.history().and_then(History::sync).map(drop)
+            } else {
+                shell.history().map(drop)
+            };
+            if let Err(error) = read {
                 warn("cannot read the history", &error);
             }
         });

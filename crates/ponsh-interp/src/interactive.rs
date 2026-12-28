@@ -483,6 +483,28 @@ impl Shell {
         }
     }
 
+    /// Whether what other shells add to the history is taken in between commands:
+    /// `setopt sharehistory`, which is on unless a configuration turns it off.
+    #[must_use]
+    pub fn shares_history(&self) -> bool {
+        self.zsh_options.contains("sharehistory")
+    }
+
+    /// Whether a line that names earlier commands is shown with them in their place
+    /// before it runs: `setopt histverify`, which is on unless a configuration turns it
+    /// off.
+    #[must_use]
+    pub fn verifies_history(&self) -> bool {
+        self.zsh_options.contains("histverify")
+    }
+
+    /// Whether the cursor goes to the end of a word that was completed within it:
+    /// `setopt alwaystoend`.
+    #[must_use]
+    pub fn completes_to_end(&self) -> bool {
+        self.zsh_options.contains("alwaystoend")
+    }
+
     /// The history, if it has been read.
     #[must_use]
     pub fn loaded_history(&self) -> Option<&History> {

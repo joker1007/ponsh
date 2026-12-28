@@ -343,6 +343,16 @@ fn enter_listed(shell: &mut Shell, mut list: Vec<Bytes>) -> bool {
     true
 }
 
+/// Shows the stack after `pushd` or `popd` changed it, unless `setopt pushdsilent` has
+/// it left out.
+fn show_stack(shell: &mut Shell) -> i32 {
+    if shell.zsh_options.contains("pushdsilent") {
+        return 0;
+    }
+    let line = stack_line(shell);
+    print(shell, &line)
+}
+
 pub(super) fn pushd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut words = operands(args);
     let stay = words.first().is_some_and(|word| word == b"-n");
@@ -380,7 +390,7 @@ pub(super) fn pushd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     } else if !enter_listed(shell, list) {
         return Ok(1);
     }
-    Ok(print(shell, &stack_line(shell)))
+    Ok(show_stack(shell))
 }
 
 pub(super) fn popd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
@@ -416,5 +426,5 @@ pub(super) fn popd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     if !enter_listed(shell, list) {
         return Ok(1);
     }
-    Ok(print(shell, &stack_line(shell)))
+    Ok(show_stack(shell))
 }

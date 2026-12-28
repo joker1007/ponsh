@@ -16,6 +16,7 @@ use std::fmt::Write as _;
 mod complete;
 mod dirs;
 mod extra;
+pub(crate) use extra::ZSH_OPTIONS_ON;
 mod fc;
 mod help;
 mod history;
