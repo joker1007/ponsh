@@ -15,6 +15,7 @@ mod jobs;
 mod line;
 mod redirect;
 mod shell;
+mod shown;
 mod test;
 mod util;
 mod vars;

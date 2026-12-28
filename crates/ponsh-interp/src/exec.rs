@@ -661,10 +661,7 @@ impl Shell {
                     name: name.to_owned(),
                     fds: fds.map(Some),
                 });
-                let text = chunk
-                    .source
-                    .get(command.span.start as usize..command.span.end as usize);
-                self.add_background(&launch, lossy(text.unwrap_or_default()).into_owned());
+                self.add_background(&launch, command_text(chunk, command));
                 self.status = 0;
                 Ok(())
             }
@@ -741,7 +738,7 @@ impl Shell {
                         self.leave_subshell(result)
                     }
                     Fork::Parent(_) => {
-                        let text = || lossy(command.span.bytes(&chunk.source)).into_owned();
+                        let text = || command_text(chunk, command);
                         let statuses = self.wait_launch(launch, text)?;
                         self.status = statuses.last().copied().unwrap_or(0);
                         Ok(())
@@ -1234,7 +1231,7 @@ impl Shell {
             return redirected.map(|_| ());
         };
         let mut launch = self.launch(Ground::Fore);
-        let text = || lossy(command.span.bytes(&chunk.source)).into_owned();
+        let text = || command_text(chunk, command);
         if spawn == Spawn::Fork && self.can_spawn(chunk, command) {
             let mut saved = Vec::new();
             let redirected = self.redirect(chunk, &command.redirects, Some(&mut saved));
@@ -1380,7 +1377,7 @@ impl Shell {
     /// The definition of the function `name` as text that defines it again.
     pub(crate) fn function_text(&self, name: &[u8]) -> Option<Bytes> {
         let function = self.functions.get(name)?;
-        Some(ponsh_syntax::print_function(
+        Some(crate::shown::function(
             name,
             &function.body,
             &function.chunk.heredocs,
@@ -1908,28 +1905,22 @@ fn time_report(format: &[u8], real: Duration, user: Duration, system: Duration) 
     report
 }
 
-/// The source text of `pipeline`.
+/// `pipeline` as `jobs` shows it.
 fn pipeline_text(chunk: &Chunk, pipeline: &Pipeline) -> String {
-    let last = pipeline
-        .rest
-        .last()
-        .map_or(&pipeline.first, |(_, command)| command);
-    let range = pipeline.first.span.start as usize..last.span.end as usize;
-    lossy(chunk.source.get(range).unwrap_or_default()).into_owned()
+    let text = crate::shown::pipeline(pipeline, &chunk.heredocs, &chunk.source);
+    lossy(&text).into_owned()
 }
 
-/// The source text of `list`.
+/// `list` as `jobs` shows it.
 fn list_text(chunk: &Chunk, and_or: &AndOrList) -> String {
-    let pipeline = and_or
-        .rest
-        .last()
-        .map_or(&and_or.first, |(_, pipeline)| pipeline);
-    let end = pipeline
-        .rest
-        .last()
-        .map_or(&pipeline.first, |(_, command)| command);
-    let range = and_or.first.first.span.start as usize..end.span.end as usize;
-    lossy(chunk.source.get(range).unwrap_or_default()).into_owned()
+    let text = crate::shown::and_or(and_or, &chunk.heredocs, &chunk.source);
+    lossy(&text).into_owned()
+}
+
+/// `command` as `jobs` shows it.
+fn command_text(chunk: &Chunk, command: &Command) -> String {
+    let text = crate::shown::command(command, &chunk.heredocs, &chunk.source);
+    lossy(&text).into_owned()
 }
 
 pub(crate) fn read_to_end(fd: Fd) -> Bytes {

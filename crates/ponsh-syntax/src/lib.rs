@@ -24,6 +24,6 @@ mod span;
 pub use ast::Script;
 pub use dump::dump;
 pub use error::{ParseError, ParseErrorKind};
-pub use parser::{ParseOptions, parse, parse_line, parse_with};
+pub use parser::{ParseOptions, RESERVED_WORDS, parse, parse_line, parse_with, plain_text};
 pub use printer::{print, print_command, print_function};
 pub use span::Span;

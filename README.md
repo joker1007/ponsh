@@ -147,6 +147,16 @@ make pgo            # target/pgo/release/ponsh, trained on bench/scripts and the
 make install-pgo
 ```
 
+`declare -f`, `type` and `jobs` lay commands out exactly as bash does. The crate that
+does this, `ponsh-bashfmt`, is under the GPL (see [License](#license)), and can be left
+out:
+
+```sh
+make release-mit    # target/mit/release/ponsh, without ponsh-bashfmt
+```
+
+That build shows a function in a layout of its own, and a job as it was typed.
+
 To try it, start `ponsh`; `ponsh --norc` starts without your configuration. A minimal
 `~/.config/ponsh/config.ponsh`:
 
@@ -181,6 +191,7 @@ defer source /usr/share/bash-completion/bash_completion
 ```
 crates/ponsh           the binary: start-up, configuration, highlighting, the interactive loop
 crates/ponsh-syntax    lexer, parser, syntax tree, formatter, lint
+crates/ponsh-bashfmt   commands laid out as bash shows them (GPL, optional)
 crates/ponsh-pattern   pattern matching and globbing
 crates/ponsh-expand    expansions
 crates/ponsh-interp    execution, variables, builtins, job control, traps
@@ -195,3 +206,14 @@ spec/                  cases checked against bash
 bench/                 benchmark scripts and results
 docs/design.md         the design and its history (Japanese)
 ```
+
+## License
+
+ponsh is under the MIT license ([LICENSE-MIT](LICENSE-MIT)), but for one crate:
+`crates/ponsh-bashfmt` is under the GNU General Public License, version 3 or later
+([its LICENSE](crates/ponsh-bashfmt/LICENSE)), as parts of it were written after the
+source of bash.
+
+The default build links that crate, so the binary it makes is distributed under the GPL,
+version 3 or later. A build without the feature `bash-format` (`make release-mit`)
+has none of it, and is under the MIT license alone.

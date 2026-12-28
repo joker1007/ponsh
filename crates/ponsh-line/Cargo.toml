@@ -3,6 +3,7 @@ name = "ponsh-line"
 version = "0.0.0"
 description = "The line editor of ponsh"
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]

@@ -19,7 +19,7 @@ pub(crate) const DECLARATION_BUILTINS: [&str; 5] =
     ["declare", "typeset", "local", "export", "readonly"];
 
 /// The words that have a meaning of their own at the start of a command.
-pub(crate) const RESERVED_WORDS: [&str; 22] = [
+pub const RESERVED_WORDS: [&str; 22] = [
     "!", "{", "}", "[[", "]]", "case", "coproc", "do", "done", "elif", "else", "esac", "fi", "for",
     "function", "if", "in", "select", "then", "time", "until", "while",
 ];
@@ -177,7 +177,8 @@ enum Peek<'s> {
 ///
 /// A word that is not text is none of the words that the grammar knows, so it counts as
 /// empty too.
-pub(crate) fn plain_text<'s>(word: &Word, source: &'s [u8]) -> &'s str {
+#[must_use]
+pub fn plain_text<'s>(word: &Word, source: &'s [u8]) -> &'s str {
     match word.parts.as_slice() {
         [part] if part.kind == WordPartKind::Literal => {
             std::str::from_utf8(part.span.bytes(source)).unwrap_or_default()

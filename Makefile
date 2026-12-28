@@ -11,7 +11,7 @@ RUNS ?= 20
 
 spec = target/release/ponsh-spec
 
-.PHONY: help release pgo install install-pgo \
+.PHONY: help release release-mit pgo install install-pgo \
 	check fmt lint test spec spec-bash doc lean \
 	bench bench-scripts bench-syscalls bench-interactive bench-summary
 
@@ -22,6 +22,12 @@ help: ## this list
 
 release: ## the release build: target/release/ponsh
 	cargo build --release --package ponsh
+
+# Without the crate under the GPL that lays functions and jobs out as bash does, the
+# shell is under the MIT license alone. It is built apart, as the spec cases expect the
+# layout of bash.
+release-mit: ## the build under the MIT license alone: target/mit/release/ponsh
+	cargo build --release --package ponsh --no-default-features --target-dir target/mit
 
 pgo: ## the build with profile-guided optimization: target/pgo/release/ponsh
 	bench/build-pgo.sh
@@ -38,8 +44,10 @@ check: fmt lint test doc spec ## all that a change has to pass
 fmt: ## whether the code is formatted
 	cargo fmt --check
 
+# The second run is of the shell without the crate that is under the GPL.
 lint: ## clippy, with warnings as errors
 	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --package ponsh --no-default-features -- -D warnings
 
 # The tests of the pattern matcher against its model need `make lean` once; without the
 # model they are skipped.

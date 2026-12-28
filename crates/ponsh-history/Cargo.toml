@@ -3,6 +3,7 @@ name = "ponsh-history"
 version = "0.0.0"
 description = "The command history of ponsh: its file, the import from zsh, and history expansion"
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]

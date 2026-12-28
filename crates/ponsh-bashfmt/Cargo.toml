@@ -1,0 +1,16 @@
+[package]
+name = "ponsh-bashfmt"
+version = "0.0.0"
+description = "Writes shell commands laid out as bash shows them, for the ponsh shell"
+license = "GPL-3.0-or-later"
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ponsh-syntax = { path = "../ponsh-syntax" }
+
+[dev-dependencies]
+proptest = "1.12.0"

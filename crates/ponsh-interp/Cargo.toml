@@ -3,12 +3,20 @@ name = "ponsh-interp"
 version = "0.0.0"
 description = "The interpreter of the ponsh shell: expansion, execution, variables and builtins"
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]
 workspace = true
 
+[features]
+default = ["bash-format"]
+# Shows functions and jobs laid out as bash does. The crate that does it is under the GPL,
+# and so is a shell that is built with it.
+bash-format = ["dep:ponsh-bashfmt"]
+
 [dependencies]
+ponsh-bashfmt = { path = "../ponsh-bashfmt", optional = true }
 ponsh-complete = { path = "../ponsh-complete" }
 ponsh-expand = { path = "../ponsh-expand" }
 ponsh-history = { path = "../ponsh-history" }

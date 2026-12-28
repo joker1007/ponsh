@@ -332,6 +332,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ponsh-bashfmt"
+version = "0.0.0"
+dependencies = [
+ "ponsh-syntax",
+ "proptest",
+]
+
+[[package]]
 name = "ponsh-complete"
 version = "0.0.0"
 dependencies = [
@@ -358,6 +366,7 @@ dependencies = [
 name = "ponsh-interp"
 version = "0.0.0"
 dependencies = [
+ "ponsh-bashfmt",
  "ponsh-complete",
  "ponsh-expand",
  "ponsh-history",

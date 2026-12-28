@@ -3,6 +3,7 @@ name = "ponsh-sys"
 version = "0.0.0"
 description = "Thin, safe wrappers around the system calls the ponsh shell needs"
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]
