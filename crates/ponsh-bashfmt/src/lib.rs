@@ -871,7 +871,7 @@ impl<'a> Printer<'a> {
             self.descriptor(redirect.fd, usual);
         }
         // The end of a descriptor is written one way, whichever way it was opened.
-        self.push(if text == b"-" { ">&" } else { op });
+        self.push(if copies && text == b"-" { ">&" } else { op });
         self.text(target);
         None
     }
