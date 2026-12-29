@@ -25,8 +25,9 @@ fn typed(script: &str, keys: &str) -> String {
         assert!(found.is_ok(), "waiting for {text:?}: {found:?}: {output:?}");
         output
     };
-    wait(&mut session, "ready", 0);
-    let seen = session.output().len();
+    let before = wait(&mut session, "ready", 0);
+    // What follows may have come along with it.
+    let seen = before.find("ready").expect("it was waited for") + "ready".len();
     session.send(keys.as_bytes()).expect("the shell is reading");
     let output = wait(&mut session, "over\r\n", seen);
     output.replace("\r\n", "\n")
