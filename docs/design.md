@@ -1,6 +1,6 @@
 # ponsh 設計
 
-zsh の現行環境 (`~/dotfiles`) で使っている機能を維持したまま、桁違いに速い対話シェルを Rust で作る。
+作者が zsh で使っている機能を維持したまま、桁違いに速い対話シェルを Rust で作る。
 言語は bash 互換 (POSIX sh を含む) とし、zsh の全機能は追わない。
 
 - 状態: 方針確定 (2026-12-27)。決定事項は末尾の 12 章にまとめた。
@@ -11,10 +11,10 @@ zsh の現行環境 (`~/dotfiles`) で使っている機能を維持したまま
 
 | 項目 | 現状 | 内訳・備考 |
 |---|---|---|
-| `zsh -i -c exit` | 43 ms | うち `.zshenv` が約 22 ms (`rbenv init` だけで 19 ms)。zsh-defer の分は含まれない |
-| 遅延ロード分の合計 | 156 ms | compinit と carapace の source 88 ms、zsh-abbr 30 ms、fast-syntax-highlighting 11.5 ms、sdkman 9 ms、fzf-tab 4.7 ms |
+| `zsh -i -c exit` | 43 ms | うち `.zshenv` が約 22 ms (外部ツールの初期化 1 つで 19 ms)。遅延実行の分は含まれない |
+| 遅延ロード分の合計 | 156 ms | 補完の初期化 88 ms、略語 30 ms、ハイライト 11.5 ms、外部ツールの初期化 9 ms、補完メニュー 4.7 ms |
 | `starship prompt` | 31 ms | プロンプトを出すたびにかかる |
-| `carapace git export` | 33 ms | docker は 138 ms、zsh ブリッジ経由の eix は初回 2 秒 |
+| `carapace git export` | 33 ms | docker は 138 ms、zsh ブリッジ経由は初回 2 秒のものもある |
 | 30 万回の `while` ループ | zsh 778 ms / bash 689 ms | |
 | `x=$(echo a)` を 2000 回 | zsh 518 ms / bash 639 ms | fork が支配的 |
 | `/bin/true` を 2000 回 | zsh 1252 ms / bash 1119 ms | fork と exec で 1 回 0.6 ms |
@@ -82,23 +82,23 @@ Lean は elan で入れてある (`formal/lean-toolchain` の版が使われる)
 
 ## 3. 維持する機能の棚卸し
 
-`~/dotfiles/zsh`、`zshenv`、`sheldon/plugins.toml`、`zsh-abbr`、`starship.toml`、`carapace` を読んで洗い出した。
+作者の zsh の設定から、よく使われる機能を洗い出した。
 
 | 分類 | 現状 | ponsh での実現 |
 |---|---|---|
 | PATH | `typeset -U path`、`(N-/)` で存在するものだけ追加 | `path` ビルトイン (重複排除、存在確認、glob) |
-| 外部ツールの初期化 | rbenv、direnv、starship、zoxide、navi、sdkman、gcloud、broot、vivid | 各ツールの bash 向け出力をそのまま読む。出力は `eval-cached` でキャッシュする (6.1)。starship と direnv は組み込み連携も持つ |
-| 履歴 | `~/.zhistory` (拡張形式、2 万行)、share_history、重複除去、空白始まりを無視、`zshaddhistory` で `rm` `rmdir` `ls` を保存しない、hist_verify、履歴展開 | 独自形式で保存し、`~/.zhistory` は取り込む (6.4)。保存フィルタはフックで書く |
+| 外部ツールの初期化 | 各ツールの `init` の出力を読み込む | 各ツールの bash 向け出力をそのまま読む。出力は `eval-cached` でキャッシュする (6.1)。starship と direnv は組み込み連携も持つ |
+| 履歴 | `~/.zhistory` (拡張形式)、share_history、重複除去、空白始まりを無視、`zshaddhistory` で保存するものを選ぶ、hist_verify、履歴展開 | 独自形式で保存し、`~/.zhistory` は取り込む (6.4)。保存フィルタはフックで書く |
 | キーバインド | emacs、前方一致の履歴検索 (`^p` `^n` 上下)、単語移動と `WORDCHARS`、`edit-command-line`、`copy-prev-shell-word`、`magic-space` | 組み込みウィジェットとして実装。名前は zsh に合わせる |
-| 自作ウィジェット | peco 系 8 個 (`M-g` `M-b` `M-l` `^r` `M-f` `M-p` `M-s` `M-x`)、navi | `BUFFER` `LBUFFER` `CURSOR` と `zle` を持つウィジェット API。関数本体はほぼそのまま移せる |
-| フック | precmd、preexec、chpwd (cd 後に eza)、タイトル設定と sink、herdr のタイトル監視 | `hook add`。バックグラウンドジョブの切り離し (`&!`) も必要 |
-| エイリアス | 通常 50 個、グローバル (`L` `G` `...` など) | 通常エイリアスは実装。グローバルエイリアスは略語展開に寄せる |
-| 略語 | zsh-abbr 61 個 (通常とグローバル) | 組み込み。`user-abbreviations` をそのまま読めるようにする |
+| 自作ウィジェット | 絞り込みツール (peco、fzf など) を呼ぶシェル関数 | `BUFFER` `LBUFFER` `CURSOR` と `zle` を持つウィジェット API。関数本体はほぼそのまま移せる |
+| フック | precmd、preexec、chpwd、端末のタイトルの設定 | `hook add`。バックグラウンドジョブの切り離し (`&!`) も必要 |
+| エイリアス | 通常、グローバル | 通常エイリアスは実装。グローバルエイリアスは略語展開に寄せる |
+| 略語 | zsh-abbr (通常とグローバル) | 組み込み。`user-abbreviations` をそのまま読めるようにする |
 | ディレクトリ移動 | autocd、autopushd、pushdminus、`1`〜`9` と `-`、zoxide | 組み込み |
 | プロンプト | starship の 2 行プロンプト、継続プロンプト | `starship prompt` を非同期で呼ぶ (6.3) |
 | 入力支援 | autosuggestions、fast-syntax-highlighting | 組み込み。ハイライトは本物の字句解析器を使う |
-| 補完 | compinit、carapace (git、aws、bun、ollama と git の overlay)、fzf-tab、メニュー選択、大文字小文字無視と部分一致、`LS_COLORS` の色、生成した補完 (op、kaf、pueue、zellij、asdf、uv)、手持ちの補完 (ghq、herdr、tv、ykman、circleci、opencode、rustup、rbenv) | 7 章 |
-| その他のオプション | interactivecomments、extended_glob、noflowcontrol、longlistjobs、magic_equal_subst | bash の `globstar` と `extglob` で代替する。履歴 2 万行を調べた結果、zsh 固有の glob (修飾子、`(#i)`、`<1-9>`、`~` による除外) は使われておらず、`**/` が 11 回あるだけだった |
+| 補完 | compinit、carapace、fzf-tab、メニュー選択、大文字小文字無視と部分一致、`LS_COLORS` の色、各ツールが生成する補完、手持ちの補完関数 | 7 章 |
+| その他のオプション | interactivecomments、extended_glob、noflowcontrol、longlistjobs、magic_equal_subst | bash の `globstar` と `extglob` で代替する。zsh 固有の glob (修飾子、`(#i)`、`<1-9>`、`~` による除外) は実際には使われていなかった |
 
 この表を「パリティ項目」とし、1 項目につき 1 本以上の pty シナリオテストを書く (9.1)。
 
@@ -337,7 +337,7 @@ bash 互換の残り、zsh の設定を移すための組み込み、lint を入
 - zsh だけの書き方を本文から探す: `${(z)...}`、`*(N-/)`、`&!`、`>!`、`=(...)`、`$+commands[...]`、`$name[1]`、`${name:t}`、`path=(...)`、`alias -g`、`typeset -U`、`print` `autoload` `zstyle` などのコマンド、`**/` (globstar が要る)、エスケープを含む `echo`、閉じ波括弧の前に `;` がない 1 行の関数。構文解析できないファイルでも調べられる。ヒアドキュメントの本文と、行をまたぐ引用の中は調べない (構文解析できたときだけ)。
 - 構文解析できたら、木をたどって引用符のない `$var` を探す。対象は bash が単語分割する場所だけ: コマンドの引数、`for` の語、配列の要素、リダイレクト先。代入の右辺、`[[ ]]`、`case` の対象、ヒアストリングは分割されないので挙げない。`$?` や `${#x}`、`${x:+...}` も挙げない。`[[ x =~ "..." ]]` の引用された正規表現 (bash では文字列として比べる) も挙げる。
 - 出力は `ファイル:行:桁: 種類: 説明`。見つかれば状態 1、読めないファイルがあれば 2。
-- ユーザーの peco.zsh と main.zsh にかけると、手で直した箇所 (引用符 7 か所、`fc`、`alias -g`、`autoload`、`_autols () { ... }` の `;`) がすべて挙がる。
+- 作者の zsh の設定にかけると、手で直した箇所 (引用符 7 か所、`fc`、`alias -g`、`autoload`、`_autols () { ... }` の `;`) がすべて挙がる。
 
 M6 の時点で未対応のもの。
 
@@ -352,8 +352,8 @@ M6 の時点で未対応のもの。
 
 ### 6.1 起動
 
-- 設定は `~/.config/ponsh/` に置く。対話シェルが `env.ponsh`、`config.ponsh`、`conf.d/*.ponsh` (名前順) の順に読む。スクリプトの実行では何も読まない (bash と同じ)。対話でないログインシェル (名前が `-` で始まるか、`-l` / `--login` で起動したもの) は `env.ponsh` だけを読む。ログインシェルかどうかは `shopt -q login_shell` で分かる。`--norc` はどれも読ませない。実体は dotfiles に置く。
-- `eval-cached <コマンド>`: 外部ツールの出力をキャッシュして読む。実行ファイルの更新時刻と引数をキーにする。`rbenv init` の 19 ms や `vivid generate` が 0 に近づく。
+- 設定は `~/.config/ponsh/` に置く。対話シェルが `env.ponsh`、`config.ponsh`、`conf.d/*.ponsh` (名前順) の順に読む。スクリプトの実行では何も読まない (bash と同じ)。対話でないログインシェル (名前が `-` で始まるか、`-l` / `--login` で起動したもの) は `env.ponsh` だけを読む。ログインシェルかどうかは `shopt -q login_shell` で分かる。`--norc` はどれも読ませない。
+- `eval-cached <コマンド>`: 外部ツールの出力をキャッシュして読む。実行ファイルの更新時刻と引数をキーにする。毎回 20 ms 近くかかる初期化が 0 に近づく。
 - `PONSH_TRACE=startup` で段階ごとの所要時間を出す。
 
 ### 6.2 行エディタ
@@ -419,25 +419,25 @@ zsh の補完関数は動かさない。その代わり、次の層で同等の�
 3. **carapace**。`carapace <cmd> export <cmd> <引数...>` が返す JSON (値、説明、スタイル、タグ) を読む。対応コマンドの一覧は `carapace --list` をキャッシュする。git の overlay もそのまま効く。
 4. **bash のプログラム補完**。bash 互換なので `complete` `compgen` `compopt` と `COMP_WORDS` `COMP_CWORD` `COMPREPLY` を実装し、bash 用の補完スクリプトをシェル内でそのまま動かす。プロセスを起動しないので速い。
    - `/usr/share/bash-completion/completions` (このマシンに 444 個) は、bash-completion と同じく必要になったコマンドの分だけ読む。
-   - 各ツールが生成する bash 用の補完 (`pueue completions bash`、`kaf completion bash`、`rbenv.bash` など) も同じ仕組みで動く。
+   - 各ツールが生成する bash 用の補完 (`ツール名 completion bash` の出力など) も同じ仕組みで動く。
    - argc-completions は bash 向けに `complete -F` で登録する方式なので、この層に乗る見込み。採用する場合の確認は M5 で行う。
-5. **carapace のブリッジ**。上のどれにもない物は `CARAPACE_BRIDGES=zsh,fish,bash` で既存の補完を使う。eix が zsh ブリッジ経由で候補を返すことは確認済み (初回 2 秒と遅い)。
+5. **carapace のブリッジ**。上のどれにもない物は `CARAPACE_BRIDGES=zsh,fish,bash` で既存の補完を使う。zsh ブリッジ経由で候補が返ることは確認済み (初回は 2 秒かかるものもある)。
 6. **ユーザー定義**。bash の `complete -F` で書く。説明やタグを付けたい場合のために、候補を構造化して返す ponsh 独自の拡張も用意する。
 
-コマンドごとにどの層を使うかは設定で上書きできるようにする (例: `eix` は bash 補完、`git` は carapace)。既定の優先順位は、ユーザー定義、carapace、bash 補完、ブリッジ、ファイル名。
+コマンドごとにどの層を使うかは設定で上書きできるようにする (例: `tar` は bash 補完、`git` は carapace)。既定の優先順位は、ユーザー定義、carapace、bash 補完、ブリッジ、ファイル名。
 
 履歴で使用回数の多い 63 コマンドについて、補完の出どころを調べた (M0)。
 
-| 状況 | 数 | コマンド |
-|---|---|---|
-| carapace にある | 40 | sudo、git、nvim、bat、rg、ssh、docker、aws、systemctl、claude、podman、gh、op、herdr、asdf、cargo、uv ほか |
-| carapace になく、bash 補完がある | 5 | eix、pueue、equery、ebuild、swayimg |
-| zsh の補完しかない | 6 | cd、echo、bundle、ghq、rbenv、gem |
-| 今も補完がない | 12 | keybase、exiftool、hyprctl、hunk、amdgpu_top ほか |
+| 状況 | 数 |
+|---|---|
+| carapace にある | 40 |
+| carapace になく、bash 補完がある | 5 |
+| zsh の補完しかない | 6 |
+| 今も補完がない | 12 |
 
-- 「zsh の補完しかない」のうち cd と echo はネイティブ補完で扱う。ブリッジが要るのは bundle、ghq、rbenv、gem の 4 つ。rbenv は `rbenv.bash` が別にある。
+- 「zsh の補完しかない」のうち cd と echo はネイティブ補完で扱う。ブリッジが要るのは残りの 4 つ。
 - 「今も補完がない」はパリティの対象外。
-- bash 補完は説明文を持たないので、eix や equery は zsh の補完より表示の情報量が落ちる。
+- bash 補完は説明文を持たないので、zsh の補完より表示の情報量が落ちる。
 
 ### 待たせない工夫
 
@@ -605,7 +605,7 @@ Rust のコード全体を証明するのは現実的でない。純粋な核に
 | M3 | ジョブ制御、シグナル、trap、最小の行エディタ、履歴 (独自形式、zsh からの取り込み、履歴展開) | `ponsh -i` で基本的な作業ができる。`~/.zhistory` が欠けなく取り込める |
 | M4 | キーマップ、ウィジェット、ハイライト、サジェスト、略語、フック、starship | 補完以外のパリティ項目が通る。日常利用を始める |
 | M5 | 補完 (文脈解析、ネイティブ、carapace、bash のプログラム補完、ブリッジ、メニュー) | 補完のパリティ項目が通る。bash-completion が無改造で動く |
-| M6 | bash 互換の残り (差分テストで見つかった穴、`coproc`、nameref、`shopt` 一式など)、dotfiles の移植、lint | sdkman などが無改造で動く。bash との差分テストが通る。zsh から切り替える |
+| M6 | bash 互換の残り (差分テストで見つかった穴、`coproc`、nameref、`shopt` 一式など)、zsh の設定の移植、lint | sdkman などが無改造で動く。bash との差分テストが通る。zsh から切り替える |
 | M7 | 最適化 (fork しないコマンド置換、spawn、PGO) | 性能目標を満たす。参照実装との比較が通り続ける |
 
 Lean の試行 (パターン照合) は M7 の途中で行った (9.4 の「パターン照合での試行」)。
@@ -648,7 +648,7 @@ Lean の試行 (パターン照合) は M7 の途中で行った (9.4 の「パ�
 
 - pty を通したシナリオテストは 24 件。M4 で足したのは、色、サジェスト、履歴の検索、略語、関数のウィジェットと `bind -x`、フック、undo と未束縛のキーと貼り付け、外部エディタ、遅いプロンプトの差し替え、設定ディレクトリ。
 - エディタの部品のテスト (`ponsh-line/tests/parts.rs`) にキーマップと kill ring を足した。ランダムな編集列のプロパティテストが、`yank-pop` が古い範囲を掴む不具合を見つけた。
-- 3 章のパリティ項目のうち、補完とディレクトリ移動 (autocd など) を除くものが動く。ユーザーの peco ウィジェットは zsh 固有の構文 (`${(z)...}` など) を含むので、M6 の移植で bash の書き方に直す。
+- 3 章のパリティ項目のうち、補完とディレクトリ移動 (autocd など) を除くものが動く。作者のウィジェットは zsh 固有の構文 (`${(z)...}` など) を含むので、M6 の移植で bash の書き方に直す。
 
 ### 10.4 M5 の結果
 
@@ -673,7 +673,7 @@ Lean の試行 (パターン照合) は M7 の途中で行った (9.4 の「パ�
 
 ### 10.6 切り替え前の計測
 
-2026-12-27 に計測。結果は `bench/results/m6-2026-12-27/`。zsh と ponsh はどちらも実際の設定 (`~/dotfiles` と `~/.config/ponsh/`) で起動し、ホームディレクトリで pty 越しに操作した。20 回の中央値、ミリ秒。
+2026-12-27 に計測。結果は `bench/results/m6-2026-12-27/`。zsh と ponsh はどちらも実際の設定で起動し、ホームディレクトリで pty 越しに操作した。20 回の中央値、ミリ秒。
 
 | | zsh | ponsh | 比 |
 |---|---|---|---|
