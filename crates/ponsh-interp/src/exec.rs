@@ -1,7 +1,11 @@
 //! Running commands: lists, pipelines, compound commands, simple commands and functions.
 
 use std::borrow::Cow;
-use std::io;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -1239,20 +1243,25 @@ impl Shell {
         }
         if let Some(builtin) = builtins::enabled(self, &args[0]) {
             let hidden = self.push_temporary(chunk, &simple.assignments)?;
-            // The redirections of exec without a command stay in effect.
-            let permanent = args[0] == b"exec";
             let mut saved = Vec::new();
-            let redirected = self.redirect(
-                chunk,
-                &command.redirects,
-                (!permanent).then_some(&mut saved),
-            );
+            let is_exec = builtins::is_exec(&args);
+            let redirected = if is_exec {
+                self.redirect_for_exec(chunk, &command.redirects, &mut saved)
+            } else {
+                self.redirect(chunk, &command.redirects, Some(&mut saved))
+            };
+            // Those of exec without a command stay in effect, if all of them could be made.
+            let stay = is_exec && redirected == Ok(true);
             let result = match redirected {
                 Ok(true) => builtin(self, &args).map(|status| self.status = status),
                 Ok(false) => Ok(()),
                 Err(flow) => Err(flow),
             };
-            self.restore(saved);
+            if stay && result == Ok(()) && self.status == 0 {
+                self.make_permanent(saved);
+            } else {
+                self.restore(saved);
+            }
             self.pop_temporary(hidden);
             return result;
         }
@@ -1502,7 +1511,7 @@ impl Shell {
 
     /// Replaces the process with the program at `path`, which gets `environment`. Returns
     /// only on failure, after a message, with the exit status that stands for it.
-    fn exec_with(&mut self, path: &[u8], args: &[Bytes], environment: &Strings) -> i32 {
+    pub(crate) fn exec_with(&mut self, path: &[u8], args: &[Bytes], environment: &Strings) -> i32 {
         let path_c = c_string(path);
         let mut error = ponsh_sys::exec(&path_c, &strings(args), environment);
         if error.raw_os_error() == Some(8) {
@@ -1515,11 +1524,21 @@ impl Shell {
             }
             error = ponsh_sys::exec(c"/bin/sh", &arguments, environment);
         }
-        self.report(format_args!("{}: {}", lossy(path), describe(&error)));
-        match error.kind() {
-            io::ErrorKind::NotFound => 127,
-            _ => 126,
+        let (path_text, reason) = (lossy(path), describe(&error));
+        if error.kind() != io::ErrorKind::NotFound {
+            self.report(format_args!("{path_text}: {reason}"));
+            return 126;
         }
+        // The file may be there, and what is missing the interpreter that it names.
+        let Some(interpreter) = interpreter_of(path) else {
+            self.report(format_args!("{path_text}: {reason}"));
+            return 127;
+        };
+        let interpreter = lossy(&interpreter);
+        self.report(format_args!(
+            "{path_text}: {interpreter}: bad interpreter: {reason}"
+        ));
+        126
     }
 
     /// Calls `function` with `args` as its positional parameters.
@@ -1857,6 +1876,24 @@ fn is_plain(pipeline: &Pipeline) -> bool {
 
 /// Where the descriptors start that the shell keeps for itself around a command.
 const SAVED_FDS_FROM: Fd = 10;
+
+/// The interpreter that the first line of the script at `path` names, if it names one.
+fn interpreter_of(path: &[u8]) -> Option<Bytes> {
+    let mut start = Vec::new();
+    let file = File::open(Path::new(OsStr::from_bytes(path))).ok()?;
+    file.take(MAX_INTERPRETER_LINE)
+        .read_to_end(&mut start)
+        .ok()?;
+    let line = start
+        .strip_prefix(b"#!")?
+        .split(|&byte| byte == b'\n')
+        .next()?;
+    let mut words = line.split(u8::is_ascii_whitespace);
+    words.find(|word| !word.is_empty()).map(<[u8]>::to_vec)
+}
+
+/// How much of a script the kernel reads to find its interpreter.
+const MAX_INTERPRETER_LINE: u64 = 256;
 
 /// Where the descriptors of the pipes to coprocesses start.
 const COPROC_FDS_FROM: Fd = 60;

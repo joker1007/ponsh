@@ -1,7 +1,7 @@
 //! Redirections.
 
 use ponsh_syntax::ast::{Redirect, RedirectFd, RedirectOp, RedirectTarget};
-use ponsh_sys::{Fd, OpenMode};
+use ponsh_sys::{Fd, OpenMode, Sharing};
 
 use crate::shell::{Chunk, Exec, Shell};
 use crate::util::{c_string, describe, int_bytes, lossy, parse_int};
@@ -13,8 +13,18 @@ pub(crate) const FIRST_PRIVATE_FD: Fd = 10;
 #[derive(Debug)]
 pub(crate) struct Saved {
     fd: Fd,
-    /// A copy of what the descriptor referred to, or `None` if it was closed.
-    backup: Option<Fd>,
+    /// A copy of what the descriptor referred to, and whether programs got it, or `None` if
+    /// it was closed.
+    backup: Option<(Fd, Sharing)>,
+}
+
+/// What to do when there is no descriptor left to keep a copy in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backup {
+    /// The redirection fails: it could not be undone.
+    Required,
+    /// The redirection is made for good: it is most likely there to stay.
+    IfPossible,
 }
 
 /// The descriptors the shell keeps for itself where a script cannot see them, such as the
@@ -104,10 +114,31 @@ impl Shell {
         &mut self,
         chunk: &Chunk,
         redirects: &[Redirect],
+        saved: Option<&mut Vec<Saved>>,
+    ) -> Exec<bool> {
+        self.redirect_all(chunk, redirects, saved, Backup::Required)
+    }
+
+    /// Like [`Shell::redirect`], for `exec`: one that cannot be recorded, as no descriptor is
+    /// left, is made all the same.
+    pub(crate) fn redirect_for_exec(
+        &mut self,
+        chunk: &Chunk,
+        redirects: &[Redirect],
+        saved: &mut Vec<Saved>,
+    ) -> Exec<bool> {
+        self.redirect_all(chunk, redirects, Some(saved), Backup::IfPossible)
+    }
+
+    fn redirect_all(
+        &mut self,
+        chunk: &Chunk,
+        redirects: &[Redirect],
         mut saved: Option<&mut Vec<Saved>>,
+        backup: Backup,
     ) -> Exec<bool> {
         for redirect in redirects {
-            if !self.redirect_one(chunk, redirect, saved.as_deref_mut())? {
+            if !self.redirect_one(chunk, redirect, saved.as_deref_mut(), backup)? {
                 self.status = 1;
                 return Ok(false);
             }
@@ -119,8 +150,12 @@ impl Shell {
     pub(crate) fn restore(&mut self, saved: Vec<Saved>) {
         for entry in saved.into_iter().rev() {
             match entry.backup {
-                Some(backup) => {
-                    let _ = ponsh_sys::dup2(self.own_fds.now(backup), entry.fd);
+                Some((backup, sharing)) => {
+                    let from = self.own_fds.now(backup);
+                    let _ = match sharing {
+                        Sharing::Inherited => ponsh_sys::dup2(from, entry.fd),
+                        Sharing::Private => ponsh_sys::dup2_private(from, entry.fd),
+                    };
                     self.own_fds.close(backup);
                 }
                 None => ponsh_sys::close(entry.fd),
@@ -128,10 +163,21 @@ impl Shell {
         }
     }
 
+    /// Leaves the redirections recorded in `saved` in effect for good.
+    pub(crate) fn make_permanent(&mut self, saved: Vec<Saved>) {
+        for entry in saved {
+            // The descriptor is the script's own from here on.
+            self.release_coprocess_fd(entry.fd);
+            if let Some((backup, _)) = entry.backup {
+                self.own_fds.close(backup);
+            }
+        }
+    }
+
     /// Makes `to` refer to what `from` refers to until `saved` is restored. Returns `false`
     /// after reporting an error.
     pub(crate) fn divert(&mut self, saved: &mut Vec<Saved>, from: Fd, to: Fd) -> bool {
-        if !self.save(Some(saved), to) {
+        if !self.save(Some(saved), to, Backup::Required) {
             return false;
         }
         match ponsh_sys::dup2(from, to) {
@@ -191,13 +237,17 @@ impl Shell {
 
     /// Keeps a copy of `fd` so that [`Self::restore`] can put it back. Returns `false`, after
     /// a message, if the copy cannot be made: redirecting anyway would lose `fd` for good.
-    fn save(&mut self, saved: Option<&mut Vec<Saved>>, fd: Fd) -> bool {
+    fn save(&mut self, saved: Option<&mut Vec<Saved>>, fd: Fd, wanted: Backup) -> bool {
         let Some(saved) = saved else {
             return true;
         };
-        let backup = if ponsh_sys::is_open(fd) {
+        let backup = if let Some(sharing) = ponsh_sys::sharing(fd) {
             match self.own_fds.copy(fd, FIRST_PRIVATE_FD) {
-                Ok(copy) => Some(copy),
+                Ok(copy) => Some((copy, sharing)),
+                Err(_) if wanted == Backup::IfPossible => {
+                    self.release_coprocess_fd(fd);
+                    return true;
+                }
                 Err(error) => {
                     self.report(format_args!("{fd}: {}", describe(&error)));
                     return false;
@@ -219,6 +269,7 @@ impl Shell {
         chunk: &Chunk,
         redirect: &Redirect,
         mut saved: Option<&mut Vec<Saved>>,
+        backup: Backup,
     ) -> Exec<bool> {
         let mut op = redirect.op;
         let text = match &redirect.target {
@@ -313,13 +364,9 @@ impl Shell {
             }
             Some(RedirectFd::Variable(name)) => {
                 let name = chunk.word(name);
-                return self.redirect_variable(name, &source);
+                return self.redirect_variable(name, &source, saved, backup);
             }
         };
-        if saved.is_none() {
-            // What stays is the script's own from here on.
-            self.release_coprocess_fd(target);
-        }
         if let Err(error) = self.give_way(target) {
             self.report(format_args!("{target}: {}", describe(&error)));
             if let Source::Opened(fd) = source {
@@ -337,7 +384,7 @@ impl Shell {
                     backup: None,
                 });
             }
-        } else if !self.save(saved.as_deref_mut(), target) {
+        } else if !self.save(saved.as_deref_mut(), target, backup) {
             return Ok(false);
         }
         let done = match source {
@@ -359,7 +406,7 @@ impl Shell {
             return Ok(false);
         }
         if matches!(op, RedirectOp::OutputBoth | RedirectOp::AppendBoth) {
-            if !self.save(saved, ponsh_sys::STDERR) {
+            if !self.save(saved, ponsh_sys::STDERR, backup) {
                 return Ok(false);
             }
             let _ = ponsh_sys::dup2(target, ponsh_sys::STDERR);
@@ -368,8 +415,15 @@ impl Shell {
     }
 
     /// Performs a redirection of the form `{name}>file`: the shell picks the descriptor and
-    /// stores its number in the variable. It stays open after the command.
-    fn redirect_variable(&mut self, name: &str, source: &Source) -> Exec<bool> {
+    /// stores its number in the variable. It stays open after the command. `{name}>&-` closes
+    /// the descriptor, and that is undone like any other.
+    fn redirect_variable(
+        &mut self,
+        name: &str,
+        source: &Source,
+        saved: Option<&mut Vec<Saved>>,
+        backup: Backup,
+    ) -> Exec<bool> {
         let (name, subscript) = match name.split_once('[') {
             Some((name, subscript)) => (name, Some(subscript.trim_end_matches(']'))),
             None => (name, None),
@@ -383,7 +437,9 @@ impl Shell {
                 .and_then(|value| parse_int(&value))
                 .and_then(|fd| Fd::try_from(fd).ok());
             if let Some(fd) = fd {
-                self.release_coprocess_fd(fd);
+                if !self.save(saved, fd, backup) {
+                    return Ok(false);
+                }
                 ponsh_sys::close(fd);
             }
             return Ok(true);

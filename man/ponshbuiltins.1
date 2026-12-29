@@ -441,6 +441,8 @@ Puts a command in the place of the shell.
 \f[B]\-a\f[R] gives it another name, \f[B]\-c\f[R] an empty environment
 and \f[B]\-l\f[R] a name that starts with a dash.
 Without a command, redirections apply to the shell.
+If the command cannot be started, the shell ends, unless it is
+interactive or the option \f[B]execfail\f[R] is on.
 .SS \f[B]exit\f[R]
 .IP
 .EX

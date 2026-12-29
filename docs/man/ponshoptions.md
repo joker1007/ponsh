@@ -135,6 +135,8 @@ alone lists all of them.
 - `autocd`: A command that is the name of a directory changes to it. It works in an
   interactive shell. Off by default.
 - `dotglob`: Patterns match names that start with a dot.
+- `execfail`: An `exec` that fails does not end the shell. An interactive shell never ends
+  there.
 - `expand_aliases`: Aliases are expanded. On in an interactive shell.
 - `extglob`: The patterns with a list in parentheses. See
   [ponshsyntax(1)](ponshsyntax.md).
@@ -155,7 +157,7 @@ whether they are on or off:
 - `array_expand_once`, `assoc_expand_once`, `bash_source_fullpath`, `cdable_vars`,
   `cdspell`, `checkhash`, `checkjobs`, `checkwinsize`, `cmdhist`, `compat31`,
   `compat32`, `compat40`, `compat41`, `compat42`, `compat43`, `compat44`,
-  `complete_fullquote`, `direxpand`, `dirspell`, `execfail`, `extdebug`, `extquote`,
+  `complete_fullquote`, `direxpand`, `dirspell`, `extdebug`, `extquote`,
   `force_fignore`, `globasciiranges`, `globskipdots`, `gnu_errfmt`, `histappend`,
   `histreedit`, `histverify`, `hostcomplete`, `huponexit`, `interactive_comments`,
   `lithist`, `localvar_inherit`, `localvar_unset`, `login_shell`, `mailwarn`,

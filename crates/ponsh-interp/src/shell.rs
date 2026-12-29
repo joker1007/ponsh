@@ -123,6 +123,7 @@ pub(crate) struct Shopts {
     pub(crate) expand_aliases: bool,
     pub(crate) lastpipe: bool,
     pub(crate) inherit_errexit: bool,
+    pub(crate) execfail: bool,
 }
 
 /// The key of an array element.

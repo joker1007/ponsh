@@ -326,3 +326,108 @@ between in
 1 2
 m
 ## END
+
+#### exec that fails ends a shell that nobody types to
+"$BASH" -c 'exec nosuch; echo unreached' 2>/dev/null; echo $?
+"$BASH" -c 'command exec ./nosuch || echo unreached' 2>/dev/null; echo $?
+"$BASH" -c 'trap "echo bye" EXIT; exec nosuch; echo unreached' 2>/dev/null; echo $?
+## STDOUT:
+127
+127
+bye
+127
+## END
+
+#### exec that fails leaves an interactive shell and one with execfail as they were
+try='export V=1; exec nosuch; echo $?; exec -c ./nosuch; echo $?; env | grep ^V=
+exec nosuch 3>out; { echo x >&3; } 2>/dev/null || echo closed
+f() { exec nosuch; echo "in $?"; }; f; exec nosuch || echo or
+(exec nosuch; echo unreached); echo "sub $?"; echo "[$(exec nosuch; echo unreached)]"'
+"$BASH" --norc -ic "$try" 2>/dev/null; "$BASH" -c "shopt -s execfail; $try" 2>/dev/null
+## STDOUT:
+127
+127
+V=1
+closed
+in 127
+or
+sub 127
+[]
+127
+127
+V=1
+closed
+in 127
+or
+sub 127
+[]
+## END
+
+#### an interpreter that is missing is not a missing program
+printf '#!/nonexistent\n' > script; chmod +x script
+./script 2>/dev/null; echo $?; (exec ./script) 2>/dev/null; echo $?
+## STDOUT:
+126
+126
+## END
+
+#### the redirections of exec stay when all of them could be made
+exec 3>one 4>/nonexistent/x; { echo a >&3; } 2>/dev/null || echo closed
+command exec 3>two; echo b >&3; cat two
+f() { exec 3>three; }; f; echo c >&3; cat three
+exec 3>&-; { echo d >&3; } 2>/dev/null || echo closed
+## STDOUT:
+closed
+b
+c
+closed
+## END
+
+#### exec reads its options one by one
+(exec -azed sh -c 'echo $0'); (exec -la zed sh -c 'echo $0'); (exec -c -- /bin/sh -c 'echo "[$HOME]"')
+exec -z 2>/dev/null; echo $?; exec -a 2>/dev/null; echo $?
+## STDOUT:
+zed
+-zed
+[]
+2
+2
+## END
+
+#### redirections that stay need no spare descriptor
+(ulimit -n 12; exec 3>a 4>b 5>c; echo $?; exec 3>d 4>e 5>f; echo $?; echo q >&5; cat f)
+(exec 3>g; ulimit -n 10; exec 3>&-; echo $?)
+## STDOUT:
+0
+0
+q
+0
+## END
+
+#### closing the descriptor that a variable names is undone
+exec 5>out; v=5; true {v}>&-; echo a >&5; echo $?; cat out
+shopt -s execfail; exec nosuch {v}>&- 2>/dev/null; echo b >&5; echo $?; exec {v}>&-; { echo c >&5; } 2>/dev/null || echo closed
+## STDOUT:
+0
+a
+0
+closed
+## END
+
+#### a pipe to a coprocess stays the shell's own after a redirection is undone
+shopt -s execfail; coproc cat; fd=${COPROC[1]}
+eval "exec nosuch $fd>&-" 2>/dev/null
+sh -c "[ -e /proc/self/fd/$fd ]" || echo private
+echo hi >&$fd; read -r line <&${COPROC[0]}; echo "$line"
+## STDOUT:
+private
+hi
+## END
+
+#### a program whose loader is missing is not found
+sed 's,ld-linux,ld-nosuch,' "$(command -v true)" > prog; chmod +x prog
+grep -q ld-nosuch prog || { echo 127; exit; }
+./prog 2>/dev/null; echo $?
+## STDOUT:
+127
+## END

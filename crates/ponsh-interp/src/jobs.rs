@@ -559,16 +559,25 @@ impl Shell {
         for signal in SHELL_SIGNALS {
             self.reset_signal(signal);
         }
+        self.lead_terminal();
         if let Some(terminal) = self.terminal {
-            let found = ponsh_sys::process_group();
-            if found != ponsh_sys::pid() && ponsh_sys::set_process_group(0, 0).is_ok() {
-                self.original_group = Some(found);
-            }
-            self.group = ponsh_sys::process_group();
-            let _ = ponsh_sys::set_foreground_group(terminal, self.group);
             self.modes = ponsh_sys::terminal_modes(terminal).ok();
             self.options.monitor = true;
         }
+    }
+
+    /// Gives the shell a process group of its own and that group the terminal, until
+    /// [`Shell::leave_interactive`].
+    pub(crate) fn lead_terminal(&mut self) {
+        let Some(terminal) = self.terminal else {
+            return;
+        };
+        let found = ponsh_sys::process_group();
+        if found != ponsh_sys::pid() && ponsh_sys::set_process_group(0, 0).is_ok() {
+            self.original_group = Some(found);
+        }
+        self.group = ponsh_sys::process_group();
+        let _ = ponsh_sys::set_foreground_group(terminal, self.group);
     }
 
     /// Waits until the shell is in the foreground of its terminal: one that was started or

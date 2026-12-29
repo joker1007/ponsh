@@ -1513,6 +1513,50 @@ fn a_shell_for_one_command_gives_the_terminal_back() {
 }
 
 #[test]
+fn an_exec_that_fails_leaves_the_shell_and_its_terminal_usable() {
+    let home = home();
+    std::fs::write(home.path().join("text"), "no program").expect("the home can be written");
+    // The shell is not the first of its group, so it had to make one of its own.
+    let script = format!("PS1='{PROMPT}' ponsh --norc -i; echo ended; read x; echo \"got $x\"");
+    let mut terminal = Terminal::start_script(home.path(), &script);
+    terminal.expect(PROMPT);
+    for (command, status) in [("nosuch", 127), ("./nosuch", 127), ("./text", 126)] {
+        terminal.send(&format!("exec {command}\r"));
+        terminal.expect(PROMPT);
+        terminal.run("echo status:$?", &format!("status:{status}"));
+    }
+    // The keys still reach a program, and not the shell.
+    terminal.send("echo begun:$((1)); sleep 30\r");
+    terminal.expect("begun:1\r\n");
+    std::thread::sleep(Duration::from_millis(200));
+    terminal.send(CTRL_Z);
+    terminal.expect("Stopped");
+    terminal.expect(PROMPT);
+    terminal.send("fg\r");
+    std::thread::sleep(Duration::from_millis(200));
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    terminal.run("echo status:$?", "status:130");
+    terminal.send("exit\r");
+    terminal.expect("ended\r\n");
+    terminal.send("line\r");
+    terminal.expect("got line\r\n");
+}
+
+#[test]
+fn a_trap_for_the_signal_of_the_background_does_not_hang_the_shell() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("trap 'echo caught' TTOU\r");
+    terminal.expect(PROMPT);
+    for command in ["/bin/true", "exec ./nosuch"] {
+        terminal.send(&format!("{command}\r"));
+        terminal.expect(PROMPT);
+    }
+    terminal.run("echo still:$((1))", "still:1");
+}
+
+#[test]
 fn the_interrupt_key_ends_all_that_a_shell_for_one_command_runs() {
     let home = home();
     for endless in [

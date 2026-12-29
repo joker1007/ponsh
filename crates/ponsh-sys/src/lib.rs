@@ -444,6 +444,17 @@ pub fn dup2(from: Fd, to: Fd) -> io::Result<()> {
     retry(|| check(unsafe { libc::dup2(from, to) })).map(drop)
 }
 
+/// Makes `to` a copy of `from` that is closed when the process executes another program.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `EBADF` when `from` is not open, and `EINVAL` when
+/// both are the same.
+pub fn dup2_private(from: Fd, to: Fd) -> io::Result<()> {
+    // SAFETY: dup3 takes three integers and no pointers.
+    retry(|| check(unsafe { libc::dup3(from, to, libc::O_CLOEXEC) })).map(drop)
+}
+
 /// Copies `fd` to the lowest free descriptor that is at least `min`.
 ///
 /// The copy is closed when the process executes another program. The shell keeps the
@@ -507,6 +518,26 @@ pub fn close(fd: Fd) {
 pub fn is_open(fd: Fd) -> bool {
     // SAFETY: fcntl with F_GETFD takes no further argument.
     unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
+}
+
+/// Whether a program that the process executes gets a descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sharing {
+    /// It stays open.
+    Inherited,
+    /// It is closed.
+    Private,
+}
+
+/// Whether a program gets `fd`, or `None` if it is not open.
+#[must_use]
+pub fn sharing(fd: Fd) -> Option<Sharing> {
+    // SAFETY: fcntl with F_GETFD takes no further argument.
+    match unsafe { libc::fcntl(fd, libc::F_GETFD) } {
+        -1 => None,
+        flags if flags & libc::FD_CLOEXEC == 0 => Some(Sharing::Inherited),
+        _ => Some(Sharing::Private),
+    }
 }
 
 /// Opens the file at `path`.
@@ -1355,7 +1386,18 @@ pub fn foreground_group(fd: Fd) -> io::Result<Pid> {
 /// Returns the system's error, such as `ENOTTY` or `EPERM`.
 pub fn set_foreground_group(fd: Fd, group: Pid) -> io::Result<()> {
     // SAFETY: tcsetpgrp has no memory-safety preconditions.
-    retry(|| check(unsafe { libc::tcsetpgrp(fd, group) })).map(|_| ())
+    let set = || check(unsafe { libc::tcsetpgrp(fd, group) }).map(drop);
+    match set() {
+        Err(_) => {
+            // A caller in the background that catches `SIGTTOU` is refused at every try,
+            // or interrupted, unless the signal is blocked.
+            let mask = block_signals();
+            let done = set();
+            restore_signals(&mask);
+            done
+        }
+        Ok(()) => Ok(()),
+    }
 }
 
 /// Sends `signal` to every process of the group `group`.

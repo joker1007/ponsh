@@ -255,7 +255,6 @@ pub(crate) const OTHER_SHOPTS: &[(&str, bool)] = &[
     ("complete_fullquote", true),
     ("direxpand", false),
     ("dirspell", false),
-    ("execfail", false),
     ("extdebug", false),
     ("extquote", true),
     ("force_fignore", true),
@@ -524,6 +523,7 @@ impl Shell {
             ("expand_aliases", options.expand_aliases),
             ("lastpipe", options.lastpipe),
             ("inherit_errexit", options.inherit_errexit),
+            ("execfail", options.execfail),
         ];
         let others = self.other_shopts.iter().map(|(name, on)| (*name, *on));
         let on = acting.into_iter().chain(others).filter(|(_, on)| *on);
@@ -558,6 +558,7 @@ impl Shell {
             "expand_aliases" => &mut options.expand_aliases,
             "lastpipe" => &mut options.lastpipe,
             "inherit_errexit" => &mut options.inherit_errexit,
+            "execfail" => &mut options.execfail,
             _ => return self.other_shopts.get_mut(name),
         })
     }
@@ -605,6 +606,7 @@ const SHOPT_OPTIONS: &[&str] = &[
     "failglob",
     "globstar",
     "inherit_errexit",
+    "execfail",
     "lastpipe",
     "nocaseglob",
     "nocasematch",
@@ -1531,53 +1533,98 @@ fn let_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     Ok(i32::from(last == 0))
 }
 
+/// Whether `args` call `exec`, by itself or through `command`.
+pub(crate) fn is_exec(args: &[Bytes]) -> bool {
+    let mut words = args.iter().map(Vec::as_slice);
+    let through = words.find(|word| !matches!(*word, b"command" | b"-p" | b"--"));
+    through == Some(b"exec")
+}
+
+/// `exec`: puts a program in the place of the shell. The status is 0 only if none is named,
+/// which is how the caller knows that the redirections are there to stay.
 fn exec(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
-    let mut words = operands(args);
+    let mut words = &args[1..];
     let mut zeroth = None;
     let (mut bare, mut login) = (false, false);
     while let [flag, rest @ ..] = words {
-        match flag.as_slice() {
-            b"-a" => {
-                zeroth = rest.first();
-                words = rest.get(1..).unwrap_or_default();
-                continue;
-            }
-            b"-c" => bare = true,
-            b"-l" => login = true,
-            b"-cl" | b"-lc" => (bare, login) = (true, true),
-            _ => break,
+        if flag == b"--" {
+            words = rest;
+            break;
+        }
+        let [b'-', letters @ ..] = flag.as_slice() else {
+            break;
+        };
+        if letters.is_empty() {
+            break;
         }
         words = rest;
+        for (at, letter) in letters.iter().enumerate() {
+            match letter {
+                b'c' => bare = true,
+                b'l' => login = true,
+                b'a' => {
+                    // The name is the rest of the word, or the next one.
+                    let attached = &letters[at + 1..];
+                    zeroth = if attached.is_empty() {
+                        let Some((name, rest)) = words.split_first() else {
+                            return usage(shell, args, "-a: option requires an argument");
+                        };
+                        words = rest;
+                        Some(name.clone())
+                    } else {
+                        Some(attached.to_vec())
+                    };
+                    break;
+                }
+                _ => {
+                    let message = format!("-{}: invalid option", char::from(*letter));
+                    return usage(shell, args, &message);
+                }
+            }
+        }
     }
     let Some(name) = words.first() else {
         return Ok(0);
     };
     let Some(path) = shell.find_command(name) else {
         shell.report(format_args!("exec: {}: not found", lossy(name)));
-        shell.status = 127;
-        return Err(Flow::Exit);
+        return exec_failed(shell, 127);
     };
+    let mut renamed = words.to_vec();
+    if let Some(zeroth) = zeroth {
+        renamed[0] = zeroth;
+    }
+    if login {
+        // The dash is how a program is told that it is a login shell.
+        renamed[0].insert(0, b'-');
+    }
     // The program is no shell: the keys that the shell holds out against are its own.
     // Whoever started the shell gets the terminal back when the program ends.
     if shell.interactive {
         shell.leave_interactive();
         shell.release_signals(crate::jobs::Group::Own);
     }
-    if bare {
-        // The program starts with nothing in its environment.
-        shell.vars.unexport_all();
-        shell.exported_functions.clear();
+    let status = if bare {
+        shell.exec_with(&path, &renamed, &ponsh_sys::Strings::new())
+    } else {
+        shell.exec_program(&path, &renamed)
+    };
+    if shell.interactive {
+        shell.hold_signals(crate::jobs::Group::Own);
+        if !shell.subshell {
+            shell.lead_terminal();
+        }
     }
-    let mut renamed = words.to_vec();
-    if let Some(zeroth) = zeroth {
-        renamed[0].clone_from(zeroth);
+    exec_failed(shell, status)
+}
+
+/// What comes of an `exec` whose program did not start: it ends the shell, but not one that
+/// somebody types to or that has `execfail` on. A subshell always ends.
+fn exec_failed(shell: &mut Shell, status: i32) -> Exec<i32> {
+    if !shell.subshell && (shell.interactive || shell.shopts.execfail) {
+        return Ok(status);
     }
-    if login {
-        // The dash is how a program is told that it is a login shell.
-        renamed[0].insert(0, b'-');
-    }
-    shell.status = shell.exec_program(&path, &renamed);
-    shell.hold_signals(crate::jobs::Group::Own);
+    shell.status = status;
     Err(Flow::Exit)
 }
 

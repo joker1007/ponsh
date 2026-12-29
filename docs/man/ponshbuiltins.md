@@ -408,7 +408,8 @@ exec [-c] [-l] [-a name] [command [argument ...]]
 
 Puts a command in the place of the shell. `-a` gives it another name, `-c` an empty
 environment and `-l` a name that starts with a dash. Without a command, redirections
-apply to the shell.
+apply to the shell. If the command cannot be started, the shell ends, unless it is
+interactive or the option `execfail` is on.
 
 ## `exit`
 
