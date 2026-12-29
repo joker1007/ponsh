@@ -131,3 +131,44 @@ e
 e
 q
 ## END
+
+#### a trap names the line and the command that failed
+set -E
+trap 'echo "$LINENO $BASH_COMMAND"' ERR
+
+false
+f() {
+  [[ a = b ]]
+  true
+}
+f
+true |
+  false
+x=$(exit 3)
+trap 'echo a $LINENO
+echo b $LINENO' ERR
+false
+## STDOUT:
+4 false
+6 [[ a = b ]]
+11 false
+12 x=$(exit 3)
+a 15
+b 16
+## END
+## status: 1
+
+#### the lines of eval are numbered from its own
+eval 'echo $LINENO
+echo $LINENO'
+eval 'f() {
+  echo $LINENO
+}'
+f; eval 'eval "echo \$LINENO"'; x=$(eval 'echo $LINENO'); echo "$x"
+## STDOUT:
+1
+2
+4
+6
+6
+## END

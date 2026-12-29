@@ -39,6 +39,17 @@ pub(crate) enum Flow {
     TooDeep,
 }
 
+/// What a simple command turned out to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ran {
+    /// A command by itself.
+    Command,
+    /// An alias, whose commands ran in its place.
+    Alias,
+    /// An alias that stands for no command at all.
+    EmptyAlias,
+}
+
 /// The result of running something: `Ok` when execution goes on with what follows.
 pub(crate) type Exec<T = ()> = Result<T, Flow>;
 
@@ -50,6 +61,20 @@ pub(crate) struct Chunk {
     /// The source. It need not be text: only what the grammar gives a meaning to is ASCII.
     pub(crate) source: Rc<[u8]>,
     pub(crate) heredocs: Rc<[HereDoc]>,
+    /// How many lines come before its first one, for `LINENO`.
+    pub(crate) lines_before: i64,
+}
+
+/// Where in which text the command being run is.
+#[derive(Debug, Clone)]
+pub(crate) struct Position {
+    pub(crate) source: Rc<[u8]>,
+    pub(crate) offset: u32,
+    /// Where the command ends.
+    pub(crate) end: u32,
+    /// How many lines come before the first one of the text: the text of `eval`, of an alias
+    /// or of a trap is numbered from the line where it runs.
+    pub(crate) lines_before: i64,
 }
 
 impl Chunk {
@@ -90,6 +115,11 @@ pub(crate) struct Coprocess {
 pub(crate) struct Options {
     pub(crate) allexport: bool,
     pub(crate) errexit: bool,
+    /// Functions and subshells take over the trap for `ERR`.
+    pub(crate) errtrace: bool,
+    /// Functions, files that `.` reads and subshells take over the traps for `DEBUG` and
+    /// `RETURN`.
+    pub(crate) functrace: bool,
     /// References to the history are expanded in the lines that are typed.
     pub(crate) histexpand: bool,
     /// The lines that are typed go into the history.
@@ -145,8 +175,8 @@ pub struct Shell {
     pub(crate) aliases: BTreeMap<Bytes, Bytes>,
     /// The commands of aliases that are being run.
     pub(crate) expanding: Vec<crate::exec::AliasExpansion>,
-    /// Whether the last command was an alias that stands for no command at all.
-    pub(crate) empty_alias: bool,
+    /// What the last simple command was.
+    pub(crate) ran: Ran,
     /// `$1` and up.
     pub(crate) positional: Vec<Bytes>,
     /// Whether `set` gave them anew, outside functions, in the file that `.` reads.
@@ -187,8 +217,6 @@ pub struct Shell {
     pub(crate) debug_armed: bool,
     /// The command a trap interrupted, for `BASH_COMMAND` while the trap runs.
     pub(crate) trap_command: Option<Bytes>,
-    /// Where the simple command being run ends in its source.
-    pub(crate) command_end: u32,
     /// The lines the running functions were called from, innermost last.
     pub(crate) call_lines: Vec<i64>,
     /// How many subshells deep this process is.
@@ -267,8 +295,8 @@ pub struct Shell {
     pub(crate) startup_file: Option<Bytes>,
     /// Descriptors of process substitutions, to close when the command has run.
     pub(crate) process_fds: Vec<ponsh_sys::Fd>,
-    /// The source and offset of the command being run, for `LINENO`.
-    pub(crate) position: Option<(Rc<[u8]>, u32)>,
+    /// The command being run, for `LINENO`.
+    pub(crate) position: Option<Position>,
     ifs: Rc<Ifs>,
     ifs_stamp: u64,
     started: Instant,
@@ -305,7 +333,7 @@ impl Shell {
             functions: FastMap::default(),
             aliases: BTreeMap::new(),
             expanding: Vec::new(),
-            empty_alias: false,
+            ran: Ran::Command,
             positional: args,
             positional_set: false,
             status_before_return: 0,
@@ -326,7 +354,6 @@ impl Shell {
             parent_traps: None,
             debug_armed: false,
             trap_command: None,
-            command_end: 0,
             call_lines: Vec::new(),
             subshell_depth: 0,
             no_errexit: 0,
@@ -576,30 +603,29 @@ impl Shell {
     }
 
     /// The text of the simple command being run, or of the one a trap interrupted.
-    fn current_command(&self) -> Bytes {
+    pub(crate) fn current_command(&self) -> Bytes {
         if let Some(command) = &self.trap_command {
             return command.clone();
         }
-        let Some((source, start)) = &self.position else {
+        let Some(position) = &self.position else {
             return Bytes::new();
         };
-        let text = source.get(*start as usize..self.command_end as usize);
+        let command = position.offset as usize..position.end as usize;
+        let text = position.source.get(command);
         text.unwrap_or_default().to_vec()
     }
 
     pub(crate) fn line_number(&self) -> i64 {
-        let Some((source, offset)) = &self.position else {
+        let Some(position) = &self.position else {
             return 0;
         };
-        let before = &source[..(*offset as usize).min(source.len())];
+        let source = &position.source;
+        let before = &source[..(position.offset as usize).min(source.len())];
         // One line more than there are line breaks before the position.
         let lines = before.split(|&byte| byte == b'\n').count();
-        // What an alias stands for is read on the line the alias is on.
-        let alias = self.expanding.last();
-        let before = alias.map_or(0, |alias| alias.lines_before(source));
         i64::try_from(lines)
             .unwrap_or(i64::MAX)
-            .saturating_add(before)
+            .saturating_add(position.lines_before)
     }
 
     /// The elements of `name` in order: the values of an array, or the one value of a scalar.
@@ -887,7 +913,6 @@ impl Shell {
         Ok(())
     }
 
-    /// The flags of `$-`.
     /// The status the shell exits with when an expansion fails for want of a value. As in
     /// bash, it differs for a command string.
     pub(crate) fn unbound_status(&self) -> i32 {
@@ -898,6 +923,7 @@ impl Shell {
         }
     }
 
+    /// The flags of `$-`.
     pub(crate) fn option_flags(&self) -> Bytes {
         let options = &self.options;
         let flags = [
@@ -912,7 +938,9 @@ impl Shell {
             (options.xtrace, b'x'),
             (true, b'B'),
             (options.noclobber, b'C'),
+            (options.errtrace, b'E'),
             (options.histexpand, b'H'),
+            (options.functrace, b'T'),
             (self.command_string, b'c'),
         ];
         flags

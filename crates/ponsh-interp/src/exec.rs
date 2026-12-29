@@ -22,7 +22,7 @@ use crate::builtins;
 use crate::capture::Started;
 use crate::jobs::{Ground, Launch, wait_for};
 use crate::redirect::FIRST_PRIVATE_FD;
-use crate::shell::{Chunk, Exec, Flow, Function, Shell};
+use crate::shell::{Chunk, Exec, Flow, Function, Position, Ran, Shell};
 use crate::util::{Bytes, c_string, describe, lossy, parse_int};
 use crate::vars::{Value, Var};
 
@@ -60,19 +60,6 @@ pub(crate) struct AliasExpansion {
     ranges: Vec<std::ops::Range<usize>>,
     /// The aliases that were replaced, with those that led to them.
     names: Vec<Bytes>,
-    /// The line the command is on.
-    line: i64,
-}
-
-impl AliasExpansion {
-    /// How many lines come before the first line of `source`, if it is this command.
-    pub(crate) fn lines_before(&self, source: &[u8]) -> i64 {
-        if self.text == source {
-            self.line - 1
-        } else {
-            0
-        }
-    }
 }
 
 /// What a text of commands is to the shell, which says how far an error in one of its lines
@@ -102,6 +89,7 @@ impl Shell {
                 let chunk = Chunk {
                     source: Rc::from(source),
                     heredocs: Rc::from(std::mem::take(&mut script.heredocs)),
+                    lines_before: 0,
                 };
                 Some((chunk, script))
             }
@@ -118,13 +106,24 @@ impl Shell {
     ///
     /// How far an error reaches that abandons a command line is a matter of `extent`.
     pub(crate) fn run_lines(&mut self, source: &[u8], extent: Extent) -> Exec {
-        self.run_any_lines(source, extent).map(|_| ())
+        self.run_any_lines(source, extent, 0).map(|_| ())
     }
 
     /// Does what [`Shell::run_lines`] does, and returns whether there was anything to run.
-    pub(crate) fn run_any_lines(&mut self, source: &[u8], extent: Extent) -> Exec<bool> {
+    /// Before the first line of `source` there are `lines_before` for `LINENO`.
+    pub(crate) fn run_any_lines(
+        &mut self,
+        source: &[u8],
+        extent: Extent,
+        lines_before: i64,
+    ) -> Exec<bool> {
         let source: Rc<[u8]> = Rc::from(source);
-        let saved = self.position.replace((Rc::clone(&source), 0));
+        let saved = self.position.replace(Position {
+            source: Rc::clone(&source),
+            offset: 0,
+            end: 0,
+            lines_before,
+        });
         let mut offset = 0;
         let mut any = false;
         let mut result = Ok(());
@@ -134,16 +133,17 @@ impl Shell {
                     self.show_input(&source, offset..next);
                     offset = next;
                     let items = script.items.len();
-                    self.empty_alias = false;
+                    self.ran = Ran::Command;
                     if self.options.noexec {
                         continue;
                     }
                     let chunk = Chunk {
                         source: Rc::clone(&source),
                         heredocs: Rc::from(std::mem::take(&mut script.heredocs)),
+                        lines_before,
                     };
                     let ran = self.run_list(&chunk, &script.items);
-                    any |= items > 1 || (items == 1 && !self.empty_alias);
+                    any |= items > 1 || (items == 1 && self.ran != Ran::EmptyAlias);
                     match ran {
                         Ok(()) => {}
                         Err(Flow::Abort | Flow::TooDeep) if extent == Extent::TopLevel => {}
@@ -197,9 +197,11 @@ impl Shell {
     }
 
     /// Runs `source` as the work of a builtin, for `eval` and `.`. Its commands see the
-    /// status of the command before the builtin; without any commands the status is 0.
+    /// status of the command before the builtin; without any commands the status is 0. Its
+    /// lines are numbered from that of the builtin.
     pub(crate) fn run_as_builtin(&mut self, source: &[u8]) -> Exec {
-        if !self.run_any_lines(source, Extent::Nested)? {
+        let lines_before = self.line_number() - 1;
+        if !self.run_any_lines(source, Extent::Nested, lines_before)? {
             self.status = 0;
         }
         Ok(())
@@ -242,26 +244,15 @@ impl Shell {
         self.status & 0xff
     }
 
-    /// Runs the `ERR` trap, if one is set, for a command that has just failed.
-    fn run_err_trap(&mut self) -> Exec {
-        // Functions do not inherit the trap: a failure inside one counts once, when the
-        // call itself has failed.
-        if self.trap_running || !self.call_stack.is_empty() {
-            return Ok(());
-        }
-        let Some(command) = self.traps.get("ERR").cloned() else {
-            return Ok(());
-        };
-        self.run_trap_command(&command)
-    }
-
-    /// Runs the command of a trap. The status is afterwards what it was before, and
-    /// `BASH_COMMAND` is meanwhile the command the trap came in front of or after.
-    fn run_trap_command(&mut self, command: &[u8]) -> Exec {
+    /// Runs the command of a trap that comes in front of or after `interrupted`, which
+    /// `BASH_COMMAND` is meanwhile. The status is afterwards what it was before.
+    fn run_trap_command(&mut self, command: &[u8], interrupted: Bytes) -> Exec {
         let status = self.status;
-        self.trap_command = Some(self.lookup("BASH_COMMAND").unwrap_or_default().into_owned());
+        let lines_before = self.line_number() - 1;
+        self.trap_command = Some(interrupted);
         self.trap_running = true;
-        let result = self.run_text(command);
+        let result = self.run_any_lines(command, Extent::Nested, lines_before);
+        let result = result.map(|_| ());
         self.trap_running = false;
         self.trap_command = None;
         if result.is_ok() {
@@ -276,7 +267,10 @@ impl Shell {
             return Ok(());
         }
         match self.traps.get(name).cloned() {
-            Some(command) => self.run_trap_command(&command),
+            Some(command) => {
+                let interrupted = self.current_command();
+                self.run_trap_command(&command, interrupted)
+            }
             None => Ok(()),
         }
     }
@@ -340,11 +334,17 @@ impl Shell {
         // The jobs can still be listed and signalled, though no longer waited for.
         self.finished.clear();
         self.unreaped = 0;
-        // Traps are not inherited, except that ignored signals stay ignored.
+        // Traps are not inherited, except that ignored signals stay ignored, and those for
+        // what commands do where an option asks for it.
+        let (errtrace, functrace) = (self.options.errtrace, self.options.functrace);
         let caught: Vec<String> = self
             .traps
             .iter()
-            .filter(|(_, command)| !command.is_empty())
+            .filter(|(name, command)| match name.as_str() {
+                "ERR" => !errtrace,
+                "DEBUG" | "RETURN" => !functrace,
+                _ => !command.is_empty(),
+            })
             .map(|(name, _)| name.clone())
             .collect();
         for name in caught {
@@ -354,6 +354,7 @@ impl Shell {
             }
         }
         self.traps_armed = false;
+        self.debug_armed = self.traps.contains_key("DEBUG");
     }
 
     /// Ends a subshell with the status of what it ran.
@@ -392,7 +393,11 @@ impl Shell {
                 }
                 let lone = list.rest.is_empty() && is_plain(&list.first);
                 self.replace_next = lone;
-                let result = self.run_and_or(chunk, list);
+                let result = if lone {
+                    self.run_command(chunk, &list.first.first)
+                } else {
+                    self.run_and_or(chunk, list)
+                };
                 self.leave_subshell(result)
             }
             Fork::Parent(_) => {
@@ -499,7 +504,9 @@ impl Shell {
             self.status = i32::from(self.status == 0);
             return Ok(());
         }
-        if pipeline.rest.is_empty() && passes_status_on(&pipeline.first.kind) {
+        let first = &pipeline.first.kind;
+        let from_alias = matches!(first, CommandKind::Simple(_)) && self.ran != Ran::Command;
+        if pipeline.rest.is_empty() && (from_alias || passes_status_on(first)) {
             return Ok(());
         }
         self.heed_failure()
@@ -509,7 +516,7 @@ impl Shell {
     /// `ERR` trap, and ends the shell under `set -e`.
     fn heed_failure(&mut self) -> Exec {
         if self.status != 0 && self.no_errexit == 0 {
-            self.run_err_trap()?;
+            self.run_trap("ERR")?;
             if self.options.errexit {
                 return Err(Flow::Exit);
             }
@@ -610,6 +617,10 @@ impl Shell {
         }
         let statuses = self.wait_launch(launch, || pipeline_text(chunk, pipeline))?;
         self.set_pipe_status(statuses);
+        // The status is that of the last one.
+        if let Some((_, last)) = pipeline.rest.last() {
+            self.locate(last);
+        }
         Ok(())
     }
 
@@ -834,6 +845,7 @@ impl Shell {
             CommandKind::Simple(simple) => self.run_simple(chunk, command, simple),
             CommandKind::BraceGroup(list) => self.run_list(chunk, list),
             CommandKind::Subshell(list) => {
+                self.locate(command);
                 let mut launch = self.launch(Ground::Fore);
                 match self.fork_in(&mut launch)? {
                     Fork::Child => {
@@ -952,11 +964,13 @@ impl Shell {
                 Ok(())
             }
             CommandKind::Cond(expression) => {
+                self.locate(command);
                 let holds = self.eval_cond(chunk, expression)?;
                 self.status = i32::from(!holds);
                 Ok(())
             }
             CommandKind::Arith(expression) => {
+                self.locate(command);
                 let value = self.expand_arith(chunk, expression)?;
                 self.status = i32::from(value == 0);
                 Ok(())
@@ -1095,11 +1109,16 @@ impl Shell {
         let _ = ponsh_sys::write_all(ponsh_sys::STDERR, &line);
     }
 
-    fn run_simple(&mut self, chunk: &Chunk, command: &Command, simple: &SimpleCommand) -> Exec {
+    /// Makes `command` the one that `LINENO` and `BASH_COMMAND` are about.
+    fn locate(&mut self, command: &Command) {
         if let Some(position) = &mut self.position {
-            position.1 = command.span.start;
+            position.offset = command.span.start;
+            position.end = command.span.end;
         }
-        self.command_end = command.span.end;
+    }
+
+    fn run_simple(&mut self, chunk: &Chunk, command: &Command, simple: &SimpleCommand) -> Exec {
+        self.locate(command);
         if self.debug_armed {
             self.run_trap("DEBUG")?;
         }
@@ -1112,19 +1131,23 @@ impl Shell {
         };
         if self.shopts.expand_aliases
             && !self.aliases.is_empty()
-            && let Some(mut expansion) = self.aliased(chunk, command, simple)
+            && let Some(expansion) = self.aliased(chunk, command, simple)
         {
-            expansion.line = self.line_number();
-            // The commands of an alias are read in its place.
+            // The commands of an alias are read in its place, on the line it is on.
+            let lines_before = self.line_number() - 1;
             let source = expansion.text.clone();
             self.expanding.push(expansion);
-            let result = self.run_any_lines(&source, Extent::Alias);
+            let result = self.run_any_lines(&source, Extent::Alias, lines_before);
             self.expanding.pop();
-            self.empty_alias = result == Ok(false);
+            self.ran = if result == Ok(false) {
+                Ran::EmptyAlias
+            } else {
+                Ran::Alias
+            };
             return result.map(|_| ());
         }
         let result = self.run_simple_inner(chunk, command, simple, spawn);
-        self.empty_alias = false;
+        self.ran = Ran::Command;
         result
     }
 
@@ -1560,6 +1583,35 @@ impl Shell {
         126
     }
 
+    /// Takes away the traps that a function does not take over from its caller, for
+    /// [`Shell::show_traps`] to put back.
+    fn hide_traps(&mut self) -> Vec<(&'static str, Bytes)> {
+        if self.traps.is_empty() {
+            return Vec::new();
+        }
+        let (errtrace, functrace) = (self.options.errtrace, self.options.functrace);
+        let names = [
+            ("ERR", errtrace),
+            ("DEBUG", functrace),
+            ("RETURN", functrace),
+        ];
+        let hidden = names.into_iter().filter(|(_, stays)| !stays);
+        let hidden = hidden
+            .filter_map(|(name, _)| Some((name, self.traps.remove(name)?)))
+            .collect();
+        self.debug_armed = self.traps.contains_key("DEBUG");
+        hidden
+    }
+
+    /// Puts back the traps that [`Shell::hide_traps`] took away, but for those that were set
+    /// anew in the meantime.
+    fn show_traps(&mut self, hidden: Vec<(&'static str, Bytes)>) {
+        for (name, command) in hidden {
+            self.traps.entry(name.to_owned()).or_insert(command);
+        }
+        self.debug_armed = self.traps.contains_key("DEBUG");
+    }
+
     /// Calls `function` with `args` as its positional parameters.
     pub(crate) fn call_function(&mut self, function: &Rc<Function>, args: Vec<Bytes>) -> Exec {
         if self.call_stack.len() >= MAX_CALL_DEPTH {
@@ -1573,29 +1625,31 @@ impl Shell {
         let args = std::mem::replace(&mut self.positional, args);
         let loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         self.call_lines.push(self.line_number());
-        // A function starts without the trap for its return, and one it sets stays.
-        let return_trap = self.traps.remove("RETURN");
-        // Nor does it take over the trap for every command, unless it sets one itself.
-        let debug_trap = self.traps.remove("DEBUG");
-        self.debug_armed = false;
-        let position = self
-            .position
-            .replace((Rc::clone(&function.chunk.source), function.body.span.start));
+        let hidden = self.hide_traps();
+        let debug = self.debug_armed.then(|| self.current_command());
+        let position = self.position.replace(Position {
+            source: Rc::clone(&function.chunk.source),
+            offset: function.body.span.start,
+            end: function.body.span.start,
+            lines_before: function.chunk.lines_before,
+        });
         self.vars.push_scope();
         self.local_options.push(None);
         self.call_stack.push(Rc::clone(function));
-        let mut result = self.run_command(&function.chunk, &function.body);
+        // The trap runs for the call and once more in the function.
+        let entered = match (debug, self.traps.get("DEBUG").cloned()) {
+            (Some(call), Some(trap)) if !self.trap_running => self.run_trap_command(&trap, call),
+            _ => Ok(()),
+        };
+        let mut result = entered.and_then(|()| self.run_command(&function.chunk, &function.body));
         if self.traps.contains_key("RETURN") {
+            // Without a `return`, the function ends where it starts, as far as lines go.
+            if let (Ok(()), Some(position)) = (&result, &mut self.position) {
+                position.offset = function.body.span.start;
+            }
             result = self.run_return_trap(result);
-        } else if let Some(command) = return_trap {
-            self.traps.insert("RETURN".to_owned(), command);
         }
-        if let Some(command) = debug_trap
-            && !self.traps.contains_key("DEBUG")
-        {
-            self.traps.insert("DEBUG".to_owned(), command);
-        }
-        self.debug_armed = self.traps.contains_key("DEBUG");
+        self.show_traps(hidden);
         self.call_lines.pop();
         self.call_stack.pop();
         self.vars.pop_scope();
@@ -1642,8 +1696,9 @@ impl Shell {
                 if !self.shopts.inherit_errexit {
                     self.options.errexit = false;
                 }
-                // A lone program takes the place of the subshell.
-                self.replace_next = matches!(list, [item] if !item.background
+                // A lone program takes the place of the subshell, unless a trap waits for it.
+                self.replace_next = !self.traps.contains_key("ERR")
+                    && matches!(list, [item] if !item.background
                     && item.list.rest.is_empty()
                     && is_plain(&item.list.first));
                 let result = self.run_list(chunk, list);

@@ -283,7 +283,12 @@ impl Shell {
     /// Whether nothing shows or follows what the shell does around a command, or ends it
     /// for what a word expands to.
     fn is_unwatched(&self) -> bool {
-        !self.options.xtrace && !self.options.nounset && !self.shopts.failglob && !self.debug_armed
+        let watches_failures = self.options.errtrace && self.traps.contains_key("ERR");
+        !self.options.xtrace
+            && !self.options.nounset
+            && !self.shopts.failglob
+            && !self.debug_armed
+            && !watches_failures
     }
 
     /// Whether `name` is nothing that the shell runs itself.

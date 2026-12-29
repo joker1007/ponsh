@@ -535,3 +535,88 @@ unreached
 redirection 1
 ## END
 ## status: 1
+
+#### functions and subshells take over the ERR trap under set -E
+case $- in *E*) echo early ;; esac
+set -E; [[ -o errtrace ]] && case $- in *E*) echo on ;; esac
+trap 'echo "ERR $?"' ERR
+f() { (exit 3); true; }; f; g() { f; return 4; }; g
+(false; true); x=$(false; echo a); echo "$x"; { false; true; } | cat
+false & wait "$!"
+h() { trap 'echo inner' ERR; false; true; }; h; false
+k() { set +E; false; f; true; }; k
+i() { trap - ERR; }; set -E; i; false; echo end
+## STDOUT:
+on
+ERR 3
+ERR 3
+ERR 4
+ERR 1
+ERR 1
+a
+ERR 1
+ERR 1
+inner
+inner
+inner
+end
+## END
+
+#### without set -E a function hides the ERR trap of its caller
+trap 'echo "ERR $?"' ERR
+f() { trap -p ERR; false; return 3; }; f
+g() { trap 'echo inner' ERR; false; h; true; }; h() { false; true; }; g; false
+i() { trap - ERR; }; i; false; (false; true); echo end
+## STDOUT:
+ERR 3
+inner
+inner
+inner
+end
+## END
+
+#### functions and subshells take over the DEBUG and RETURN traps under set -T
+set -T
+f() { echo a; }
+trap 'echo "D $BASH_COMMAND"' DEBUG
+f; (echo b)
+trap - DEBUG; trap 'echo "R $?"' RETURN
+f; g() { f; return 3; }; g; set +T; f; case $- in *T*) echo still ;; esac
+## STDOUT:
+D f
+D f
+D echo a
+a
+D echo b
+b
+D trap - DEBUG
+a
+R 0
+a
+R 0
+R 0
+a
+## END
+
+#### the DEBUG trap is not for the commands of a file unless under set -T
+echo 'echo in' > src
+trap 'echo "D $BASH_COMMAND"' DEBUG; . ./src; set -T; . ./src
+## STDOUT:
+D . ./src
+in
+D set -T
+D . ./src
+D echo in
+in
+## END
+
+#### the commands of an alias fail once
+shopt -s expand_aliases; alias no='false' maybe='false && true'
+trap 'echo ERR' ERR
+no
+maybe; set -e
+maybe; echo end
+## STDOUT:
+ERR
+end
+## END

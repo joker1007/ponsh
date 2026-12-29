@@ -139,10 +139,6 @@ read ... | cat ... & wait
 # A trap for EXIT that a part of a pipeline sets decides its status.
 EXIT ... |
 
-# `set -E` and `set -T` have no effect.
-set -E
-set -T
-
 # `let` and `((` with an error give up the line in place of failing.
 let 1/0
 $((1/0))
@@ -199,9 +195,6 @@ a[-1]=
 
 # A `local` of the name of a readonly variable hides it.
 readonly x ... local x
-
-# The ERR trap runs for the condition that ends a loop.
-ERR ... }; do
 
 # An assignment in front of `let` hides what `let` assigns.
 x=a let

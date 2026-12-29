@@ -127,6 +127,13 @@ exported.
 \f[B]errexit\f[R]: \f[B]\-e\f[R]: the shell exits when a command fails,
 except where its status is tested.
 .IP \(bu 2
+\f[B]errtrace\f[R]: \f[B]\-E\f[R]: functions and subshells take over the
+trap for \f[B]ERR\f[R].
+.IP \(bu 2
+\f[B]functrace\f[R]: \f[B]\-T\f[R]: functions, subshells and the files
+that \f[B].\f[R] reads take over the traps for \f[B]DEBUG\f[R] and
+\f[B]RETURN\f[R].
+.IP \(bu 2
 \f[B]histexpand\f[R]: \f[B]\-H\f[R]: references to the history, such as
 \f[B]!!\f[R], are expanded in the lines that are typed, as long as
 \f[B]history\f[R] is on too.
@@ -166,12 +173,6 @@ change nothing:
 \f[B]braceexpand\f[R]: Braces are always expanded.
 .IP \(bu 2
 \f[B]emacs\f[R]: The line editor always has the keys of emacs.
-.IP \(bu 2
-\f[B]errtrace\f[R]: A trap for \f[B]ERR\f[R] is not inherited by
-functions.
-.IP \(bu 2
-\f[B]functrace\f[R]: Traps for \f[B]DEBUG\f[R] and \f[B]RETURN\f[R] are
-not inherited by functions.
 .IP \(bu 2
 \f[B]hashall\f[R]: Where commands are is always remembered.
 .IP \(bu 2

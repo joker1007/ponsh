@@ -518,7 +518,7 @@ impl Shell {
                 match known {
                     Some((name, _)) => self.option_by_name(name),
                     // Letters of bash that have no effect.
-                    None if b"hBbEPTkpt".contains(letter) => return Ok(()),
+                    None if b"hBbPkpt".contains(letter) => return Ok(()),
                     None => None,
                 }
             }
@@ -539,6 +539,8 @@ impl Shell {
         Some(match name {
             "allexport" => &mut options.allexport,
             "errexit" => &mut options.errexit,
+            "errtrace" => &mut options.errtrace,
+            "functrace" => &mut options.functrace,
             "histexpand" => &mut options.histexpand,
             "history" => &mut options.history,
             "noclobber" => &mut options.noclobber,
@@ -559,6 +561,8 @@ impl Shell {
         let acting = [
             ("allexport", options.allexport),
             ("errexit", options.errexit),
+            ("errtrace", options.errtrace),
+            ("functrace", options.functrace),
             ("histexpand", options.histexpand),
             ("history", options.history),
             ("noclobber", options.noclobber),
@@ -636,6 +640,8 @@ impl Shell {
 const SET_OPTIONS: &[(&str, Option<u8>)] = &[
     ("allexport", Some(b'a')),
     ("errexit", Some(b'e')),
+    ("errtrace", Some(b'E')),
+    ("functrace", Some(b'T')),
     ("histexpand", Some(b'H')),
     ("history", None),
     ("monitor", Some(b'm')),
@@ -652,8 +658,6 @@ const SET_OPTIONS: &[(&str, Option<u8>)] = &[
 pub(crate) const OTHER_SET_OPTIONS: &[(&str, bool)] = &[
     ("braceexpand", true),
     ("emacs", false),
-    ("errtrace", false),
-    ("functrace", false),
     ("hashall", true),
     ("ignoreeof", false),
     ("interactive-comments", true),
@@ -1030,7 +1034,16 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     shell.positional_set = false;
     shell.source_depth += 1;
     shell.sources.push(path.unwrap_or_default());
-    let ran = shell.run_any_lines(&text, Extent::Nested);
+    // The trap for every command is not for those of the file, unless it sets one itself.
+    let debug_trap = (!shell.options.functrace)
+        .then(|| shell.traps.remove("DEBUG"))
+        .flatten();
+    shell.debug_armed = shell.traps.contains_key("DEBUG");
+    let ran = shell.run_any_lines(&text, Extent::Nested, 0);
+    if let Some(command) = debug_trap {
+        shell.traps.entry("DEBUG".to_owned()).or_insert(command);
+    }
+    shell.debug_armed = shell.traps.contains_key("DEBUG");
     let result = shell.run_return_trap(ran);
     if result == Ok(false) {
         shell.status = 0;
