@@ -174,3 +174,155 @@ case ":$BASHOPTS:" in *:nullglob:*) echo on ;; *) echo off ;; esac
 on
 off
 ## END
+
+#### the commands of for, case and select see the status from before
+(exit 3); for i in 1 2; do echo "for $?"; (exit "$i"); done; echo "$?"
+(exit 3); for ((i = 0; i < 1; i++)); do echo "arithmetic for $?"; done
+(exit 3); case x in x) echo "case $?" ;; esac
+(exit 3); case $? in 3) echo "word $?" ;; esac
+(exit 3); case $(exit 4) in *) echo "substitution $?" ;; esac
+(exit 3); for i in a $(exit 4); do echo "words $?"; done
+(exit 3); select x in a; do echo "select $?"; break; done <<< 1 2> /dev/null
+## STDOUT:
+for 3
+for 1
+2
+arithmetic for 3
+case 3
+word 3
+substitution 4
+words 4
+select 3
+## END
+
+#### for, case and select that run nothing succeed
+(exit 3); for i in; do :; done; echo "$?"
+(exit 3); for ((i = 0; i < 0; i++)); do :; done; echo "$?"
+(exit 3); select x in; do :; done; echo "$?"
+(exit 3); case x in y) ;; esac; echo "$?"
+(exit 3); case x in x) ;; esac; echo "$?"
+case x in x) false ;;& y) ;; esac; echo "$?"
+case x in x) false ;;& *) ;; esac; echo "$?"
+## STDOUT:
+0
+0
+0
+0
+0
+1
+0
+## END
+
+#### an error ends the line of eval, dot or a trap and not what is around it
+exec 2> /dev/null
+eval 'echo $((1/0)); echo unreached'; echo "eval $?"
+printf 'echo $((1/0)); echo unreached\necho "next $?"\n' > file
+. ./file; echo "dot $?"
+f() { eval 'echo $((1/0))'; echo "function $?"; }; f
+trap 'echo $((1/0)); echo unreached' USR1; kill -USR1 $$; echo "trap $?"
+readonly r=1; eval 'r=2; echo unreached'; echo "readonly $?"
+for i in 1 2; do eval 'echo $((1/0))'; echo "loop $i"; done
+eval 'echo $((1/0))' || echo or
+eval 'eval "echo \$((1/0)); echo unreached"; echo inner'; echo "outer $?"
+## STDOUT:
+eval 1
+next 1
+dot 0
+function 1
+trap 0
+readonly 1
+loop 1
+loop 2
+or
+inner
+outer 0
+## END
+
+#### an error in eval ends a subshell, and in an alias the line
+exec 2> /dev/null
+( eval 'echo $((1/0)); echo unreached'; echo unreached ); echo "subshell $?"
+x=$(eval 'echo $((1/0))'; echo unreached); echo "[$x]"
+shopt -s expand_aliases
+alias fails='echo $((1/0))'
+fails || echo unreached
+echo "alias $?"
+( set -e; eval 'echo $((1/0))'; echo unreached ); echo "errexit $?"
+eval 'echo ${unset?message}'; echo unreached
+## STDOUT:
+subshell 1
+[]
+alias 1
+errexit 1
+## END
+## status: 127
+
+#### the parameters that a sourced file sets outlive it
+echo 'set -- z y' > sets; echo 'shift; echo "in $*"' > shifts
+echo 'f() { set -- q; }; f' > function; echo '. ./sets; echo "between $*"' > nested
+echo '. ./sets p; echo "between $*"' > nested-args
+set -- 1 2 3; . ./sets p q; echo "$*"
+set -- 1 2 3; . ./shifts p q; echo "$*"
+set -- 1 2 3; . ./function p q; echo "$*"
+set -- 1 2 3; . ./nested p q; echo "$*"
+set -- 1 2 3; . ./nested-args p q; echo "$*"
+g() { . ./sets p q; echo "in a function $*"; }; g a b; echo "$*"
+## STDOUT:
+z y
+in q
+1 2 3
+1 2 3
+between z y
+z y
+between z y
+1 2 3
+in a function a b
+1 2 3
+## END
+
+#### the trap for RETURN sees the status from before the return
+trap 'echo "trap $?"' RETURN
+: > file; (exit 3); . ./file; echo "$?"
+echo '(exit 4)' > file; . ./file; echo "$?"
+echo '(exit 5); return 7' > file; . ./file; echo "$?"
+echo '(exit 5); return' > file; . ./file; echo "$?"
+trap - RETURN
+f() { trap 'echo "trap $?"' RETURN; (exit 5); return 7; }; f; echo "$?"
+echo : > file
+( trap 'exit 4' RETURN; . ./file; echo unreached ); echo "$?"
+## STDOUT:
+trap 3
+0
+trap 4
+4
+trap 5
+7
+trap 5
+5
+trap 5
+7
+4
+## END
+
+#### the letter of histexpand is among the options
+set -H; echo "$-"; set +H; echo "$-"
+## STDOUT:
+hBHc
+hBc
+## END
+
+#### only what a sourced file itself sets outlives it
+echo : > noop; echo 'set -- in' > sets
+t() { printf '%s\n' "$1" > file; }
+t 'set -- m; . ./noop'; set -- 1 2; . ./file p; echo "$*"
+t 'set -- m; . ./noop q'; set -- 1 2; . ./file p; echo "$*"
+t 'set -- m; . ./sets q; echo "between $*"'; set -- 1 2; . ./file p; echo "$*"
+t 'g() { . ./noop; }; set -- m; g'; set -- 1 2; . ./file p; echo "$*"
+t '. ./noop; set -- m'; set -- 1 2; . ./file p; echo "$*"
+## STDOUT:
+1 2
+1 2
+between in
+1 2
+1 2
+m
+## END

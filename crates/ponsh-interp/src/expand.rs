@@ -770,12 +770,18 @@ impl Shell {
             return Ok(());
         }
         self.report(format_args!("{name}: unbound variable"));
+        Err(self.end_for_unset())
+    }
+
+    /// How a parameter that has to be set and is not ends what runs: with the shell, or with
+    /// the line in a shell that somebody types to.
+    fn end_for_unset(&mut self) -> Flow {
         self.status = self.unbound_status();
-        // A shell that somebody types to goes on with the next line.
-        if self.is_interactive() && !self.subshell {
-            return Err(Flow::Abort);
+        if self.is_interactive() && !self.subshell && !self.options.errexit {
+            Flow::Abort
+        } else {
+            Flow::Exit
         }
-        Err(Flow::Exit)
     }
 
     fn emit_value(&mut self, cx: Cx, name: &str, value: Val, out: &mut Fields) -> Exec {
@@ -872,8 +878,7 @@ impl Shell {
                         } else {
                             self.report(format_args!("{name}: {}", lossy(&message)));
                         }
-                        self.status = self.unbound_status();
-                        return Err(Flow::Exit);
+                        return Err(self.end_for_unset());
                     }
                     (TestKind::Default | TestKind::Assign | TestKind::Error, false) => value,
                 }

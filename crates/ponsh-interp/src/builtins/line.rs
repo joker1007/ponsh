@@ -498,11 +498,12 @@ pub(super) fn defer(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     if !keep_errors {
         source.extend_from_slice(b" 2> /dev/null");
     }
-    if shell.is_interactive() {
+    // Nobody types to a shell that runs the argument of `-c`: there is no time to wait for.
+    if shell.is_interactive() && !shell.command_string {
         shell.defer(source);
         return Ok(0);
     }
-    shell.run_lines(&source, false)?;
+    shell.run_lines(&source, crate::exec::Extent::Nested)?;
     Ok(shell.status)
 }
 

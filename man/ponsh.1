@@ -45,8 +45,10 @@ The first argument after it becomes \f[B]$0\f[R] and the others the
 positional parameters.
 .IP \(bu 2
 \f[B]\-i\f[R]: Asks for an interactive shell.
-It takes no \f[I]script\f[R], and has no effect with \f[B]\-c\f[R] or
-where there is no terminal.
+It takes no \f[I]script\f[R].
+With \f[B]\-c\f[R] the shell reads the startup files, has aliases and
+job control, and runs \f[I]command\f[R] without a prompt; without
+\f[B]\-c\f[R] it has no effect where there is no terminal.
 .IP \(bu 2
 \f[B]\-l\f[R], \f[B]\-\-login\f[R]: Makes this a login shell, as a name
 that starts with a dash does.

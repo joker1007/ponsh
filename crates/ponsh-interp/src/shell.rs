@@ -31,6 +31,12 @@ pub(crate) enum Flow {
     Exit,
     /// An error that abandons the command line being run; the shell goes on with the next.
     Abort,
+    /// The interrupt key, which abandons all of the text that the shell was given, whatever
+    /// it was running.
+    Interrupt,
+    /// Too many calls within each other. It abandons the command line as `Abort` does, but
+    /// from within `eval` too: each level that went on would call as deep again.
+    TooDeep,
 }
 
 /// The result of running something: `Ok` when execution goes on with what follows.
@@ -142,6 +148,10 @@ pub struct Shell {
     pub(crate) empty_alias: bool,
     /// `$1` and up.
     pub(crate) positional: Vec<Bytes>,
+    /// Whether `set` gave them anew, outside functions, in the file that `.` reads.
+    pub(crate) positional_set: bool,
+    /// The status that the last `return` found, for the trap that runs after it.
+    pub(crate) status_before_return: i32,
     /// `$0`.
     pub(crate) name: Bytes,
     /// `$?`.
@@ -296,6 +306,8 @@ impl Shell {
             expanding: Vec::new(),
             empty_alias: false,
             positional: args,
+            positional_set: false,
+            status_before_return: 0,
             name,
             status: 0,
             last_background: None,
@@ -878,7 +890,7 @@ impl Shell {
     /// The status the shell exits with when an expansion fails for want of a value. As in
     /// bash, it differs for a command string.
     pub(crate) fn unbound_status(&self) -> i32 {
-        if self.command_string && !self.subshell {
+        if self.command_string && !self.subshell && !self.interactive {
             127
         } else {
             1
@@ -899,6 +911,7 @@ impl Shell {
             (options.xtrace, b'x'),
             (true, b'B'),
             (options.noclobber, b'C'),
+            (options.histexpand, b'H'),
             (self.command_string, b'c'),
         ];
         flags

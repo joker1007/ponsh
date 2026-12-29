@@ -305,11 +305,32 @@ fn run_files(shell: &mut Shell, files: impl IntoIterator<Item = PathBuf>) -> Con
     ControlFlow::Continue(())
 }
 
-/// Reads commands from the terminal and runs them until the shell is told to exit.
-pub(crate) fn run(shell: &mut Shell, startup: Startup) {
+/// Reads commands from the terminal and runs them until the shell is told to exit. Returns
+/// the status it exits with.
+pub(crate) fn run(shell: &mut Shell, startup: Startup) -> i32 {
     shell.set_interactive();
     read_commands(shell, startup);
+    finish(shell)
+}
+
+/// Ends an interactive shell and returns its status. The `EXIT` trap may run programs, which
+/// need the terminal: only then does it go back to whoever started the shell.
+fn finish(shell: &mut Shell) -> i32 {
+    let status = shell.finish();
     shell.leave_interactive();
+    status
+}
+
+/// Runs `command`, the argument of `-c`, in an interactive shell: with the user's startup
+/// files read, but without a prompt. Returns the status the shell exits with.
+pub(crate) fn run_command(shell: &mut Shell, startup: Startup, command: &[u8]) -> i32 {
+    shell.set_interactive();
+    if startup == Startup::Bare || run_startup_files(shell).is_continue() {
+        // Nobody will be waited for: what was put off until then runs now.
+        shell.run_all_deferred();
+        shell.run_command_string(command);
+    }
+    finish(shell)
 }
 
 fn read_commands(shell: &mut Shell, startup: Startup) {

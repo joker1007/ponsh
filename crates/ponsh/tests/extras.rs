@@ -386,3 +386,56 @@ fn a_script_that_is_not_to_run_is_still_searched_for_syntax_errors() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "in\n");
 }
+
+#[test]
+fn an_interactive_shell_runs_a_command_with_the_users_configuration() {
+    let home = home();
+    let directory = home.path().join(".config/ponsh");
+    std::fs::create_dir_all(&directory).expect("the scratch directory can be written");
+    let config = "alias greet='echo hello'\ndefer eval 'LATE=done'\n";
+    std::fs::write(directory.join("config.ponsh"), config)
+        .expect("the scratch directory can be written");
+    let run = |options: &[&str], script: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ponsh"))
+            .args(options)
+            .args([script, "name", "argument"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("ponsh starts");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        (text, output.status.code())
+    };
+    let script = "greet; echo \"$LATE $0 $1\"; [[ $- == *i* && -o history ]] && echo interactive\n\
+                  echo ${missing?}\necho next; exit 3";
+    let expected = "hello\ndone name argument\ninteractive\nnext\n";
+    assert_eq!(run(&["-ic"], script), (expected.to_owned(), Some(3)));
+    assert_eq!(run(&["-i", "-c"], script), (expected.to_owned(), Some(3)));
+    assert_eq!(
+        run(&["--norc", "-ic"], "alias; echo \"${-/m/}\""),
+        ("hiBHc\n".to_owned(), Some(0))
+    );
+    assert!(!home.path().join(".local").exists(), "a history was made");
+    // Nobody types to it: what is put off runs at once, and what fc runs is remembered.
+    assert_eq!(
+        run(&["--norc", "-ic"], "defer eval 'LATE=done'; echo \"$LATE\""),
+        ("done\n".to_owned(), Some(0))
+    );
+    let again = "history -s 'echo one'; fc -s one=two; fc -s two=three";
+    assert_eq!(
+        run(&["--norc", "-ic"], again),
+        ("two\nthree\n".to_owned(), Some(0))
+    );
+}
+
+#[test]
+fn calls_nested_too_deep_through_eval_end_the_line() {
+    let home = home();
+    let script = "c=0; f() { c=$((c+1)); eval f; eval f; }; f; echo unreached\necho \"next $c\"";
+    let output = shell(home.path(), script);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "next 5000\n");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(errors.matches("maximum function nesting level").count(), 1);
+}

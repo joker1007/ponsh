@@ -6,7 +6,7 @@
 )]
 
 use crate::escape::{self, Dialect};
-use crate::exec::{Assign, Rhs};
+use crate::exec::{Assign, Extent, Rhs};
 use crate::interactive::CommandSearch;
 use crate::shell::{Exec, Flow, Shell};
 use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int};
@@ -421,6 +421,7 @@ fn return_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         Ok(status) => (status & 0xff) as i32,
         Err(status) => status,
     };
+    shell.status_before_return = shell.status;
     shell.status = status;
     Err(Flow::Return)
 }
@@ -652,6 +653,13 @@ fn heed_noexec(shell: &mut Shell, status: i32) -> Exec<i32> {
     Err(Flow::Abort)
 }
 
+/// Makes `args` the positional parameters, as `set` does.
+fn give_positional(shell: &mut Shell, args: &[Bytes]) {
+    shell.positional = args.to_vec();
+    // Those of a function are its own.
+    shell.positional_set |= shell.call_stack.is_empty();
+}
+
 fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     if args.len() == 1 {
         let mut lines: Vec<Bytes> = Vec::new();
@@ -676,7 +684,7 @@ fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         };
         index += 1;
         if arg == b"--" {
-            shell.positional = args[index..].to_vec();
+            give_positional(shell, &args[index..]);
             return heed_noexec(shell, 0);
         }
         if arg == b"-" {
@@ -720,7 +728,7 @@ fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         }
     }
     if index < args.len() {
-        shell.positional = args[index..].to_vec();
+        give_positional(shell, &args[index..]);
     }
     heed_noexec(shell, 0)
 }
@@ -953,19 +961,26 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     };
     let saved = (operands.len() > 1)
         .then(|| std::mem::replace(&mut shell.positional, operands[1..].to_vec()));
+    // Only what this file sets counts, or a file that it reads without arguments.
+    shell.positional_set = false;
     shell.source_depth += 1;
     shell.sources.push(path.unwrap_or_default());
-    let mut result = shell.run_as_builtin(&text);
-    if matches!(result, Ok(()) | Err(Flow::Return)) {
-        result = shell.run_trap("RETURN").and(result);
+    let ran = shell.run_any_lines(&text, Extent::Nested);
+    let result = shell.run_return_trap(ran);
+    if result == Ok(false) {
+        shell.status = 0;
     }
     shell.sources.pop();
     shell.source_depth -= 1;
-    if let Some(saved) = saved {
-        shell.positional = saved;
+    if let Some(positional) = saved {
+        // The parameters that the file has set outlive it, but for a file read in a function.
+        let kept = std::mem::take(&mut shell.positional_set);
+        if !kept || !shell.call_stack.is_empty() {
+            shell.positional = positional;
+        }
     }
     match result {
-        Ok(()) | Err(Flow::Return) => Ok(shell.status),
+        Ok(_) | Err(Flow::Return) => Ok(shell.status),
         Err(flow) => Err(flow),
     }
 }
@@ -1543,7 +1558,9 @@ fn exec(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         return Err(Flow::Exit);
     };
     // The program is no shell: the keys that the shell holds out against are its own.
+    // Whoever started the shell gets the terminal back when the program ends.
     if shell.interactive {
+        shell.leave_interactive();
         shell.release_signals(crate::jobs::Group::Own);
     }
     if bare {
@@ -1560,6 +1577,7 @@ fn exec(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         renamed[0].insert(0, b'-');
     }
     shell.status = shell.exec_program(&path, &renamed);
+    shell.hold_signals(crate::jobs::Group::Own);
     Err(Flow::Exit)
 }
 

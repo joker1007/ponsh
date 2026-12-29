@@ -36,8 +36,23 @@ impl Terminal {
     /// ends with `prompt`.
     fn start_with(home: &Path, environment: &[(&str, &str)], prompt: &str) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ponsh"));
+        command.arg("-i");
+        let mut terminal = Self::spawn(home, environment, command);
+        terminal.expect(prompt);
+        terminal
+    }
+
+    /// Runs `script` in `sh`, where `ponsh` is the shell under test.
+    fn start_script(home: &Path, script: &str) -> Self {
+        let mut command = Command::new("sh");
+        let ponsh = env!("CARGO_BIN_EXE_ponsh");
+        command.args(["-c", &format!("ponsh() {{ '{ponsh}' \"$@\"; }}; {script}")]);
+        Self::spawn(home, &[], command)
+    }
+
+    /// Starts `command` at a terminal of its own, with a small environment.
+    fn spawn(home: &Path, environment: &[(&str, &str)], mut command: Command) -> Self {
         command
-            .arg("-i")
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", home)
@@ -45,10 +60,8 @@ impl Terminal {
             .env("PS1", PROMPT)
             .envs(environment.iter().copied())
             .current_dir(home);
-        let session = PtySession::spawn(command).expect("a pty is available and ponsh starts");
-        let mut terminal = Terminal { session, seen: 0 };
-        terminal.expect(prompt);
-        terminal
+        let session = PtySession::spawn(command).expect("a pty is available and the shell starts");
+        Terminal { session, seen: 0 }
     }
 
     /// Waits until `text` appears in the output that has not been looked at, and looks
@@ -98,7 +111,7 @@ fn a_typed_command_runs() {
     let home = home();
     let mut terminal = Terminal::start(home.path());
     terminal.run("echo sum:$((40 + 2))", "sum:42");
-    terminal.run("echo $-", "himB");
+    terminal.run("echo $-", "himBH");
     terminal.send("false\r");
     terminal.expect(PROMPT);
     terminal.run("echo status:$?", "status:1");
@@ -1424,6 +1437,105 @@ fn a_shell_that_is_told_to_keeps_no_history() {
         "history",
         "    1  [[ -o history && -o histexpand ]] && echo both:$((2))\r\n    2  set +o history\r\n    3  set +H\r\n    4  echo with'out' !!",
     );
+}
+
+#[test]
+fn an_error_ends_the_line_and_not_the_shell() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    for failing in [
+        "echo ${missing?not there}; echo unreached:$((1))",
+        "for i in 1 2; do echo ${missing?not there}; done; echo unreached:$((1))",
+        "read_it() { echo ${missing:?not there}; echo unreached:$((1)); }; read_it; echo unreached:$((1))",
+    ] {
+        terminal.send(&format!("{failing}\r"));
+        terminal.expect("missing: not there\r\n");
+        terminal.expect(PROMPT);
+        terminal.run("echo status:$?", "status:1");
+    }
+    // In a subshell it ends the subshell, and in eval the text of eval.
+    terminal.send("(echo ${missing?not there}; echo unreached:$((1))); echo after:$((2))\r");
+    terminal.expect("missing: not there\r\nafter:2\r\n");
+    terminal.expect(PROMPT);
+    terminal.send("eval 'echo ${missing?not there}; echo unreached:$((1))'; echo after:$?\r");
+    terminal.expect("missing: not there\r\nafter:1\r\n");
+    terminal.expect(PROMPT);
+    assert!(!String::from_utf8_lossy(terminal.session.output()).contains("unreached:1"));
+}
+
+#[test]
+fn the_interrupt_key_ends_the_line_out_of_eval() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal
+        .send("eval 'echo begun:$((1)); sleep 30; echo unreached:$((2))'; echo unreached:$((2))\r");
+    terminal.expect("begun:1\r\n");
+    // The program has to have the terminal before the key means it.
+    std::thread::sleep(Duration::from_millis(200));
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    terminal.run("echo status:$?", "status:130");
+    assert!(!String::from_utf8_lossy(terminal.session.output()).contains("unreached:2"));
+}
+
+#[test]
+fn what_fc_runs_is_kept_when_the_history_is_off() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.run("echo one", "one");
+    terminal.send("set +o history\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo hidden", "hidden");
+    terminal.send("fc -s one=two echo\r");
+    terminal.expect("\r\ntwo\r\n");
+    terminal.expect(PROMPT);
+    terminal.run(
+        "history",
+        "    1  echo one\r\n    2  set +o history\r\n    3  echo two",
+    );
+}
+
+#[test]
+fn a_shell_for_one_command_gives_the_terminal_back() {
+    let home = home();
+    for command in [
+        "trap /bin/true EXIT; true",
+        "exec /bin/true",
+        "trap /bin/true EXIT; exec /nonexistent",
+        "/bin/true; exit 0",
+    ] {
+        let script = format!("ponsh --norc -ic '{command}'; echo ended; read x; echo \"got $x\"");
+        let mut terminal = Terminal::start_script(home.path(), &script);
+        terminal.expect("ended\r\n");
+        terminal.send("line\r");
+        terminal.expect("got line\r\n");
+    }
+}
+
+#[test]
+fn the_interrupt_key_ends_all_that_a_shell_for_one_command_runs() {
+    let home = home();
+    for endless in [
+        "echo begun; sleep 30",
+        "echo begun; while :; do sleep 0.1; done",
+    ] {
+        let script = format!("ponsh --norc -ic '{endless}\necho unreached'; echo \"status:$?\"");
+        let mut terminal = Terminal::start_script(home.path(), &script);
+        terminal.expect("begun\r\n");
+        // The program has to have the terminal before the key means it.
+        std::thread::sleep(Duration::from_millis(200));
+        terminal.send(CTRL_C);
+        terminal.expect("status:130\r\n");
+        assert!(!String::from_utf8_lossy(terminal.session.output()).contains("unreached"));
+    }
+}
+
+#[test]
+fn a_missing_parameter_ends_the_shell_under_errexit() {
+    let home = home();
+    let script = "ponsh --norc -ic 'set -e; echo ${missing?not there} || true\necho unreached'; echo \"status:$?\"";
+    let mut terminal = Terminal::start_script(home.path(), script);
+    terminal.expect("missing: not there\r\nstatus:1\r\n");
 }
 
 /// Where the bash-completion package puts the script that sets it up.

@@ -8,6 +8,7 @@ use ponsh_line::buffer::Buffer;
 use ponsh_line::keymap::Keymap;
 use ponsh_line::{Custom, Request};
 
+use crate::exec::Extent;
 use crate::shell::{Exec, Flow, Shell};
 use crate::util::{Bytes, lossy};
 
@@ -229,11 +230,11 @@ impl Shell {
         };
         let status = self.status;
         self.line.running_deferred = true;
-        let ended = self.run_lines(&source, false);
+        let ended = self.run_lines(&source, Extent::Nested);
         self.line.running_deferred = false;
         self.status = status;
         // A command that ends the shell does not end it from here.
-        !matches!(ended, Err(Flow::Abort))
+        !matches!(ended, Err(Flow::Interrupt))
     }
 
     /// Runs the oldest of the commands that were put off, if there is one. The status of
@@ -393,7 +394,7 @@ impl Shell {
                 };
                 self.set("READLINE_LINE", text.clone().into_bytes());
                 self.set("READLINE_POINT", cursor.to_string().into_bytes());
-                let result = self.run_lines(command.as_bytes(), true);
+                let result = self.run_lines(command.as_bytes(), Extent::TopLevel);
                 let line = self
                     .lookup("READLINE_LINE")
                     .map(|line| lossy(&line).into_owned());

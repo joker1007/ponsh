@@ -71,6 +71,19 @@ impl AliasExpansion {
     }
 }
 
+/// What a text of commands is to the shell, which says how far an error in one of its lines
+/// reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Extent {
+    /// A script or a line that was typed: the next line runs.
+    TopLevel,
+    /// The text of `eval`, `.` or a trap: the next line of it runs, and after it what the
+    /// builtin or the trap is a part of. In a subshell the error ends the subshell.
+    Nested,
+    /// What an alias stands for: it is a part of the line that has the alias.
+    Alias,
+}
+
 impl Shell {
     pub(crate) fn parse_options(&self) -> ParseOptions {
         let mut options = ParseOptions::default();
@@ -99,13 +112,13 @@ impl Shell {
     /// Runs `source` the way a script is read: one line of commands is parsed and run before
     /// the next is looked at, so a command can change how what follows it is read.
     ///
-    /// At the top level, an error that abandons a command line goes on with the next line.
-    pub(crate) fn run_lines(&mut self, source: &[u8], top_level: bool) -> Exec {
-        self.run_any_lines(source, top_level).map(|_| ())
+    /// How far an error reaches that abandons a command line is a matter of `extent`.
+    pub(crate) fn run_lines(&mut self, source: &[u8], extent: Extent) -> Exec {
+        self.run_any_lines(source, extent).map(|_| ())
     }
 
     /// Does what [`Shell::run_lines`] does, and returns whether there was anything to run.
-    fn run_any_lines(&mut self, source: &[u8], top_level: bool) -> Exec<bool> {
+    pub(crate) fn run_any_lines(&mut self, source: &[u8], extent: Extent) -> Exec<bool> {
         let source: Rc<[u8]> = Rc::from(source);
         let saved = self.position.replace((Rc::clone(&source), 0));
         let mut offset = 0;
@@ -129,9 +142,11 @@ impl Shell {
                     any |= items > 1 || (items == 1 && !self.empty_alias);
                     match ran {
                         Ok(()) => {}
-                        Err(Flow::Abort) if top_level => {}
+                        Err(Flow::Abort | Flow::TooDeep) if extent == Extent::TopLevel => {}
                         // The rest is still searched for errors, but the caller stops.
                         Err(Flow::Abort) if self.options.noexec => result = Err(Flow::Abort),
+                        // An error ends a subshell, and otherwise the line of the text.
+                        Err(Flow::Abort) if extent == Extent::Nested && !self.subshell => {}
                         Err(flow) => {
                             result = Err(flow);
                             break;
@@ -174,13 +189,13 @@ impl Shell {
 
     /// Runs `source` as part of what the shell is doing, as for a trap.
     pub(crate) fn run_text(&mut self, source: &[u8]) -> Exec {
-        self.run_lines(source, false)
+        self.run_lines(source, Extent::Nested)
     }
 
     /// Runs `source` as the work of a builtin, for `eval` and `.`. Its commands see the
     /// status of the command before the builtin; without any commands the status is 0.
     pub(crate) fn run_as_builtin(&mut self, source: &[u8]) -> Exec {
-        if !self.run_any_lines(source, false)? {
+        if !self.run_any_lines(source, Extent::Nested)? {
             self.status = 0;
         }
         Ok(())
@@ -191,7 +206,7 @@ impl Shell {
     /// Call [`Shell::finish`] afterwards to run the `EXIT` trap.
     pub fn run(&mut self, source: &[u8]) -> i32 {
         // Whatever stopped the script, its status is the shell's.
-        let _ = self.run_lines(source, true);
+        let _ = self.run_lines(source, Extent::TopLevel);
         self.status
     }
 
@@ -245,7 +260,9 @@ impl Shell {
         let result = self.run_text(command);
         self.trap_running = false;
         self.trap_command = None;
-        self.status = status;
+        if result.is_ok() {
+            self.status = status;
+        }
         result
     }
 
@@ -260,6 +277,20 @@ impl Shell {
         }
     }
 
+    /// Runs the `RETURN` trap after a function or a sourced file that ended with `result`.
+    /// The trap sees the status of the command before the `return`, not that of `return`.
+    pub(crate) fn run_return_trap<T>(&mut self, result: Exec<T>) -> Exec<T> {
+        let status = self.status;
+        match result {
+            Ok(_) => {}
+            Err(Flow::Return) => self.status = self.status_before_return,
+            Err(_) => return result,
+        }
+        self.run_trap("RETURN")?;
+        self.status = status;
+        result
+    }
+
     /// Runs the traps of the signals that have arrived.
     pub(crate) fn run_pending_traps(&mut self) -> Exec {
         for signal in ponsh_sys::take_pending_signals() {
@@ -268,7 +299,7 @@ impl Shell {
                 // The interrupt key ends the command line an interactive shell is running.
                 if signal == ponsh_sys::SIGINT && self.interactive {
                     self.status = 128 + signal;
-                    return Err(Flow::Abort);
+                    return Err(Flow::Interrupt);
                 }
                 continue;
             };
@@ -621,8 +652,8 @@ impl Shell {
             None => self.positional.clone(),
         };
         let variable = chunk.word(command.variable);
-        self.status = 0;
         if items.is_empty() {
+            self.status = 0;
             return Ok(());
         }
         let mut shown = false;
@@ -837,7 +868,6 @@ impl Shell {
                 };
                 let variable = chunk.word(command.variable);
                 let mut values = values.into_iter();
-                self.status = 0;
                 self.run_loop(|shell| {
                     let Some(value) = values.next() else {
                         return Ok(false);
@@ -849,7 +879,6 @@ impl Shell {
             }
             CommandKind::ArithFor(command) => {
                 self.expand_arith(chunk, &command.init)?;
-                self.status = 0;
                 let mut first = true;
                 self.run_loop(|shell| {
                     if !first {
@@ -873,7 +902,8 @@ impl Shell {
                 let subject = self.expand_string(chunk, &command.subject)?;
                 let mut options = self.match_options();
                 options.ignore_case = self.shopts.nocasematch;
-                self.status = 0;
+                // The commands see the status from before; without any it is 0.
+                let mut status = 0;
                 let mut fall_through = false;
                 for arm in &command.arms {
                     let mut matched = fall_through;
@@ -888,12 +918,14 @@ impl Shell {
                         continue;
                     }
                     self.run_list(chunk, &arm.body)?;
+                    status = if arm.body.is_empty() { 0 } else { self.status };
                     match arm.terminator {
                         CaseTerminator::Break => break,
                         CaseTerminator::FallThrough => fall_through = true,
                         CaseTerminator::Continue => fall_through = false,
                     }
                 }
+                self.status = status;
                 Ok(())
             }
             CommandKind::Cond(expression) => {
@@ -1063,7 +1095,7 @@ impl Shell {
             // The commands of an alias are read in its place.
             let source = expansion.text.clone();
             self.expanding.push(expansion);
-            let result = self.run_any_lines(&source, false);
+            let result = self.run_any_lines(&source, Extent::Alias);
             self.expanding.pop();
             self.empty_alias = result == Ok(false);
             return result.map(|_| ());
@@ -1493,10 +1525,12 @@ impl Shell {
     /// Calls `function` with `args` as its positional parameters.
     pub(crate) fn call_function(&mut self, function: &Rc<Function>, args: Vec<Bytes>) -> Exec {
         if self.call_stack.len() >= MAX_CALL_DEPTH {
-            return self.fail(format_args!(
+            self.report(format_args!(
                 "{}: maximum function nesting level exceeded ({MAX_CALL_DEPTH})",
                 lossy(&function.name)
             ));
+            self.status = 1;
+            return Err(Flow::TooDeep);
         }
         let args = std::mem::replace(&mut self.positional, args);
         let loop_depth = std::mem::replace(&mut self.loop_depth, 0);
@@ -1514,9 +1548,7 @@ impl Shell {
         self.call_stack.push(Rc::clone(function));
         let mut result = self.run_command(&function.chunk, &function.body);
         if self.traps.contains_key("RETURN") {
-            if matches!(result, Ok(()) | Err(Flow::Return)) {
-                result = self.run_trap("RETURN").and(result);
-            }
+            result = self.run_return_trap(result);
         } else if let Some(command) = return_trap {
             self.traps.insert("RETURN".to_owned(), command);
         }

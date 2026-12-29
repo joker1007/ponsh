@@ -44,8 +44,9 @@ The options are:
 
 - `-c` *command*: Runs *command*. The first argument after it becomes `$0` and the
   others the positional parameters.
-- `-i`: Asks for an interactive shell. It takes no *script*, and has no effect with `-c`
-  or where there is no terminal.
+- `-i`: Asks for an interactive shell. It takes no *script*. With `-c` the shell reads the
+  startup files, has aliases and job control, and runs *command* without a prompt; without
+  `-c` it has no effect where there is no terminal.
 - `-l`, `--login`: Makes this a login shell, as a name that starts with a dash does.
 - `--norc`: Reads none of the startup files.
 - `--lint` *script ...*: Runs nothing, but writes what in each *script* means another

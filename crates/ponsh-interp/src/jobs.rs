@@ -499,6 +499,14 @@ impl Shell {
         }
     }
 
+    /// Holds the signals back again that [`Shell::release_signals`] let go, for a program
+    /// that did not start after all.
+    pub(crate) fn hold_signals(&self, group: Group) {
+        for signal in self.released_signals(group) {
+            self.reset_signal(signal);
+        }
+    }
+
     /// The signals that an interactive shell holds back and a program started by it in
     /// `group` takes as usual. None for a shell that is not interactive.
     fn released_signals(&self, group: Group) -> impl Iterator<Item = i32> + '_ {
@@ -593,7 +601,11 @@ impl Shell {
             return;
         };
         let _ = ponsh_sys::set_foreground_group(terminal, group);
-        let _ = ponsh_sys::set_process_group(0, group);
+        if ponsh_sys::set_process_group(0, group).is_ok() {
+            // What still runs, as a trap after an `exec` that failed, hands the terminal
+            // back to this group.
+            self.group = group;
+        }
     }
 
     /// Takes the terminal back for the shell, from a job that is gone.
@@ -696,7 +708,7 @@ impl Shell {
                 // The interrupt key ends the whole command line, not the one program.
                 if self.interactive && signal == ponsh_sys::SIGINT {
                     self.status = 128 + signal;
-                    return Err(Flow::Abort);
+                    return Err(Flow::Interrupt);
                 }
             }
             State::Done(_) => {

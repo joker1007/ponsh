@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ponsh_history::{Duplicates, Entry, History, Keeping, Stage};
 use ponsh_syntax::ast::{Arg, CommandKind};
 
+use crate::exec::Extent;
 use crate::shell::{BASH_VERSION, Flow, Shell};
 use crate::util::{lossy, os_str, parse_int};
 
@@ -135,7 +136,7 @@ impl Shell {
         let _ = self.run_pending_traps();
         // Nor is what `fc` ran for a line that was kept out of the history.
         self.line.reran.clear();
-        match self.run_lines(source, true) {
+        match self.run_lines(source, Extent::TopLevel) {
             Err(Flow::Exit) => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         }
@@ -149,7 +150,7 @@ impl Shell {
         self.source_depth += 1;
         self.sources.push(path.clone());
         let outer = self.startup_file.replace(path);
-        let result = self.run_lines(source, true);
+        let result = self.run_lines(source, Extent::TopLevel);
         self.startup_file = outer;
         self.sources.pop();
         self.source_depth -= 1;

@@ -182,9 +182,7 @@ impl Shell {
         let output = self.close_capture(&capture);
         match result {
             // The interrupt key ends the command line, as it does when a subshell dies of it.
-            Err(Flow::Abort) if self.interactive && self.status == 128 + ponsh_sys::SIGINT => {
-                Err(Flow::Abort)
-            }
+            Err(Flow::Interrupt) => Err(Flow::Interrupt),
             // Anything else that ends the function early would have ended the subshell,
             // and no more than that.
             Ok(()) | Err(_) => Ok(Some(output)),

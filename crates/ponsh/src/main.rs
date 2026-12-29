@@ -59,6 +59,8 @@ enum Origin {
     Terminal,
     /// They are the argument of `-c`.
     CommandString,
+    /// They are the argument of `-c`, for a shell that `-i` makes an interactive one.
+    InteractiveCommandString,
     /// They are the file that the name of the invocation names.
     Script,
     /// They were read from the standard input.
@@ -106,7 +108,11 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
         return Ok(Invocation {
             name: args.next().unwrap_or(shell_name),
             source,
-            origin: Origin::CommandString,
+            origin: if asked {
+                Origin::InteractiveCommandString
+            } else {
+                Origin::CommandString
+            },
             args: args.collect(),
             startup,
             login,
@@ -177,8 +183,12 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
         shell.set_login();
     }
     if invocation.origin == Origin::Terminal {
-        interactive::run(&mut shell, invocation.startup);
-        return u8::try_from(shell.finish()).unwrap_or(1);
+        let status = interactive::run(&mut shell, invocation.startup);
+        return u8::try_from(status).unwrap_or(1);
+    }
+    if invocation.origin == Origin::InteractiveCommandString {
+        let status = interactive::run_command(&mut shell, invocation.startup, &invocation.source);
+        return u8::try_from(status).unwrap_or(1);
     }
     // A login shell that nobody types to still sets up the environment of its session,
     // and the file that does can tell the shell to exit.

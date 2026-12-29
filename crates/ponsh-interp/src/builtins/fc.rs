@@ -214,8 +214,9 @@ fn run_again(shell: &mut Shell, command: String) -> Exec<i32> {
     let result = shell.run_text(command.as_bytes());
     shell.line.rerunning = false;
     shell.line.reran.push(command);
-    if !shell.is_interactive() {
-        // Nobody adds the lines of a script: the command is added here.
+    if !shell.is_interactive() || shell.command_string || !shell.options.history {
+        // Nobody adds the lines of a script or of `-c`, or those typed after
+        // `set +o history`: the command is added here.
         let _ = shell.remember("", started);
     }
     result?;
