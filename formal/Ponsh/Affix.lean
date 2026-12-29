@@ -590,10 +590,12 @@ end Affix
 
 /-! ## Telling which patterns have a shortcut -/
 
-/-- The text a pattern is, if every part of it is a character that stands for itself. -/
+/-- The text a pattern is, if every part of it is a character that stands for itself. The
+numbers from 0x110000 stand for bytes that are not valid UTF-8: the search, which goes by
+bytes, could find those within a character. -/
 def literal : List Node → Option (List Nat)
   | [] => some []
-  | .lit c :: p => (literal p).map (c :: ·)
+  | .lit c :: p => if c < 0x110000 then (literal p).map (c :: ·) else none
   | _ => none
 
 theorem literal_eq_some {p : List Node} {l : List Nat} (h : literal p = some l) : p = lits l := by
@@ -602,9 +604,9 @@ theorem literal_eq_some {p : List Node} {l : List Nat} (h : literal p = some l) 
   | cons n p ih =>
     cases n with
     | lit c =>
-      simp only [literal, Option.map_eq_some_iff] at h
-      obtain ⟨l', hl', rfl⟩ := h
-      simp [lits, ih hl'] 
+      simp only [literal, Option.ite_none_right_eq_some, Option.map_eq_some_iff] at h
+      obtain ⟨_, l', hl', rfl⟩ := h
+      simp [lits, ih hl']
     | any => simp [literal] at h
     | star => simp [literal] at h
     | set negated ranges => simp [literal] at h
@@ -633,72 +635,5 @@ theorem Affix.pattern_of {p : List Node} {a : Affix} (h : Affix.of p = some a) :
     · simp only [Option.map_eq_some_iff] at h
       obtain ⟨l, hl, rfl⟩ := h
       simp [Affix.pattern, literal_eq_some hl]
-
-/-! ## The questions as the crate answers them -/
-
-/-- The length of the shortest prefix of `t` that matches `p`. -/
-def shortestPrefix (p : List Node) (t : List Nat) : Option Nat :=
-  match Affix.of p with
-  | some a => a.shortestPrefix t
-  | none => General.shortestPrefix (matchesFast p) t
-
-/-- The length of the longest prefix of `t` that matches `p`. -/
-def longestPrefix (p : List Node) (t : List Nat) : Option Nat :=
-  match Affix.of p with
-  | some a => a.longestPrefix t
-  | none => General.longestPrefix (matchesFast p) t
-
-/-- Where the shortest suffix of `t` that matches `p` starts. -/
-def shortestSuffix (p : List Node) (t : List Nat) : Option Nat :=
-  match Affix.of p with
-  | some a => a.shortestSuffix t
-  | none => General.shortestSuffix (matchesFast p) t
-
-/-- Where the longest suffix of `t` that matches `p` starts. -/
-def longestSuffix (p : List Node) (t : List Nat) : Option Nat :=
-  match Affix.of p with
-  | some a => a.longestSuffix t
-  | none => General.longestSuffix (matchesFast p) t
-
-/-- Where the first part of `t` that matches `p` starts and ends. -/
-def find (p : List Node) (t : List Nat) : Option (Nat × Nat) :=
-  match Affix.of p with
-  | some a => a.find t
-  | none => General.find (matchesFast p) t
-
-theorem shortestPrefix_eq (p : List Node) (t : List Nat) :
-    shortestPrefix p t = General.shortestPrefix (matchesFast p) t := by
-  unfold shortestPrefix
-  cases h : Affix.of p with
-  | none => rfl
-  | some a => rw [← Affix.pattern_of h]; exact a.shortestPrefix_eq t
-
-theorem longestPrefix_eq (p : List Node) (t : List Nat) :
-    longestPrefix p t = General.longestPrefix (matchesFast p) t := by
-  unfold longestPrefix
-  cases h : Affix.of p with
-  | none => rfl
-  | some a => rw [← Affix.pattern_of h]; exact a.longestPrefix_eq t
-
-theorem shortestSuffix_eq (p : List Node) (t : List Nat) :
-    shortestSuffix p t = General.shortestSuffix (matchesFast p) t := by
-  unfold shortestSuffix
-  cases h : Affix.of p with
-  | none => rfl
-  | some a => rw [← Affix.pattern_of h]; exact a.shortestSuffix_eq t
-
-theorem longestSuffix_eq (p : List Node) (t : List Nat) :
-    longestSuffix p t = General.longestSuffix (matchesFast p) t := by
-  unfold longestSuffix
-  cases h : Affix.of p with
-  | none => rfl
-  | some a => rw [← Affix.pattern_of h]; exact a.longestSuffix_eq t
-
-theorem find_eq (p : List Node) (t : List Nat) :
-    find p t = General.find (matchesFast p) t := by
-  unfold find
-  cases h : Affix.of p with
-  | none => rfl
-  | some a => rw [← Affix.pattern_of h]; exact a.find_eq t
 
 end Ponsh.Pattern

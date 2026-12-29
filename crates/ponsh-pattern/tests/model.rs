@@ -1,9 +1,10 @@
 //! The matcher against the model of it that is proved correct in Lean (`formal/`).
 //!
 //! The proofs are about the model: that its matcher decides what matching means, and that
-//! its shortcuts for literal text give what the matcher gives. These tests are what ties
-//! the model to this crate: both are asked about the same patterns and texts, and must agree. They need the program that
-//! `lake build` makes in `formal/`, and are skipped where it has not been built.
+//! its shortcuts, for literal text and for finding prefixes in one reading, give what the
+//! matcher gives. These tests are what ties the model to this crate: both are asked about
+//! the same patterns and texts, and must agree. They need the program that `lake build`
+//! makes in `formal/`, and are skipped where it has not been built.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -150,6 +151,27 @@ fn the_matcher_agrees_with_the_model_on_every_small_case() {
     let mut cases = Vec::with_capacity(patterns.len() * texts.len());
     for pattern in &patterns {
         cases.extend(texts.iter().map(|text| (pattern.clone(), text.clone())));
+    }
+    agree(&cases);
+}
+
+#[test]
+fn the_matcher_agrees_with_the_model_where_the_places_stop_fitting_their_set() {
+    // Up to 127 parts the prefixes are found in one reading, beyond that by trying each.
+    let mut cases = Vec::new();
+    for parts in 124..=130 {
+        let texts: Vec<String> = (parts - 3..=parts + 2)
+            .map(|length| format!("{}a", "b".repeat(length)))
+            .collect();
+        for pattern in [
+            format!("{}*a", "?".repeat(parts - 2)),
+            format!("{}*", "?".repeat(parts - 1)),
+            // Several `*` in a row would be read as one.
+            ["*?".repeat(parts / 2), "?".repeat(parts % 2)].concat(),
+            ["b*".repeat(parts / 2), "?".repeat(parts % 2)].concat(),
+        ] {
+            cases.extend(texts.iter().map(|text| (pattern.clone(), text.clone())));
+        }
     }
     agree(&cases);
 }

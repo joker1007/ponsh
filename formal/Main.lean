@@ -1,4 +1,4 @@
-import Ponsh.Affix
+import Ponsh.Reading
 
 open Ponsh.Pattern
 
@@ -12,7 +12,8 @@ partial def ranges : List Char → List (Nat × Nat) → List (Nat × Nat) × Li
   | [], found => (found.reverse, [])
 
 /-- Reads a pattern in the part of the shell's syntax that the model covers. The brackets
-must be closed, and a `]` or `!` is not among their characters. -/
+must be closed, and a `]` or `!` is not among their characters. Unlike the crate, it keeps
+each of several `*` in a row. -/
 partial def parse : List Char → List Node
   | [] => []
   | '*' :: rest => .star :: parse rest
