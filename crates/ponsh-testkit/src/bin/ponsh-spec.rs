@@ -95,6 +95,7 @@ fn report(path: &Path, case: &SpecCase, outcome: &Outcome) {
             stdout,
             stderr,
             status,
+            ..
         }) => {
             if let Some(expected) = &case.expected.stdout {
                 println!("  expected stdout: {expected:?}");

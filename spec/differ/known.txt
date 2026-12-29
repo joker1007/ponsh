@@ -1,0 +1,219 @@
+# What `make fuzz-diff` finds and does not report. A pattern is a piece of a script that was cut
+# down, with its line breaks written as \n, or several pieces with " ... " between them.
+# "^" in front stands for the start of the script, and "status: " and the like make it a
+# pattern for that kind of difference only. Write them as narrow as they can be: what a
+# pattern matches is not reported, whatever the reason. A pattern of the second part goes
+# away together with the difference.
+
+# ==== What stays: bash is no better here, or only a made-up script can tell. ====
+
+# An expression in a subscript that cannot be evaluated ends a script in bash. Here it ends
+# the line, as other errors in expressions do.
+${a[1/0]}
+
+# What a redirection or a heredoc expands is expanded in the shell itself, not in the copy that
+# runs the command. An assignment there stays, and an error ends more than the command.
+<<< ${x:=
+<<< ${x:?
+<<< ${x?
+<<< "${x:=
+<<E\n${x:?
+<<E\n${x?
+<<E\n${x:=
+
+# The parts of a pipeline are one subshell deep, also those that are a builtin.
+echo "$BASH_SUBSHELL" ... |
+| ... echo "$BASH_SUBSHELL"
+
+# The status of a pipeline in the background with `!` is the opposite of what it gave.
+! { ... & wait
+
+# An error of ${x:?} ends a script with 127 also under `set -e` or in a pipeline.
+set -e ... ${x?
+set -e ... ${x:?
+${x:?} ... |
+${x:?a} ... |
+${x?} ... |
+
+# `declare -p` shows an array without elements as an empty one.
+declare -a a ... declare -p a
+local -a a ... declare -p a
+
+# "$@" in a default inside quotes gives no word if there are no arguments.
+"${x-$@}"
+"${x:+$@}"
+
+# Bash does not notice that what a builtin wrote went nowhere.
+} >&-
+) >&-
+a >&-
+
+# `break` and `continue` in a subshell end it, whatever loop is around it.
+( continue
+( break
+{ continue ... & wait
+{ break ... & wait
+
+# `!` in front of a compound command whose redirection fails.
+^! ... > d
+^! ... < nosuch
+^! ... > nosuch/x
+^! ... > $z
+\n! ... > d
+\n! ... > nosuch/x
+\n! ... > $z
+
+# An assignment to a readonly variable ends the line, also in the condition of a loop.
+{\nreadonly x ... }; do
+
+# A redirection of the shell's own expansions also keeps what expressions assign.
+<<< ${a[(
+<<< $(((
+
+# A syntax error in a process or command substitution gives 127 in bash.
+( [[ -n ==
+( [[ -n =~
+<( echo 1 2 | !
+
+# Braces in the argument of `declare` and the like stand for themselves in what is assigned.
+declare x={
+export x={
+readonly x={
+local x={
+
+# The background ignores the signals of the keyboard, and only bash says so.
+"$BASH" -c 'trap'
+
+# A value that is no expression ends a script in bash if it is used in a subscript.
+${a[x]}
+$((a[x]))
+
+# Without a terminal, only bash says that there is no job control, and what killed a part of
+# the script.
+message: "$BASH" --norc -ic
+message: kill -s USR1
+
+# `let` with an empty argument is false in both, and an error only in bash.
+message: let
+
+# ==== What is to be fixed. ====
+
+# $'...' inside "${x:+...}" stands for itself.
+"${x:+$'
+
+# An assignment in front of `readonly` is gone after it.
+x=a readonly
+
+# `let` and `((` give up the line also when the value of a variable is no expression.
+\nlet x++
+\nlet $1
+
+
+# A command in the background does not read the input that a group around it was given.
+{ cat\n} & wait ... <<<
+
+# `read` empties its variable also when the input is closed.
+read ... <&-
+
+# An assignment in front of `export` is gone after it.
+x=a export
+
+# The status of a script whose EXIT trap fails or calls `exit`.
+status: EXIT
+
+
+# $* and $@ inside a word leave a break in front of what follows them.
+a$*b
+
+# FUNCNAME does not name the files that are read with `.`.
+. ./t ... FUNCNAME
+FUNCNAME ... . ./t
+
+# `let` with a readonly variable gives up the line.
+readonly x ... let
+
+# The DEBUG trap runs less often than in bash, as for the conditions of loops.
+stdout: DEBUG
+
+# `read` in a pipeline in the background does not get the input that is around it.
+read ... | cat ... & wait
+
+# A trap for EXIT that a part of a pipeline sets decides its status.
+EXIT ... |
+
+
+# -e and the other options of `set` are not taken from the command line.
+"$BASH" -ec
+
+# `set -E` and `set -T` have no effect.
+set -E
+set -T
+
+# The ERR trap runs again for the group that the command which failed is in.
+ERR\n{ echo
+
+# `let` and `((` with an error give up the line in place of failing.
+let 1/0
+$((1/0))
+
+# ${!x} without a name in x is empty.
+${!x}
+
+# {v}>&- without a number in v is no error.
+{v}>&-
+
+# ${@: -1} without arguments is not $0.
+${@: -1}
+
+# `cd ''` succeeds.
+cd ''
+
+# A subscript cannot hold &&, || or the like.
+a[ ... &&
+
+# Text with control characters: `trap` quotes it with $'...' and `declare -p` does not.
+trap ' ... \n ... trap
+stdout: $( ... declare -p x
+stdout: \tb' ... declare -p x
+stdout: \tb' ... declare -p a
+
+# `trap` in a trap does not list that one.
+trap 'trap
+
+# `trap` lists the signals after DEBUG and the like.
+USR1 ... DEBUG\ntrap
+
+# A regular expression that is wrong gives 1 in place of 2.
+=~ ?
+=~ *
+=~ $x
+
+# `unset` of an element makes the array.
+unset 'a[0]'
+
+# Under `set -u`, an expression with an unset variable gives 1 in place of 127, and some
+# expansions take it as empty.
+status: set -u
+
+# `declare -g` in a function that has a variable of the same name.
+declare -g
+
+# `read` into a readonly variable gives up the line, and `getopts` writes to it.
+readonly x ... read
+readonly x ... getopts
+readonly x ... declare
+
+# A subscript below the start does not count as a failure under `set -e`.
+a[-1]=
+
+# A `local` of the name of a readonly variable hides it.
+readonly x ... local x
+
+# The ERR trap runs for the condition that ends a loop.
+ERR ... }; do
+
+# An assignment in front of `let` hides what `let` assigns.
+x=a let
+
+# `${x//*/-}` of an empty value is empty.
+//*/-

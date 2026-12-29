@@ -15,7 +15,7 @@ JOBS ?= 1
 spec = target/release/ponsh-spec
 
 .PHONY: help release release-mit pgo install install-pgo \
-	install-man man man-check check fmt lint test spec spec-bash spec-completion spec-tools doc lean fuzz \
+	install-man man man-check check fmt lint test spec spec-bash spec-completion spec-tools doc lean fuzz fuzz-diff \
 	bench bench-scripts bench-syscalls bench-interactive bench-summary
 
 help: ## this list
@@ -112,6 +112,12 @@ lean: ## checks the proofs in formal/ and builds the models the tests use
 # beside it.
 fuzz: ## feeds the parser made-up scripts for FUZZ_TIME seconds in JOBS processes
 	crates/ponsh-syntax/fuzz/run.sh $(FUZZ_TIME) $(JOBS)
+
+# Not part of `make check` either. What is known is in spec/differ/known.txt.
+fuzz-diff: release ## runs made-up scripts in bash and in ponsh for FUZZ_TIME seconds, JOBS at a time
+	cargo run --quiet --release --package ponsh-testkit --bin ponsh-differ -- \
+		--shell $(CURDIR)/target/release/ponsh --known spec/differ/known.txt \
+		--seconds $(FUZZ_TIME) --jobs $(JOBS) $(if $(SEED),--seed $(SEED))
 
 bench: bench-scripts bench-syscalls bench-interactive bench-summary ## every benchmark, kept as LABEL
 

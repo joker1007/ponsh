@@ -2,14 +2,32 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::os::unix::process::CommandExt;
+use std::os::fd::BorrowedFd;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{fmt, io, thread};
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::io::{FdFlags, fcntl_setfd};
+use rustix::process::{
+    Pid, Resource, Rlimit, Signal, WaitId, WaitIdOptions, kill_process_group, setrlimit, waitid,
+};
 
 use crate::spec::SpecCase;
+
+/// What a script may use at most: seconds of the processor, bytes of memory, bytes in a file.
+/// The memory includes the gigabyte that ponsh sets aside for its stack.
+const LIMITS: [(Resource, u64); 4] = [
+    (Resource::Cpu, 20),
+    (Resource::Data, 2 << 30),
+    (Resource::Fsize, 64 << 20),
+    (Resource::Core, 0),
+];
+
+/// The descriptors that scripts use by number. What the runner was itself started with there
+/// is not for them.
+const SCRIPT_FDS: std::ops::Range<i32> = 3..10;
 
 /// How often a running case is checked for completion.
 const POLL_INTERVAL: Duration = Duration::from_micros(200);
@@ -67,6 +85,8 @@ pub struct Output {
     pub stderr: Vec<u8>,
     /// The exit status, or `None` when a signal ended the shell.
     pub status: Option<i32>,
+    /// The signal that ended the shell, if one did.
+    pub signal: Option<i32>,
 }
 
 /// The result of running one case.
@@ -92,52 +112,16 @@ impl Outcome {
 ///
 /// The script runs in an empty temporary directory, which is also `HOME`, with a minimal
 /// environment (`PATH=/usr/bin:/bin`, `LC_ALL=C`, `TZ=UTC`) and no standard input. A script that
-/// outlives `timeout` is killed together with the processes it started.
+/// outlives `timeout` is killed. What it started is
+/// killed when it ends, and it has limits on memory, time and the size of files.
 ///
 /// # Errors
 ///
 /// Fails when the temporary directory cannot be set up or the shell cannot be started.
 pub fn run_case(shell: &Shell, case: &SpecCase, timeout: Duration) -> io::Result<Outcome> {
     let scratch = tempfile::tempdir()?;
-    let work_dir = scratch.path().join("work");
-    let stdout_path = scratch.path().join("stdout");
-    let stderr_path = scratch.path().join("stderr");
-    fs::create_dir(&work_dir)?;
-
-    let mut child = Command::new(&shell.program)
-        .args(&shell.args)
-        .arg("-c")
-        .arg(&case.script)
-        .current_dir(&work_dir)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &work_dir)
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(File::create(&stdout_path)?)
-        .stderr(File::create(&stderr_path)?)
-        .spawn()?;
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            // The script may have started other processes; they share its process group.
-            let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
-            child.wait()?;
-            return Ok(Outcome::TimedOut);
-        }
-        thread::sleep(POLL_INTERVAL);
-    };
-
-    let output = Output {
-        stdout: fs::read(&stdout_path)?,
-        stderr: fs::read(&stderr_path)?,
-        status: status.code(),
+    let Some(output) = run_script(shell, &[&case.script], timeout, scratch.path())? else {
+        return Ok(Outcome::TimedOut);
     };
     let stdout_matches = case
         .expected
@@ -149,4 +133,90 @@ pub fn run_case(shell: &Shell, case: &SpecCase, timeout: Duration) -> io::Result
     } else {
         Ok(Outcome::Fail(output))
     }
+}
+
+/// The directory in `scratch` that [`run_script`] runs a script in.
+pub(crate) fn work_dir(scratch: &Path) -> PathBuf {
+    scratch.join("work")
+}
+
+/// Runs `script`, the text and what the shell takes after it, in the empty directory `scratch`, as [`run_case`] describes. Returns `None`
+/// if it was still running after `timeout`.
+pub(crate) fn run_script(
+    shell: &Shell,
+    script: &[&str],
+    timeout: Duration,
+    scratch: &Path,
+) -> io::Result<Option<Output>> {
+    let work_dir = work_dir(scratch);
+    let stdout_path = scratch.join("stdout");
+    let stderr_path = scratch.join("stderr");
+    fs::create_dir(&work_dir)?;
+
+    let mut command = Command::new(&shell.program);
+    command
+        .args(&shell.args)
+        .arg("-c")
+        .args(script)
+        .current_dir(&work_dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &work_dir)
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .stdin(Stdio::null())
+        .stdout(File::create(&stdout_path)?)
+        .stderr(File::create(&stderr_path)?);
+    #[expect(
+        unsafe_code,
+        reason = "the standard library offers no stable way to give a child a session of its own"
+    )]
+    // SAFETY: the closure runs between fork and exec, where only async-signal-safe calls are
+    // allowed. It makes system calls alone and neither allocates nor takes a lock. A borrowed
+    // descriptor is used for one call, which fails if it is not open.
+    unsafe {
+        // Without a terminal of its own, an interactive shell in the script would take the
+        // one that the tests are run from.
+        command.pre_exec(|| {
+            rustix::process::setsid()?;
+            for (resource, most) in LIMITS {
+                let limit = Rlimit {
+                    current: Some(most),
+                    maximum: Some(most),
+                };
+                setrlimit(resource, limit)?;
+            }
+            for fd in SCRIPT_FDS {
+                let fd = BorrowedFd::borrow_raw(fd);
+                let _ = fcntl_setfd(fd, FdFlags::CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+
+    let group = Pid::from_child(&child);
+    let deadline = Instant::now() + timeout;
+    // The shell is not taken off the list of processes before its group is killed, so that
+    // the number still belongs to it.
+    let look = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    while waitid(WaitId::Pid(group), look)?.is_none() {
+        if Instant::now() >= deadline {
+            // The script may have started other processes; they share its process group.
+            let _ = kill_process_group(group, Signal::KILL);
+            child.wait()?;
+            return Ok(None);
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+
+    // What the script left running could still write to the directory that is about to go.
+    let _ = kill_process_group(group, Signal::KILL);
+    let status = child.wait()?;
+    Ok(Some(Output {
+        stdout: fs::read(&stdout_path)?,
+        stderr: fs::read(&stderr_path)?,
+        status: status.code(),
+        signal: status.signal(),
+    }))
 }
