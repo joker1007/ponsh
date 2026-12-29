@@ -535,28 +535,25 @@ echo $((a); (b) ) $(( (1) + 2 ))
 )
 =====
 a[1 b; c]=d; e[1 |
-f]=g; h[ $(i; j | k) + `l; m` ]=n; o[x
+f]=g; h[ $(i; j | k) + `l; m` ]=n; o[x y]z
 --- tree
-(simple (w "a[1") (w "b"))
-(simple (w "c]=d"))
-(pipeline (simple (w "e[1")) | (simple (w "f]=g")))
+(simple (assign "a" (subscript (w "1 b; c")) = (w "d")))
+(simple (assign "e" (subscript (w "1 |\nf")) = (w "g")))
 (simple (assign "h" (subscript (w " " (command (list (simple (w "i")) (pipeline (simple (w "j")) | (simple (w "k"))))) " + " (backquote "`l; m`") " ")) = (w "n")))
-(simple (w "o[x"))
+(simple (w "o[" "x y" "]" "z"))
 --- printed
-a[1 b
-c]=d
-e[1 | f]=g
+a[1 b; c]=d
+e[1 |
+f]=g
 h[ $(i; j | k) + `l; m` ]=n
-o[x
+o[x y]z
 =====
 u[$${a; b}]=c; v[$$(d)]=e
 --- tree
-(simple (w "u[" (param "$") "{a"))
-(simple (w "b}]=c"))
+(simple (assign "u" (subscript (w (param "$") "{a; b}")) = (w "c")))
 (simple (assign "v" (subscript (w (param "$") "(d)")) = (w "e")))
 --- printed
-u[$${a
-b}]=c
+u[$${a; b}]=c
 v[$$(d)]=e
 =====
 case a in k[$c]=x | b=c) d;; (e[1]=f) ;; esac; echo ${a:-$(b })} ${a:-`c }`} "${g:-'}'}" ${h:-'}'}
@@ -578,3 +575,19 @@ m['x y']=1 m["a b"]+=2 m[$'c\'d e']=3 cmd n['x y']=1
 (simple (assign "m" (subscript (w (single-quoted "'x y'"))) = (w "1")) (assign "m" (subscript (w (double-quoted "a b"))) += (w "2")) (assign "m" (subscript (w (ansi-c "$'c\\'d e'"))) = (w "3")) (w "cmd") (w "n[" (single-quoted "'x y'") "]=" "1"))
 --- printed
 m['x y']=1 m["a b"]+=2 m[$'c\'d e']=3 cmd n['x y']=1
+=====
+a[1;2]() { :; }; b[1&2]+ () { :; }; function c[1] { :; }
+--- tree
+(function "a[1;2]" (brace (list (simple (w ":")))))
+(function "b[1&2]+" (brace (list (simple (w ":")))))
+(function "c[1]" (brace (list (simple (w ":")))))
+--- printed
+a[1;2] () {
+  :
+}
+b[1&2]+ () {
+  :
+}
+function c[1] () {
+  :
+}

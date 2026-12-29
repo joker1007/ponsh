@@ -61,6 +61,7 @@ const INCOMPLETE: &[(&str, &str)] = &[
         "unterminated arithmetic expansion starting at byte 5",
     ),
     ("a=(1 2", "unterminated array starting at byte 2"),
+    ("a[1; b", "unterminated subscript starting at byte 1"),
     ("((1+", "unterminated arithmetic command starting at byte 0"),
     (
         "echo $((1+",
@@ -199,13 +200,12 @@ fn deep_nesting_is_an_error_and_not_a_stack_overflow() {
 /// must not double the work at each level: this source would take 2^40 steps.
 #[test]
 fn words_that_only_look_like_assignments_do_not_multiply_the_work() {
-    let mut source = String::from("x");
-    for _ in 0..40 {
-        source = format!("a[$({source}) b");
-    }
-    // Whether this depth is accepted depends on the stack the build uses per level.
-    if let Err(error) = parse(&source) {
-        assert_eq!(error.kind(), ParseErrorKind::NestingTooDeep, "{error}");
+    let nested = |open: &str, close: &str| format!("{}x{}", open.repeat(40), close.repeat(40));
+    for source in [nested("y a[$(", ") b"), nested("a[$(", ") b]c")] {
+        // Whether this depth is accepted depends on the stack the build uses per level.
+        if let Err(error) = parse(&source) {
+            assert_eq!(error.kind(), ParseErrorKind::NestingTooDeep, "{error}");
+        }
     }
 }
 

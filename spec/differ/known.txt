@@ -137,9 +137,6 @@ ${@: -1}
 # `cd ''` succeeds.
 cd ''
 
-# A subscript cannot hold &&, || or the like.
-a[ ... &&
-
 # Text with control characters: `trap` quotes it with $'...' and `declare -p` does not.
 trap ' ... \n ... trap
 stdout: $( ... declare -p x

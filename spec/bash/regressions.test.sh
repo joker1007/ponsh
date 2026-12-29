@@ -765,3 +765,34 @@ command: source f | show name | source
 f|name|1
 ./deff
 ## END
+
+#### the subscript of an assignment reaches to the bracket that closes it
+a[1&&1]=x; a[2|0]+=y; a[ 5 > 4 ? 3 : 0 ]=z b[1||0]=w; echo "${!a[*]} ${a[*]} ${!b[*]}"
+a=([1&&0]=p [4&4]=q); echo "${!a[*]}"; i=1; a[i&&i]=r true; if a[1|2]=s; then echo "${a[3]}"; fi
+a[1
++1]=t; echo "${a[2]}"; (a[1|2]=u; echo "${a[3]}")
+declare -A m; m[a&&b]=1 m[c;d]=2; m[(]=3; echo "${m[a&&b]} ${m[c;d]} ${m["("]}"
+echo a[1&&echo b]
+## STDOUT:
+1 2 3 x y z 1
+0 4
+s
+t
+u
+1 2 3
+a[1
+b]
+## END
+
+#### a command that starts like an element of an array is one word
+"$BASH" -c 'a[1 && 2]x y || echo $?; a[1 | cat]; echo $?; [a && echo b]' 2>/dev/null
+"$BASH" -c 'echo start
+a[1 && echo no' 2>/dev/null; echo $?
+a=([1 2] b [ c ]); echo "${#a[@]} ${a[2]}"
+## STDOUT:
+127
+127
+start
+2
+3 [ c ]
+## END

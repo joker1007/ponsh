@@ -129,7 +129,9 @@ pub(crate) struct PendingHereDoc {
 /// Where the next word stands in its command, as far as the lexer can tell without the grammar.
 ///
 /// Like bash, the lexer lets the subscript of an assignment hold blanks, as in `a[i + 1]=x`,
-/// only where an assignment can stand. Elsewhere the same text is several words.
+/// only where an assignment can stand. Elsewhere the same text is several words. At the start
+/// of a command it can hold any character, and the word goes on to the bracket that closes it
+/// also when no assignment follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Position {
     /// Before the command name.
@@ -183,12 +185,19 @@ pub(crate) enum ArithEnd {
     /// An unbalanced `)` or a `;` outside parentheses, as in the header of a C-style `for`.
     Section,
     /// An unbalanced `]`, or what ends a command: the subscript of an assignment. Quotes
-    /// are quotes here, as in `a['x y']=1`. Unless `spaced`, a blank or an operator
-    /// character ends it too, as it ends an ordinary word.
-    Assign {
-        /// Blanks and redirection characters are part of the subscript.
-        spaced: bool,
-    },
+    /// are quotes here, as in `a['x y']=1`.
+    Assign(SubscriptText),
+}
+
+/// Which characters the subscript of an assignment can hold as they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubscriptText {
+    /// Those of an ordinary word.
+    Word,
+    /// Also blanks, parentheses and redirection characters.
+    Spaced,
+    /// All of them.
+    Any,
 }
 
 enum Backslash {
@@ -548,14 +557,45 @@ impl Parser<'_> {
         if name_end == start && !(self.array && self.cur() == Some(b'[')) {
             return Ok(None);
         }
+        let literal = |from, to| WordPart {
+            span: Span::new(from, to),
+            kind: WordPartKind::Literal,
+        };
         let mut index = name_end;
         let mut brackets = None;
         if self.byte(index) == Some(b'[') {
             // A redirection target is never an assignment.
-            let spaced = self.array || (!self.redirect_target && self.position != Position::Args);
-            let Some((word, close)) = self.assignment_subscript(index + 1, spaced)? else {
-                return Ok(None);
+            let position = if self.redirect_target {
+                Position::Args
+            } else {
+                self.position
             };
+            let to_the_bracket = if self.array {
+                name_end == start
+            } else {
+                position == Position::CommandStart
+            };
+            let (word, close) = if to_the_bracket {
+                self.bracketed_subscript(index)?
+            } else {
+                let text = if self.array || position == Position::Declaration {
+                    SubscriptText::Spaced
+                } else {
+                    SubscriptText::Word
+                };
+                let Some(subscript) = self.assignment_subscript(index + 1, text)? else {
+                    return Ok(None);
+                };
+                subscript
+            };
+            if to_the_bracket && !self.assigns_after(close) {
+                // The word is an ordinary one, and goes on behind the bracket.
+                parts.push(literal(start, index + 1));
+                parts.extend(word.parts);
+                parts.push(literal(close, close + 1));
+                self.pos = close + 1;
+                return Ok(None);
+            }
             brackets = Some((index + 1, close, word));
             index = close + 1;
         }
@@ -566,10 +606,6 @@ impl Parser<'_> {
         }
         let value_start = index + 1;
 
-        let literal = |from, to| WordPart {
-            span: Span::new(from, to),
-            kind: WordPartKind::Literal,
-        };
         let subscript = if let Some((open, close, word)) = brackets {
             parts.push(literal(start, open));
             // The word keeps a copy of these parts, for when it turns out to be an argument.
@@ -590,6 +626,25 @@ impl Parser<'_> {
         }))
     }
 
+    /// Whether `=` or `+=` follows the bracket at `close`.
+    fn assigns_after(&self, close: usize) -> bool {
+        let after = close + 1 + usize::from(self.byte(close + 1) == Some(b'+'));
+        self.byte(after) == Some(b'=')
+    }
+
+    /// Lexes what is between the bracket at `open` and the one that closes it, for a word
+    /// that nothing ends before that. Returns it and the offset of the closing bracket. The
+    /// lexer stands where it stood.
+    fn bracketed_subscript(&mut self, open: usize) -> Result<(Word, usize)> {
+        let start = mem::replace(&mut self.pos, open + 1);
+        let word = self.word(Mode::Arith(ArithEnd::Assign(SubscriptText::Any)))?;
+        let close = mem::replace(&mut self.pos, start);
+        if self.byte(close) != Some(b']') {
+            return self.unterminated(open, "subscript");
+        }
+        Ok((word, close))
+    }
+
     /// Lexes the subscript of an assignment, which opens just before `open`.
     ///
     /// Returns the subscript and the offset of its `]`, or `None` when the text is not the
@@ -598,7 +653,11 @@ impl Parser<'_> {
     /// The subscript is lexed as it will be read, and not searched for by a simpler scan: a
     /// scan that disagreed with the lexer about a quote would let text far behind the word
     /// decide how the word is read.
-    fn assignment_subscript(&mut self, open: usize, spaced: bool) -> Result<Option<(Word, usize)>> {
+    fn assignment_subscript(
+        &mut self,
+        open: usize,
+        text: SubscriptText,
+    ) -> Result<Option<(Word, usize)>> {
         if self.failed_subscripts.contains(&open) {
             return Ok(None);
         }
@@ -606,13 +665,12 @@ impl Parser<'_> {
         let (heredocs, pending) = (self.heredocs.len(), self.pending.len());
         let last_end = self.last_end;
         self.pos = open;
-        let result = self.word(Mode::Arith(ArithEnd::Assign { spaced }));
+        let result = self.word(Mode::Arith(ArithEnd::Assign(text)));
         let close = self.pos;
         self.pos = start;
         match result {
             Ok(word) if self.byte(close) == Some(b']') => {
-                let after = close + 1 + usize::from(self.byte(close + 1) == Some(b'+'));
-                if self.byte(after) == Some(b'=') {
+                if self.assigns_after(close) {
                     return Ok(Some((word, close)));
                 }
             }
@@ -824,15 +882,19 @@ impl Parser<'_> {
                 }
                 Mode::Arith(end) => {
                     let (open, close) = match end {
-                        ArithEnd::Bracket | ArithEnd::Subscript | ArithEnd::Assign { .. } => {
+                        ArithEnd::Bracket | ArithEnd::Subscript | ArithEnd::Assign(_) => {
                             (b'[', b']')
                         }
                         ArithEnd::Paren | ArithEnd::Section => (b'(', b')'),
                     };
-                    if let ArithEnd::Assign { spaced } = end
-                        && (matches!(byte, b'\n' | b';' | b'&' | b'|')
-                            || (!spaced && is_meta(byte)))
-                    {
+                    let ends = match end {
+                        ArithEnd::Assign(SubscriptText::Word) => is_meta(byte),
+                        ArithEnd::Assign(SubscriptText::Spaced) => {
+                            matches!(byte, b'\n' | b';' | b'&' | b'|')
+                        }
+                        _ => false,
+                    };
+                    if ends {
                         break;
                     }
                     if byte == b'}' && end == ArithEnd::Subscript {
@@ -856,7 +918,7 @@ impl Parser<'_> {
                 Mode::Normal
                     | Mode::Regex
                     | Mode::Param { quoted: false, .. }
-                    | Mode::Arith(ArithEnd::Assign { .. })
+                    | Mode::Arith(ArithEnd::Assign(_))
             );
             let kind = match byte {
                 // More input always completes this: the next character is quoted, or a line

@@ -8,7 +8,7 @@ use crate::ast::{
     FunctionDef, HereDoc, List, ListItem, LoopCommand, Pipe, Pipeline, Redirect, RedirectFd,
     RedirectOp, RedirectTarget, Script, SimpleCommand, TimeFormat, Word,
 };
-use crate::parser::{RESERVED_WORDS, plain_text};
+use crate::parser::{RESERVED_WORDS, parse, plain_text};
 
 /// Writes `script` as source text in a canonical layout: one command per line, compound
 /// commands spread over several lines and indented by two spaces.
@@ -44,7 +44,7 @@ pub fn print(script: &Script, source: &str) -> String {
 #[must_use]
 pub fn print_function(name: &[u8], body: &Command, heredocs: &[HereDoc], source: &[u8]) -> Vec<u8> {
     let mut printer = Printer::new(source, heredocs);
-    if !is_plain_function_name(name) {
+    if !is_plain_function_name(name) && !is_only_a_command_word(name) {
         printer.out.push_str("function ");
     }
     printer.out.0.extend_from_slice(name);
@@ -111,6 +111,25 @@ fn is_plain_function_name(name: &[u8]) -> bool {
         && name
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || !byte.is_ascii() || b"_-.:".contains(byte))
+}
+
+/// Returns whether `name` is one word at the start of a command and not behind `function`,
+/// as `a[1;2]` is.
+fn is_only_a_command_word(name: &[u8]) -> bool {
+    if !name.contains(&b'[') || !name.iter().any(|byte| b" \t\n;&|()<>".contains(byte)) {
+        return false;
+    }
+    let is_word = |text: &[u8], word: Span| {
+        parse(text).is_ok_and(|script| {
+            let [item] = script.items.as_slice() else {
+                return false;
+            };
+            matches!(&item.list.first.first.kind, CommandKind::Simple(simple)
+                if matches!(simple.args.last(), Some(Arg::Word(last)) if last.span == word))
+        })
+    };
+    let argument = [b"x ", name].concat();
+    is_word(name, Span::new(0, name.len())) && !is_word(&argument, Span::new(2, argument.len()))
 }
 
 impl<'a> Printer<'a> {
@@ -345,8 +364,10 @@ impl<'a> Printer<'a> {
             self.text(function.name);
             self.out.push_str("() ");
         } else {
+            if !is_only_a_command_word(function.name.bytes(self.source)) {
+                self.out.push_str("function ");
+            }
             // The space keeps a name such as `a+` from reading as a pattern group.
-            self.out.push_str("function ");
             self.text(function.name);
             self.out.push_str(" () ");
         }
