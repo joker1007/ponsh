@@ -26,6 +26,9 @@ pub(crate) fn char_width(first: u8) -> usize {
 /// A byte that does not start a valid UTF-8 sequence is a character of its own.
 pub(crate) fn char_len(bytes: &[u8]) -> usize {
     let width = char_width(bytes[0]);
+    if width == 1 {
+        return 1;
+    }
     let valid = bytes
         .get(..width)
         .is_some_and(|sequence| std::str::from_utf8(sequence).is_ok());
