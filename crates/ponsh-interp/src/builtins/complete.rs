@@ -220,7 +220,7 @@ pub(super) fn complete(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut spec = request.spec;
     // What the files of the bash-completion package set up gives way to other sources.
     spec.packaged = shell.sources.last().is_some_and(|file| {
-        let file = lossy(file);
+        let file = lossy(&file.path);
         file.contains("bash-completion") || file.contains("bash_completion")
     });
     if let Some(which) = request.special {

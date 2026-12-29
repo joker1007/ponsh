@@ -116,10 +116,6 @@ x=a export
 # The status of a script whose EXIT trap fails or calls `exit`.
 status: EXIT
 
-# FUNCNAME does not name the files that are read with `.`.
-. ./t ... FUNCNAME
-FUNCNAME ... . ./t
-
 # The DEBUG trap runs less often than in bash, as for the conditions of loops.
 stdout: DEBUG
 

@@ -172,3 +172,24 @@ f; eval 'eval "echo \$LINENO"'; x=$(eval 'echo $LINENO'); echo "$x"
 6
 6
 ## END
+
+#### caller and BASH_LINENO know the line a file is read from
+echo 'echo "${BASH_LINENO[*]}"; caller; caller 0; caller 1; caller 2; echo $?' > show
+printf '%s\n' 'f() {' '  . ./show' '}' 'f' '. ./show' > main.sh
+"$BASH" main.sh
+"$BASH" -c '
+. ./show'
+## STDOUT:
+2 4 0
+2 main.sh
+2 f main.sh
+4 main main.sh
+1
+5 0
+5 main.sh
+5 main main.sh
+1
+2
+2 NULL
+1
+## END

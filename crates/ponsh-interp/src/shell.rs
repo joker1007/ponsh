@@ -91,9 +91,36 @@ pub(crate) struct Function {
     pub(crate) name: Bytes,
     pub(crate) chunk: Chunk,
     pub(crate) body: Command,
-    /// The file it was defined in, if it was read from one.
+    /// The file it was defined in, or the name of the shell.
     pub(crate) file: Bytes,
 }
+
+/// A file that `.` is reading.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceFile {
+    pub(crate) path: Bytes,
+    /// The line it is read from.
+    pub(crate) line: i64,
+    /// How many functions were running when it was opened.
+    pub(crate) calls: usize,
+}
+
+/// One of the calls that led to where the shell is.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Frame<'a> {
+    /// What `FUNCNAME` shows for it.
+    pub(crate) name: &'a [u8],
+    /// The file that the commands are in.
+    pub(crate) file: &'a [u8],
+    /// The line it was called from.
+    pub(crate) line: i64,
+}
+
+/// The name of a file read by `.` among those of the functions.
+const SOURCE_FRAME: &[u8] = b"source";
+
+/// The name of the script among those of the functions.
+const SCRIPT_FRAME: &[u8] = b"main";
 
 /// A command that `coproc` started, with the pipes to and from it.
 #[derive(Debug, Clone)]
@@ -241,7 +268,9 @@ pub struct Shell {
     /// What `complete` has set up.
     pub(crate) completions: crate::complete::Completions,
     /// The files being read by `.`, innermost last.
-    pub(crate) sources: Vec<Bytes>,
+    pub(crate) sources: Vec<SourceFile>,
+    /// The file the shell was started with, if it was.
+    pub(crate) script: Option<Bytes>,
     /// The options of `set -o` that are kept and have no effect.
     pub(crate) other_options: BTreeMap<&'static str, bool>,
     /// The options of `shopt` that are kept and have no effect.
@@ -372,6 +401,7 @@ impl Shell {
             line: crate::line::Line::default(),
             completions: crate::complete::Completions::default(),
             sources: Vec::new(),
+            script: None,
             other_options: crate::builtins::OTHER_SET_OPTIONS.iter().copied().collect(),
             other_shopts: crate::builtins::OTHER_SHOPTS.iter().copied().collect(),
             modes: None,
@@ -557,17 +587,17 @@ impl Shell {
                     i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
                 }),
             "FUNCNAME" => {
-                return self
-                    .call_stack
-                    .last()
-                    .map(|function| Cow::Borrowed(function.name.as_slice()));
+                let function = self.call_stack.last()?;
+                return Some(Cow::Borrowed(match self.innermost_source() {
+                    Some(_) => SOURCE_FRAME,
+                    None => function.name.as_slice(),
+                }));
             }
             "PIPESTATUS" => i64::from(self.pipestatus.first().copied().unwrap_or(self.status)),
             "SHELLOPTS" => return Some(Cow::Owned(self.shell_options().into_bytes())),
             "BASHOPTS" => return Some(Cow::Owned(self.shopt_options().into_bytes())),
             "BASH_SUBSHELL" => i64::from(self.subshell_depth),
             "BASH_COMMAND" => return Some(Cow::Owned(self.current_command())),
-            "BASH_LINENO" => self.call_lines.last().copied()?,
             "EPOCHREALTIME" => {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
                 let now = now.unwrap_or_default();
@@ -584,9 +614,9 @@ impl Shell {
                 let entries = self.history.as_ref().map_or(0, ponsh_history::History::len);
                 i64::try_from(entries).unwrap_or(i64::MAX).saturating_add(1)
             }
-            "BASH_SOURCE" => {
-                let files = self.dynamic_array(name)?;
-                return files.into_iter().next().map(Cow::Owned);
+            "BASH_SOURCE" | "BASH_LINENO" => {
+                let items = self.dynamic_array(name)?;
+                return items.into_iter().next().map(Cow::Owned);
             }
             _ => {
                 let name = self.resolve(name);
@@ -642,33 +672,78 @@ impl Shell {
         }
     }
 
+    /// Notes that the file `path` is read from here on. It is popped off `sources` after that.
+    pub(crate) fn enter_source(&mut self, path: Bytes) {
+        self.sources.push(SourceFile {
+            path,
+            line: self.line_number(),
+            calls: self.call_stack.len(),
+        });
+    }
+
+    /// The file being read by `.`, unless a function is running that was called since.
+    fn innermost_source(&self) -> Option<&SourceFile> {
+        let source = self.sources.last()?;
+        (source.calls == self.call_stack.len()).then_some(source)
+    }
+
+    /// The file that what is being run comes from, for the functions it defines.
+    pub(crate) fn current_file(&self) -> &[u8] {
+        if let Some(source) = self.innermost_source() {
+            &source.path
+        } else if let Some(function) = self.call_stack.last() {
+            &function.file
+        } else if let Some(script) = &self.script {
+            script
+        } else if self.interactive {
+            SCRIPT_FRAME
+        } else {
+            &self.name
+        }
+    }
+
+    /// What `show` makes of each function that is running and each file that is being read,
+    /// innermost first, and then of the script.
+    pub(crate) fn frames<T>(&self, show: impl Fn(Frame) -> T) -> Vec<T> {
+        let mut shown = Vec::with_capacity(self.call_stack.len() + self.sources.len() + 1);
+        let mut calls = self.call_stack.iter().zip(&self.call_lines).rev();
+        let mut running = self.call_stack.len();
+        let function = |(function, &line): (&Rc<Function>, &i64)| {
+            show(Frame {
+                name: &function.name,
+                file: &function.file,
+                line,
+            })
+        };
+        for source in self.sources.iter().rev() {
+            shown.extend(calls.by_ref().take(running - source.calls).map(function));
+            running = source.calls;
+            shown.push(show(Frame {
+                name: SOURCE_FRAME,
+                file: &source.path,
+                line: source.line,
+            }));
+        }
+        shown.extend(calls.map(function));
+        if let Some(script) = &self.script {
+            // The script itself was not called.
+            shown.push(show(Frame {
+                name: SCRIPT_FRAME,
+                file: script,
+                line: 0,
+            }));
+        }
+        shown
+    }
+
     /// The elements of an array the shell computes when it is read.
     fn dynamic_array(&self, name: &str) -> Option<Vec<Bytes>> {
         match name {
-            "FUNCNAME" => {
-                let functions = self.call_stack.iter().rev();
-                let mut names: Vec<Bytes> =
-                    functions.map(|function| function.name.clone()).collect();
-                if !names.is_empty() && !self.command_string {
-                    // Below every function is the script itself.
-                    names.push(b"main".to_vec());
-                }
-                Some(names)
-            }
-            "BASH_SOURCE" => {
-                // The files the running functions were defined in, then the files being
-                // read.
-                let functions = self.call_stack.iter().rev();
-                let mut files: Vec<Bytes> =
-                    functions.map(|function| function.file.clone()).collect();
-                files.extend(self.sources.iter().rev().cloned());
-                Some(files)
-            }
-            "BASH_LINENO" => {
-                // Where each function was called from; the script itself was not called.
-                let lines = self.call_lines.iter().rev().copied().chain([0]);
-                Some(lines.map(int_bytes).collect())
-            }
+            // Outside functions there are no names, also in a file that is being read.
+            "FUNCNAME" if self.call_stack.is_empty() => Some(Vec::new()),
+            "FUNCNAME" => Some(self.frames(|frame| frame.name.to_vec())),
+            "BASH_SOURCE" => Some(self.frames(|frame| frame.file.to_vec())),
+            "BASH_LINENO" => Some(self.frames(|frame| int_bytes(frame.line))),
             "PIPESTATUS" if self.pipestatus.is_empty() => {
                 Some(vec![int_bytes(i64::from(self.status))])
             }

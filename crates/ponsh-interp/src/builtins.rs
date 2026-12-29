@@ -1033,7 +1033,7 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     // Only what this file sets counts, or a file that it reads without arguments.
     shell.positional_set = false;
     shell.source_depth += 1;
-    shell.sources.push(path.unwrap_or_default());
+    shell.enter_source(path.unwrap_or_default());
     // The trap for every command is not for those of the file, unless it sets one itself.
     let debug_trap = (!shell.options.functrace)
         .then(|| shell.traps.remove("DEBUG"))
@@ -1173,26 +1173,31 @@ fn caller(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         Some(Some(frame)) => usize::try_from(frame).unwrap_or(usize::MAX),
         Some(None) => return usage(shell, args, "invalid number"),
     };
-    let lines = shell.elements("BASH_LINENO");
-    let (names, files) = (shell.elements("FUNCNAME"), shell.elements("BASH_SOURCE"));
-    // The script itself was called from nowhere.
-    let Some(line) = lines.get(frame).filter(|_| frame < shell.call_stack.len()) else {
+    let calls = shell.call_stack.len() + shell.sources.len();
+    let mut frames = shell
+        .frames(|frame| (frame.name.to_vec(), frame.file.to_vec(), frame.line))
+        .into_iter()
+        .skip(frame);
+    let Some((_, _, line)) = frames.next().filter(|_| frame < calls) else {
         // A script file counts as a caller of what is at its top; a command string does not.
-        if operands.is_empty() && !shell.command_string {
+        if operands.is_empty() && shell.script.is_some() {
             return Ok(print(shell, b"0 NULL\n"));
         }
         return Ok(1);
     };
-    let name = frame.checked_add(1).and_then(|at| names.get(at));
-    let file = frame.checked_add(1).and_then(|at| files.get(at));
-    let file = file.map_or_else(|| b"NULL".to_vec(), Clone::clone);
-    let mut text = line.clone();
-    if !operands.is_empty() {
-        text.push(b' ');
-        text.extend_from_slice(name.map_or(b"main".as_slice(), Vec::as_slice));
-    }
+    let caller = frames.next();
+    let mut text = int_bytes(line);
     text.push(b' ');
-    text.extend_from_slice(&file);
+    if operands.is_empty() {
+        text.extend_from_slice(caller.as_ref().map_or(b"NULL", |(_, file, _)| file));
+    } else {
+        let Some((name, file, _)) = caller else {
+            return Ok(1);
+        };
+        text.extend_from_slice(&name);
+        text.push(b' ');
+        text.extend_from_slice(&file);
+    }
     text.push(b'\n');
     Ok(print(shell, &text))
 }

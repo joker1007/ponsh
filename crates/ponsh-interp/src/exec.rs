@@ -218,7 +218,7 @@ impl Shell {
 
     /// Runs `source`, the contents of the script `path`, and returns the exit status.
     pub fn run_file(&mut self, path: Vec<u8>, source: &[u8]) -> i32 {
-        self.sources.push(path);
+        self.script = Some(path);
         self.run(source)
     }
 
@@ -997,7 +997,7 @@ impl Shell {
                     name: name.clone(),
                     chunk: chunk.clone(),
                     body: (*definition.body).clone(),
-                    file: self.sources.last().cloned().unwrap_or_default(),
+                    file: self.current_file().to_vec(),
                 };
                 self.functions.insert(name, Rc::new(function));
                 self.status = 0;

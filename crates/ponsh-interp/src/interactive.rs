@@ -148,7 +148,7 @@ impl Shell {
     pub fn run_startup_file(&mut self, path: Vec<u8>, source: &[u8]) -> ControlFlow<()> {
         let _ = self.run_pending_traps();
         self.source_depth += 1;
-        self.sources.push(path.clone());
+        self.enter_source(path.clone());
         let outer = self.startup_file.replace(path);
         // What the shell was started with is for what it is to run: a command that fails here
         // does not end it.

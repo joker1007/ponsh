@@ -744,3 +744,24 @@ f() { local -r x=1; declare -g x=2; echo "$x"; }; f; echo "$x"
 1
 2
 ## END
+
+#### FUNCNAME and BASH_SOURCE show the files that are read with .
+echo 'echo "$1: ${FUNCNAME[*]} | ${BASH_SOURCE[*]##*/} | $FUNCNAME"' > show
+echo '. ./show in-lib; lf() { . ./show in-lf; }; lf' > lib
+echo '. ./show top; . ./lib; f() { . ./lib; }; f; lf; echo "[$FUNCNAME]"' > main.sh
+"$BASH" main.sh
+"$BASH" -c 'f() { . ./show command; echo "${FUNCNAME[*]}|${BASH_SOURCE[*]}|${#BASH_LINENO[@]}"; }; f' name
+echo 'inner() { echo "${BASH_SOURCE[0]}"; }' > deff
+echo 'load() { . ./deff; }; load; inner' > main.sh; "$BASH" main.sh
+## STDOUT:
+top:  | show main.sh | 
+in-lib:  | show lib main.sh | 
+in-lf: source lf source main | show lib lib main.sh | source
+in-lib: source source f main | show lib main.sh main.sh | source
+in-lf: source lf source f main | show lib lib main.sh main.sh | source
+in-lf: source lf main | show lib main.sh | source
+[]
+command: source f | show name | source
+f|name|1
+./deff
+## END
