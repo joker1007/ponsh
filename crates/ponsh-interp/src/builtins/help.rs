@@ -75,7 +75,7 @@ const USAGE: &[(&str, &str)] = &[
         "history",
         "history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]",
     ),
-    ("hook", "hook [-d] [name [function]]"),
+    ("hook", "hook add|remove event function | hook list [event]"),
     (
         "jobs",
         "jobs [-lnprs] [jobspec ...] or jobs -x command [args]",
