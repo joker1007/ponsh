@@ -215,6 +215,7 @@ commit both.
 | `make spec-bash` | The same cases run by bash, which is what they describe. |
 | `make spec-completion` | The test suite of the [bash-completion](https://github.com/scop/bash-completion) package, run in bash and in ponsh. A test that bash passes on this machine and ponsh does not has to be listed in `spec/bash-completion/known-failures.txt`, so the completions that work keep working. The package (GPL) is fetched into `target/`, and its tests need [uv](https://docs.astral.sh/uv/). Not part of `make check`. |
 | `make lean` | Checks the Lean 4 proofs in `formal/` and builds the models of the pattern matcher and of quoting (`printf %q`, `${x@Q}`). `make test` then compares the Rust code with the proved models on generated inputs. Needs [elan](https://github.com/leanprover/elan). |
+| `make fuzz FUZZ_TIME=60 JOBS=1` | Feeds the parser made-up scripts with libFuzzer, on a stable toolchain: no input may make it panic, a printed script has to parse to the same tree, and reading line by line has to agree with reading the whole. An input that fails is kept in `crates/ponsh-syntax/fuzz/artifacts/`. Not part of `make check`. |
 | `make bench LABEL=name` | All benchmarks, kept in `bench/results/name/`. Needs hyperfine, strace and jq; dash and the PGO build take part when they are there. |
 | `make bench-scripts` | Times `bench/scripts/*.sh` in every shell. |
 | `make bench-syscalls` | Counts the system calls and processes of start-up. |

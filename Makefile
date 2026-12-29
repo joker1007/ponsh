@@ -8,17 +8,21 @@ PREFIX ?= $(HOME)/.local
 LABEL ?= $(shell date +%Y-%m-%d)
 # How often the interactive benchmark does each thing.
 RUNS ?= 20
+# How many seconds to fuzz, and with how many processes.
+FUZZ_TIME ?= 60
+JOBS ?= 1
 
 spec = target/release/ponsh-spec
 
 .PHONY: help release release-mit pgo install install-pgo \
-	install-man man man-check check fmt lint test spec spec-bash spec-completion doc lean \
+	install-man man man-check check fmt lint test spec spec-bash spec-completion doc lean fuzz \
 	bench bench-scripts bench-syscalls bench-interactive bench-summary
 
 help: ## this list
 	@awk -F ':.*## ' '/^[a-z-]+:.*## / { printf "  make %-18s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 	@echo
 	@echo "  PREFIX=$(PREFIX)  LABEL=$(LABEL)  RUNS=$(RUNS)"
+	@echo "  FUZZ_TIME=$(FUZZ_TIME)  JOBS=$(JOBS)"
 
 release: ## the release build: target/release/ponsh
 	cargo build --release --package ponsh
@@ -97,6 +101,12 @@ spec-completion: release ## the tests of bash-completion, compared with bash
 
 lean: ## checks the proofs in formal/ and builds the models the tests use
 	cd formal && lake build
+
+# Not part of `make check`: it looks for new cases for as long as it is given. What it
+# learns stays in crates/ponsh-syntax/fuzz/corpus, and an input that fails in artifacts
+# beside it.
+fuzz: ## feeds the parser made-up scripts for FUZZ_TIME seconds in JOBS processes
+	crates/ponsh-syntax/fuzz/run.sh $(FUZZ_TIME) $(JOBS)
 
 bench: bench-scripts bench-syscalls bench-interactive bench-summary ## every benchmark, kept as LABEL
 

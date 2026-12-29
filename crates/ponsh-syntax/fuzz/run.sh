@@ -42,6 +42,19 @@ done
 cp "$root"/bench/scripts/*.sh "$here/corpus/parse/"
 
 cd "$here"
+fuzzer=target/$host/release/parse
+
+# Every input that ever showed something new is kept, most of which later ones make
+# redundant. All are read before the search starts, so that too many leave it no time.
+if [ "$(find corpus/parse -type f | wc -l)" -gt 20000 ]; then
+  echo "reducing the corpus to the inputs that matter"
+  rm -rf corpus/reduced
+  mkdir corpus/reduced
+  "$fuzzer" -merge=1 -max_len=512 -artifact_prefix=artifacts/parse/ corpus/reduced corpus/parse
+  rm -rf corpus/parse
+  mv corpus/reduced corpus/parse
+fi
+
 args=(
   corpus/parse
   -artifact_prefix=artifacts/parse/
@@ -53,4 +66,4 @@ args=(
 if [ "$jobs" -gt 1 ]; then
   args+=(-jobs="$jobs" -workers="$jobs")
 fi
-exec "target/$host/release/parse" "${args[@]}"
+exec "$fuzzer" "${args[@]}"
