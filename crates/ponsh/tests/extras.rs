@@ -355,3 +355,16 @@ fn version_names_the_license_of_the_build() {
     );
     assert_eq!(text.contains("License MIT"), !under_gpl, "{text}");
 }
+
+/// Not a case of the spec, which says what bash does: a bash before 5.3 that gets the
+/// signal just before it waits runs the trap and then waits for the job all the same.
+#[test]
+fn a_trap_ends_a_wait_however_close_to_its_start_the_signal_comes() {
+    let home = home();
+    let script = "trap ':' USR1; n=0
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  sleep 4 & p=$!; (kill -USR1 $$) & wait $p; [ $? = 138 ] && n=$((n+1)); kill $p
+done
+echo $n";
+    assert_eq!(output(home.path(), script), "20\n");
+}

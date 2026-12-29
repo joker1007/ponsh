@@ -771,6 +771,10 @@ impl Shell {
         }
         self.report(format_args!("{name}: unbound variable"));
         self.status = self.unbound_status();
+        // A shell that somebody types to goes on with the next line.
+        if self.is_interactive() && !self.subshell {
+            return Err(Flow::Abort);
+        }
         Err(Flow::Exit)
     }
 

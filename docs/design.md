@@ -278,6 +278,7 @@ M4 の時点では未対応で、あとから入れたもの。
   5. bash-completion などのパッケージが登録した bash の補完 (`complete -D` のローダーを含む)
   6. ファイル名
 - **carapace は外部プロセスとして呼ぶ** (`carapace 名前 export 名前 引数... 現在の語`)。答えは JSON で、説明、タグ、色、「後ろに空白を入れない文字」を使う。`carapace --list` の結果は 1 回だけ取って覚える。新しい carapace は一覧を JSON のオブジェクトで、古いものは 1 行 1 コマンドで出すので、どちらも読む。`PONSH_COMPLETE_WAIT` ミリ秒 (既定 3000) で打ち切る。
+- **外部の completer は個別に対応し、設定で切り替える** (2026-12-29)。補完が語を尋ねる外部プログラムは `Engine` (`ponsh-interp/src/complete.rs`) に 1 つずつ名前を持ち、いまは `carapace` だけ。`completer -d carapace` で無効、`completer -e carapace` で有効に戻す (既定は有効)。引数なしの `completer` は状態を `completer -e carapace` の形で先頭に出す。無効のあいだは `carapace --list` も含めて一切起動せず、`completer carapace 名前` で carapace に任せたコマンドは、その指定が無いものとして補完する (bash の補完があればそれを使う)。「外部 completer」という汎用のプロトコル (プログラム名を変数で差し替える形) も試作したが、やめた: 一覧の取り方 (`--list`)、引数の並び、答えの形式はプログラムごとに違い、それを設定で表すとコードが抽象的になるわりに、一覧のキャッシュのような個別の最適化が置きにくい。別の completer (argc-completions など) が要るときは、`Engine` に足して専用の呼び方を書く。carapace が入っていない環境では、最初の起動の失敗で「知っているコマンドはない」と覚え、以後は試さない (`CARAPACE_BRIDGES` を設定しているときは、補完のたびに起動を試みる)。
 - **bash のプログラマブル補完** (`ponsh-interp/src/complete.rs`、`builtins/complete.rs`)。`complete`、`compgen`、`compopt` を bash と同じオプションで実装した。`COMP_WORDS` `COMP_CWORD` `COMP_LINE` `COMP_POINT` `COMP_TYPE` `COMP_KEY` `COMP_WORDBREAKS` `COMPREPLY` を渡す。語の分け方は bash の実機で確かめた規則に合わせた (`--opt=val` は `--opt` `=` `val` の 3 語、引用と `$(...)` は切らない)。関数が 124 を返したらスペックを引き直してやり直す (最大 8 回)。補完関数の実行中の Ctrl-C は補完だけを止める。
 - **bash-completion を無改造で動かすために直した bash 互換の穴**。補完の関数群は bash の細かい挙動に強く依存していた。
   - 呼び出し元のローカル変数を `unset` すると、その外側の変数が見えるようになる (bash-completion の `_comp_upvars` が、呼び出し元の変数に値を返すのに使う)。自分のローカル変数を `unset` したときは、未設定のローカルとして残る
@@ -492,6 +493,17 @@ zsh の補完関数は動かさない。その代わり、次の層で同等の�
 - **参照実装との比較**。同じスクリプトを最適化ありと `PONSH_REFERENCE=1` で実行して比べる。最適化を足すたびにこのテストが守る。
 
 M2 では、言語の隅を突く短いスクリプトを約 500 本書いて bash と比べ、合わない所を直した。bash の出力を期待値として記録したものを `spec/bash/corpus-*.test.sh` に置いてある。行の切り方で意味が変わるものは `spec/bash/line-sensitive.test.sh` に分けた (整形した形を bash で実行して確かめるテストの対象から外すため)。スクリプトの自動生成による比較はまだない。
+
+### 9.3.1 bash-completion のテストスイート (2026-12-29)
+
+`make spec-completion` (`spec/bash-completion/run.sh`) は、bash-completion 2.18.0 のテストスイート (pytest と pexpect で対話シェルを操作する約 2200 件) を bash と ponsh の両方で流して比べる。
+
+- **判定は bash との差**。そのマシンで bash が通すテストだけを数える (入っているコマンドで結果が変わるため)。そのうち ponsh が通さないものは `spec/bash-completion/known-failures.txt` に載っていなければならず、載っていないものがあれば失敗する。つまり「いま通っているものを落とさない」ための検査で、一覧は 115 件から始めた (bash 1751 件、ponsh 1636 件)。直したら `--update` で一覧を縮める。新しく落ちたものは 1 件ずつ流し直してから判定する (並列実行の負荷で 3 回に 1 回ほど落ちるテストが 1 件あった)。
+- **パッケージはリポジトリに入れない**。GPL-2.0-or-later なので、実行時に GitHub のリリースから `target/bash-completion/` に取得し、SHA-512 を確かめて展開する。pytest、pexpect、pytest-xdist、pytest-timeout は `uv run --with` で入れる。ネットワークと uv が要るので `make check` には入れていない。
+- **carapace は止めて流す**。一時的なホームディレクトリの `config.ponsh` に `completer -d carapace` を書く。スイートはシェルを `--norc` 付きで起動するので、`ponsh -c 'exec "$0"' ponsh` を経由してオプションを落とす (`/bin/sh` のスクリプトを挟むと、bash が非対話で `PS1` を消し、スイートが待つプロンプトが出なくなる)。
+- **`TERM=dumb` の行エディタが前提** (`ponsh-line/src/plain.rs`)。スイートは readline の素朴な出力 (打った文字がそのまま返る、候補が行の下に 1 行ずつ並び、そのあと行が書き直される) を正規表現で待つ。色付けと再描画をする通常のエディタでは 1 件も通らない。`TERM` が `dumb` のときはこのエディタを使う: 色、サジェスト、メニュー、右プロンプト、ウィジェット、略語はなく、カーソル移動 (Ctrl-A/E/B/F と矢印)、削除、履歴 (Ctrl-P/N)、履歴展開、複数行、補完だけがある。補完の実行中は Ctrl-C で止められる。
+- **最初に流したときに見つかった本体の穴** (既存の spec 891 件では見つかっていなかった): `BASHOPTS` がない、対話シェルが `set -u` の未定義変数で終了する (bash はその行を捨てて続ける)、補完関数のあとに `COMP_LINE` `COMP_POINT` `COMP_KEY` `COMP_TYPE` `COMP_WORDS` `COMP_CWORD` `COMPREPLY` が残る、`getopts` が `OPTARG` をいったん unset してから代入するので呼び出し元の関数のローカル変数を消してグローバルに作ってしまう。4 つとも直した。
+- **残っている 115 件**は `_comp_compgen_filedir` のユニットテスト (約 50 件) と `_comp_get_first_arg` (`words: unbound variable`、14 件) に集中している。原因は調べていない。
 
 ### 9.4 Lean 4
 

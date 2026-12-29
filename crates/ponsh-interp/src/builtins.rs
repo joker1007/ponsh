@@ -503,6 +503,28 @@ impl Shell {
         names.join(":")
     }
 
+    /// The value of `BASHOPTS`: the options of `shopt` that are on, in order.
+    pub(crate) fn shopt_options(&self) -> String {
+        let options = &self.shopts;
+        let acting = [
+            ("dotglob", options.dotglob),
+            ("extglob", options.extglob),
+            ("failglob", options.failglob),
+            ("globstar", options.globstar),
+            ("nocaseglob", options.nocaseglob),
+            ("nocasematch", options.nocasematch),
+            ("nullglob", options.nullglob),
+            ("expand_aliases", options.expand_aliases),
+            ("lastpipe", options.lastpipe),
+            ("inherit_errexit", options.inherit_errexit),
+        ];
+        let others = self.other_shopts.iter().map(|(name, on)| (*name, *on));
+        let on = acting.into_iter().chain(others).filter(|(_, on)| *on);
+        let mut names: Vec<&str> = on.map(|(name, _)| name).collect();
+        names.sort_unstable();
+        names.join(":")
+    }
+
     /// Turns the option `name` of `shopt` on or off, if there is one.
     pub(crate) fn set_shopt(&mut self, name: &str, on: bool) {
         if let Some(option) = self.shopt_by_name(name) {
@@ -1044,6 +1066,7 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         _ => 0,
     };
     let finish = |shell: &mut Shell, index: usize| {
+        let _ = shell.unset("OPTARG", None);
         shell.set(
             "OPTIND",
             int_bytes(i64::try_from(index).unwrap_or(i64::MAX)),
@@ -1075,23 +1098,25 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         .position(|&letter| letter == option && letter != b':');
     let takes_argument = known.is_some_and(|position| spec.get(position + 1) == Some(&b':'));
     let mut result = vec![option];
-    let _ = shell.unset("OPTARG", None);
+    // What `OPTARG` becomes. It is set where it is, in a function that made it its own
+    // too, and is unset only if it gets no value.
+    let mut argument: Option<Bytes> = None;
     if known.is_none() {
         result = b"?".to_vec();
         if silent {
-            shell.set("OPTARG", vec![option]);
+            argument = Some(vec![option]);
         } else {
             shell.report(format_args!("illegal option -- {}", char::from(option)));
         }
     } else if takes_argument {
         if offset < word.len() {
-            shell.set("OPTARG", word[offset..].to_vec());
-        } else if let Some(argument) = words.get(index) {
-            shell.set("OPTARG", argument.clone());
+            argument = Some(word[offset..].to_vec());
+        } else if let Some(next) = words.get(index) {
+            argument = Some(next.clone());
             index += 1;
         } else if silent {
             result = b":".to_vec();
-            shell.set("OPTARG", vec![option]);
+            argument = Some(vec![option]);
         } else {
             result = b"?".to_vec();
             shell.report(format_args!(
@@ -1100,6 +1125,12 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             ));
         }
         offset = word.len();
+    }
+    match argument {
+        Some(argument) => shell.set("OPTARG", argument),
+        None => {
+            let _ = shell.unset("OPTARG", None);
+        }
     }
     if offset >= word.len() {
         index += 1;

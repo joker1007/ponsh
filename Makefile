@@ -12,7 +12,7 @@ RUNS ?= 20
 spec = target/release/ponsh-spec
 
 .PHONY: help release release-mit pgo install install-pgo \
-	check fmt lint test spec spec-bash doc lean \
+	check fmt lint test spec spec-bash spec-completion doc lean \
 	bench bench-scripts bench-syscalls bench-interactive bench-summary
 
 help: ## this list
@@ -65,6 +65,11 @@ spec: release $(spec) ## the spec cases, run by the release build
 
 spec-bash: $(spec) ## the spec cases, run by bash, which they describe
 	$(spec) --shell bash spec/*/*.test.sh
+
+# Not part of `make check`: it fetches the package and the tools of its tests, and what
+# it finds depends on the commands the machine has.
+spec-completion: release ## the tests of bash-completion, compared with bash
+	spec/bash-completion/run.sh
 
 lean: ## checks the proofs in formal/ and builds the model the tests use
 	cd formal && lake build

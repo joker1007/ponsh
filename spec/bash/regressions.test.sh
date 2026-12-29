@@ -142,3 +142,35 @@ seq 1 100000 | head -3; echo "${PIPESTATUS[*]}" | tr ' ' '\n' | tail -1
 3
 0
 ## END
+
+#### getopts sets the OPTARG that a calling function made its own
+parse() { getopts ':a:' opt -a value; }
+caller() { local OPTARG=before; parse; echo "caller sees $OPTARG"; }
+caller
+echo "outside: ${OPTARG-unset}"
+## STDOUT:
+caller sees value
+outside: unset
+## END
+
+#### getopts unsets OPTARG when the options have ended
+OPTARG=before
+getopts a opt
+echo "none: ${OPTARG-unset}"
+OPTARG=before
+getopts a opt -- word
+echo "dashes: ${OPTARG-unset}"
+## STDOUT:
+none: unset
+dashes: unset
+## END
+
+#### BASHOPTS lists the options of shopt that are on
+shopt -s nullglob
+case ":$BASHOPTS:" in *:nullglob:*) echo on ;; *) echo off ;; esac
+shopt -u nullglob
+case ":$BASHOPTS:" in *:nullglob:*) echo on ;; *) echo off ;; esac
+## STDOUT:
+on
+off
+## END

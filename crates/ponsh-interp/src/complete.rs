@@ -235,6 +235,32 @@ impl Source {
     }
 }
 
+/// A program that completion asks for the words of a command. Each has its own way of
+/// being asked, and can be turned off with `completer -d`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    /// The program carapace.
+    Carapace,
+}
+
+impl Engine {
+    /// Every program there is, in the order they are listed.
+    pub(crate) const ALL: [Engine; 1] = [Engine::Carapace];
+
+    pub(crate) fn named(name: &[u8]) -> Option<Engine> {
+        Some(match name {
+            b"carapace" => Engine::Carapace,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Engine::Carapace => "carapace",
+        }
+    }
+}
+
 /// Everything `complete` and `completer` have set up.
 #[derive(Debug, Default)]
 pub(crate) struct Completions {
@@ -248,6 +274,8 @@ pub(crate) struct Completions {
     /// The options of the completion that is being made, which `compopt` changes.
     pub(crate) running: Option<Behavior>,
     pub(crate) sources: BTreeMap<String, Source>,
+    /// The programs that `completer -d` turned off.
+    pub(crate) disabled: Vec<Engine>,
 }
 
 impl Completions {
@@ -645,10 +673,19 @@ impl Shell {
         let _ = self.unset("COMPREPLY", None);
         let previous = call.words.iter().rev().nth(1).cloned().unwrap_or_default();
         let args = vec![call.command.clone(), call.current.clone(), previous];
-        let status = self.call_named(function, args)?;
+        let status = self.call_named(function, args);
+        let words = self.elements("COMPREPLY");
+        // As in bash, what the function was told and what it answered are gone after it.
+        let told = ["COMP_LINE", "COMP_POINT", "COMP_KEY", "COMP_TYPE"];
+        for name in told
+            .into_iter()
+            .chain(["COMP_WORDS", "COMP_CWORD", "COMPREPLY"])
+        {
+            let _ = self.unset(name, None);
+        }
         Ok(Reply {
-            words: self.elements("COMPREPLY"),
-            retry: status == 124,
+            words,
+            retry: status? == 124,
         })
     }
 
@@ -764,6 +801,13 @@ impl Shell {
         } else {
             Origin::User
         })
+    }
+
+    /// Whether the program `engine` is asked for words: it is, unless `completer -d` said
+    /// otherwise.
+    #[must_use]
+    pub fn completes_with(&self, engine: Engine) -> bool {
+        !self.completions.disabled.contains(&engine)
     }
 
     /// Where the user has said the words for the command `name` come from.

@@ -515,6 +515,7 @@ impl Shell {
             }
             "PIPESTATUS" => i64::from(self.pipestatus.first().copied().unwrap_or(self.status)),
             "SHELLOPTS" => return Some(Cow::Owned(self.shell_options().into_bytes())),
+            "BASHOPTS" => return Some(Cow::Owned(self.shopt_options().into_bytes())),
             "BASH_SUBSHELL" => i64::from(self.subshell_depth),
             "BASH_COMMAND" => return Some(Cow::Owned(self.current_command())),
             "BASH_LINENO" => self.call_lines.last().copied()?,

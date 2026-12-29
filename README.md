@@ -28,6 +28,15 @@ took 90 ms to show its first prompt and 200 ms until everything was loaded.
 - **Completion with a menu that filters as you type**, in the way of fzf-tab but without
   fzf. Candidates come from [carapace](https://carapace.sh), from bash completion functions,
   or from the shell itself, with descriptions, groups and `LS_COLORS`.
+- **External completers are optional.** A program that completion asks for words, which
+  today is carapace, is run without being waited for and has support of its own in the
+  shell, so that it is asked in the way that is fastest for it. `completer -d carapace`
+  turns it off and `completer -e carapace` on again; turned off, or not installed, the other
+  sources complete.
+- **A plain line for a terminal that can only print.** With `TERM=dumb`, as under a
+  test or in a program that shows what a shell writes, nothing is colored or drawn again: what is typed is
+  written once, and the words of a completion are listed below the line as readline lists
+  them.
 - **A prompt that does not make you wait.** With `PONSH_PROMPT=starship` the prompt is drawn
   from what starship drew last time, and corrected when starship answers. Right prompts and
   continuation prompts are supported.
@@ -77,7 +86,7 @@ that bash does not have.
 | `hook` | `hook add precmd\|preexec\|chpwd\|addhistory function`. `add-zsh-hook` is accepted too. |
 | `defer` | Runs a command after the first prompt is drawn, while the shell waits for a key. What is still waiting runs before the next command line and before a completion, so nothing is ever missing when it is needed. `zsh-defer` is accepted too. |
 | `eval-cached` | `eval-cached starship init bash` evaluates the output of a program and keeps it until the program changes. |
-| `completer` | `completer carapace\|bash\|files name...` says where the completions of a command come from. |
+| `completer` | `completer carapace\|bash\|files name...` says where the completions of a command come from. `completer -d program...` turns off a program that completion asks, `completer -e` turns it on again; the only one so far is `carapace`, which is on. |
 | `path` | `path prepend\|append\|remove\|dedup dir...` edits `PATH`, adding only directories that exist. |
 | `setopt`, `unsetopt`, `cd -N` | zsh's option names for directories, the history and completion (`autocd`, `autopushd`, `hist_verify`, `share_history`, `always_to_end`, ...) and its way through the directory stack. An option the shell cannot follow is refused, not ignored. |
 | `history import --zsh file` | Reads a zsh history file, with its times and its encoding of non-ASCII text. |
@@ -188,6 +197,7 @@ defer source /usr/share/bash-completion/bash_completion
 | `make test` | `cargo test --workspace`: unit tests, property tests (proptest), scenarios driven through a pseudoterminal, and the process counts. |
 | `make spec` | The cases of `spec/` (`#### name`, a script, the expected output) run by ponsh. |
 | `make spec-bash` | The same cases run by bash, which is what they describe. |
+| `make spec-completion` | The test suite of the [bash-completion](https://github.com/scop/bash-completion) package, run in bash and in ponsh. A test that bash passes on this machine and ponsh does not has to be listed in `spec/bash-completion/known-failures.txt`, so the completions that work keep working. The package (GPL) is fetched into `target/`, and its tests need [uv](https://docs.astral.sh/uv/). Not part of `make check`. |
 | `make lean` | Checks the Lean 4 proofs in `formal/` and builds the model of the pattern matcher. `make test` then compares the Rust matcher with the proved model on generated inputs. Needs [elan](https://github.com/leanprover/elan). |
 | `make bench LABEL=name` | All benchmarks, kept in `bench/results/name/`. Needs hyperfine, strace and jq; dash and the PGO build take part when they are there. |
 | `make bench-scripts` | Times `bench/scripts/*.sh` in every shell. |

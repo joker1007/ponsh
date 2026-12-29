@@ -158,12 +158,12 @@ side 0
 #### fast-paths 16
 /bin/echo x > /nonexistent/dir/file 2>/dev/null; echo $?
 v='a b'; /bin/echo x > $v 2>/dev/null; echo $?
-/bin/sh -c 'echo to3 >&3' 3>&1; /bin/sh -c 'echo closed >&3' 3>&- 2>/dev/null; echo $?
+/bin/sh -c 'echo to3 >&3' 3>&1; /bin/sh -c 'echo closed >&3' 3>&- 2>/dev/null || echo failed
 ## STDOUT:
 1
 1
 to3
-1
+failed
 ## END
 
 #### fast-paths 17

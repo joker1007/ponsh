@@ -16,7 +16,7 @@ use ponsh_interp::{CommandSearch, Shell};
 use ponsh_line::buffer::Buffer;
 use ponsh_line::keymap::Keymap;
 use ponsh_line::layout::Prompts;
-use ponsh_line::{Asked, Context, Custom, Editor, Outcome, Span, Styles};
+use ponsh_line::{Asked, Context, Custom, Editor, Outcome, Plain, Span, Styles};
 
 use crate::complete::Completer;
 use crate::files::Files;
@@ -319,6 +319,9 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
         return;
     }
     let mut editor = Editor::new(ponsh_sys::STDIN, ponsh_sys::STDERR);
+    // A terminal that can only print gets a line that is only printed.
+    let mut plain = (shell.variable("TERM").as_deref() == Some(b"dumb"))
+        .then(|| Plain::new(ponsh_sys::STDIN, ponsh_sys::STDERR));
     let mut prompter = Prompter::default();
     let mut completer = Completer::default();
     let mut files = Files::default();
@@ -359,7 +362,10 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
             files: &mut files,
             colors: &colors,
         };
-        let read = editor.read_line(&prompts, &mut typing);
+        let read = match &mut plain {
+            Some(plain) => plain.read_line(&prompts, &mut typing),
+            None => editor.read_line(&prompts, &mut typing),
+        };
         let unfinished = typing.pending.take();
         prompter.keep(unfinished);
         let line = match read {
