@@ -356,14 +356,17 @@ fn version_names_the_license_of_the_build() {
     assert_eq!(text.contains("License MIT"), !under_gpl, "{text}");
 }
 
-/// Not a case of the spec, which says what bash does: a bash before 5.3 that gets the
-/// signal just before it waits runs the trap and then waits for the job all the same.
+/// The signal may come before `wait` has begun: its trap then runs first, and `wait` waits
+/// as if nothing had been. So the trap ends the job that is waited for, and whenever the
+/// signal comes the job does not live to end by itself, unless the trap ran too late. The
+/// one that sends the signal stays, as its end would wake a `wait` that missed it.
 #[test]
-fn a_trap_ends_a_wait_however_close_to_its_start_the_signal_comes() {
+fn a_trap_runs_at_once_however_close_to_the_start_of_a_wait_the_signal_comes() {
     let home = home();
-    let script = "trap ':' USR1; n=0
+    let script = "trap 'kill $p' USR1; n=0
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-  sleep 4 & p=$!; (kill -USR1 $$) & wait $p; [ $? = 138 ] && n=$((n+1)); kill $p
+  sleep 2 & p=$!; (kill -USR1 $$; exec sleep 2) > /dev/null 2>&1 &
+  wait $p; [ $? != 0 ] && n=$((n+1))
 done
 echo $n";
     assert_eq!(output(home.path(), script), "20\n");
