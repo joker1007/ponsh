@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use ponsh_expand::arith::Expr;
+use ponsh_expand::arith::{ArithError, Expr};
 use ponsh_expand::brace::{self, Unit};
 use ponsh_expand::split::Ifs;
 use ponsh_pattern::{GlobOptions, MatchOptions, Pattern};
@@ -557,40 +557,51 @@ impl Shell {
         Ok(fields.finish().pop().unwrap_or_default().text)
     }
 
-    /// Evaluates `text` as an arithmetic expression.
-    pub(crate) fn eval_arith(&mut self, text: &[u8]) -> Exec<i64> {
-        let cached = self.arith_cache.get(text).map(Rc::clone);
-        let expr = match cached {
-            Some(expr) => expr,
-            None => match Expr::parse(text) {
-                Ok(expr) => {
-                    let expr = Rc::new(expr);
-                    if self.arith_cache.len() >= ARITH_CACHE_LIMIT {
-                        self.arith_cache.clear();
-                    }
-                    self.arith_cache.insert(text.to_vec(), Rc::clone(&expr));
-                    expr
-                }
-                Err(error) => return self.fail(format_args!("{}: {error}", lossy(text).trim())),
-            },
+    /// Evaluates `text` as an arithmetic expression, for a command that fails if there is
+    /// an error in it: that is reported, and the value is `None` and the status 1.
+    pub(crate) fn try_arith(&mut self, text: &[u8]) -> Exec<Option<i64>> {
+        let result = match self.parse_arith(text) {
+            Ok(expr) => expr.eval(self),
+            Err(error) => Err(error),
         };
-        match expr.eval(self) {
-            Ok(value) => Ok(value),
-            Err(error) => self.fail(format_args!("{}: {error}", lossy(text).trim())),
-        }
+        result.map(Some).or_else(|error| {
+            self.report(format_args!("{}: {error}", lossy(text).trim()));
+            if error.is_unset() {
+                return Err(self.end_for_unset());
+            }
+            self.status = 1;
+            Ok(None)
+        })
     }
 
-    /// Expands and evaluates the expression of `$(( ))`, `(( ))` or a subscript.
+    fn parse_arith(&mut self, text: &[u8]) -> Result<Rc<Expr>, ArithError> {
+        if let Some(expr) = self.arith_cache.get(text) {
+            return Ok(Rc::clone(expr));
+        }
+        let expr = Rc::new(Expr::parse(text)?);
+        if self.arith_cache.len() >= ARITH_CACHE_LIMIT {
+            self.arith_cache.clear();
+        }
+        self.arith_cache.insert(text.to_vec(), Rc::clone(&expr));
+        Ok(expr)
+    }
+
+    /// Expands and evaluates the expression of `$(( ))` or a subscript.
     pub(crate) fn expand_arith(&mut self, chunk: &Chunk, word: &Word) -> Exec<i64> {
+        self.try_expand_arith(chunk, word)?.ok_or(Flow::Abort)
+    }
+
+    /// Expands and evaluates the expression of `(( ))`, as [`Shell::try_arith`] does.
+    pub(crate) fn try_expand_arith(&mut self, chunk: &Chunk, word: &Word) -> Exec<Option<i64>> {
         match word.parts.as_slice() {
-            [] => Ok(0),
+            [] => Ok(Some(0)),
             [part] if is_literal(part) => {
                 let text = &chunk.source[part.span.range()];
-                self.eval_arith(text)
+                self.try_arith(text)
             }
             _ => {
                 let text = self.expand_quoted(chunk, word)?;
-                self.eval_arith(&text)
+                self.try_arith(&text)
             }
         }
     }

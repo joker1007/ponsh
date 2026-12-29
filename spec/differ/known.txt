@@ -104,10 +104,6 @@ message: let
 # An assignment in front of `readonly` is gone after it.
 x=a readonly
 
-# `let` and `((` give up the line also when the value of a variable is no expression.
-\nlet x++
-\nlet $1
-
 # A command in the background does not read the input that a group around it was given.
 { cat\n} & wait ... <<<
 
@@ -124,9 +120,6 @@ status: EXIT
 . ./t ... FUNCNAME
 FUNCNAME ... . ./t
 
-# `let` with a readonly variable gives up the line.
-readonly x ... let
-
 # The DEBUG trap runs less often than in bash, as for the conditions of loops.
 stdout: DEBUG
 
@@ -135,10 +128,6 @@ read ... | cat ... & wait
 
 # A trap for EXIT that a part of a pipeline sets decides its status.
 EXIT ... |
-
-# `let` and `((` with an error give up the line in place of failing.
-let 1/0
-$((1/0))
 
 # ${!x} without a name in x is empty.
 ${!x}

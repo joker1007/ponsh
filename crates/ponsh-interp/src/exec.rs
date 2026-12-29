@@ -913,25 +913,36 @@ impl Shell {
                 })
             }
             CommandKind::ArithFor(command) => {
-                self.expand_arith(chunk, &command.init)?;
+                // An error in one of the expressions ends the loop, which has failed then.
+                if self.try_expand_arith(chunk, &command.init)?.is_none() {
+                    return Ok(());
+                }
                 let mut first = true;
-                self.run_loop(|shell| {
-                    if !first {
-                        let status = shell.status;
-                        shell.expand_arith(chunk, &command.update)?;
-                        shell.status = status;
+                let mut failed = false;
+                let result = self.run_loop(|shell| {
+                    let status = shell.status;
+                    if !first && shell.try_expand_arith(chunk, &command.update)?.is_none() {
+                        failed = true;
+                        return Ok(false);
                     }
                     first = false;
-                    let status = shell.status;
-                    let wanted = command.condition.parts.is_empty()
-                        || shell.expand_arith(chunk, &command.condition)? != 0;
+                    let wanted = if command.condition.parts.is_empty() {
+                        Some(1)
+                    } else {
+                        shell.try_expand_arith(chunk, &command.condition)?
+                    };
+                    failed = wanted.is_none();
                     shell.status = status;
-                    if !wanted {
+                    if wanted.unwrap_or(0) == 0 {
                         return Ok(false);
                     }
                     shell.run_list(chunk, &command.body)?;
                     Ok(true)
-                })
+                });
+                if failed && result.is_ok() {
+                    self.status = 1;
+                }
+                result
             }
             CommandKind::Case(command) => {
                 let subject = self.expand_string(chunk, &command.subject)?;
@@ -971,8 +982,8 @@ impl Shell {
             }
             CommandKind::Arith(expression) => {
                 self.locate(command);
-                let value = self.expand_arith(chunk, expression)?;
-                self.status = i32::from(value == 0);
+                let value = self.try_expand_arith(chunk, expression)?;
+                self.status = i32::from(value.unwrap_or(0) == 0);
                 Ok(())
             }
             CommandKind::Function(definition) => {

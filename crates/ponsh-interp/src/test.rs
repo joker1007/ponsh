@@ -186,7 +186,13 @@ impl Shell {
                     }
                     _ => {
                         let right = self.expand_string(chunk, right)?;
-                        let (left, right) = (self.eval_arith(&left)?, self.eval_arith(&right)?);
+                        // With an error in either the comparison does not hold.
+                        let Some(left) = self.try_arith(&left)? else {
+                            return Ok(false);
+                        };
+                        let Some(right) = self.try_arith(&right)? else {
+                            return Ok(false);
+                        };
                         compare_numbers(operator, left, right)
                     }
                 }

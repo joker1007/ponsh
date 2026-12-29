@@ -8,6 +8,7 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArithError {
     message: String,
+    unset: bool,
 }
 
 impl ArithError {
@@ -16,7 +17,23 @@ impl ArithError {
     pub fn new(message: impl Into<String>) -> Self {
         ArithError {
             message: message.into(),
+            unset: false,
         }
+    }
+
+    /// Creates the error for the variable `name`, which has no value where one is required.
+    #[must_use]
+    pub fn unset(name: &str) -> Self {
+        ArithError {
+            message: format!("{name}: unbound variable"),
+            unset: true,
+        }
+    }
+
+    /// Whether the error is that a variable has no value.
+    #[must_use]
+    pub fn is_unset(&self) -> bool {
+        self.unset
     }
 }
 

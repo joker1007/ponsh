@@ -958,7 +958,7 @@ impl arith::Env for Shell {
             None => self.lookup(name).map(Cow::into_owned),
         };
         if value.is_none() && self.options.nounset {
-            return Err(ArithError::new(format!("{name}: unbound variable")));
+            return Err(ArithError::unset(name));
         }
         Ok(value)
     }

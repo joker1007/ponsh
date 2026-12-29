@@ -1604,7 +1604,11 @@ fn builtin(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 fn let_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut last = 0;
     for expression in &args[1..] {
-        last = shell.eval_arith(expression)?;
+        // Those after an error are not evaluated.
+        let Some(value) = shell.try_arith(expression)? else {
+            return Ok(1);
+        };
+        last = value;
     }
     Ok(i32::from(last == 0))
 }

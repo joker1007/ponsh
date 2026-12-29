@@ -651,3 +651,65 @@ for i in x$*y; do p "$i"; done; list=(x$*y); echo "${#list[@]}"
 <by>
 3
 ## END
+
+#### an error in an expression makes the command fail and no more
+{ ((1/0)) || echo "arith $?"; let 1/0 || echo "let $?"; } 2>/dev/null
+{ let x=1 1/0 y=2; echo "$? x$x y$y"; ((1+)); echo $?; x="1 2"; ((x)); echo $?; } 2>/dev/null
+for i in 1 2; do ((i/0)); echo "in $i"; done 2>/dev/null
+f() { let 1/0; echo "f $?"; }; f 2>/dev/null
+readonly r=1; { ((r=2)); echo "readonly $?"; } 2>/dev/null
+[[ 1/0 -eq 1 ]] 2>/dev/null; echo "cond $?"; [[ ! 1/0 -eq 1 ]] 2>/dev/null; echo "not $?"
+[[ 1/0 -eq 1 || a = a ]] 2>/dev/null && echo or
+if ((1/0)); then echo then; else echo else; fi 2>/dev/null
+## STDOUT:
+arith 1
+let 1
+1 x1 y
+1
+1
+in 1
+in 2
+f 1
+readonly 1
+cond 1
+not 0
+or
+else
+## END
+
+#### an error in the head of an arithmetic for ends the loop
+set -e; trap 'echo ERR' ERR
+for ((1/0;;)); do echo body; done 2>/dev/null; echo "init $?"
+for ((;1/0;)); do echo body; done 2>/dev/null; echo "condition $?"
+for ((i = 0; i < 2; 1/0)); do echo body; done 2>/dev/null; echo "update $?"
+## STDOUT:
+init 1
+condition 1
+body
+update 1
+## END
+
+#### an error in a value is still one of the line
+{ echo $((1/0)) || echo unreached; } 2>/dev/null
+echo "$?"; { x=$((1/0)) || echo unreached; } 2>/dev/null
+echo "$?"
+## STDOUT:
+1
+1
+## END
+
+#### a variable without a value in an expression ends the shell under set -u
+for c in '((nope))' 'let nope' '[[ nope -eq 1 ]]' 'echo $((nope))' 'for ((nope;;)); do :; done'; do
+  (set -u; eval "$c" || echo or; echo unreached) 2>/dev/null; echo $?
+done
+"$BASH" -uc '((nope)); echo unreached' 2>/dev/null; echo $?
+(set -u; ((nope = 1)); echo "set $nope")
+## STDOUT:
+1
+1
+1
+1
+1
+127
+set 1
+## END
