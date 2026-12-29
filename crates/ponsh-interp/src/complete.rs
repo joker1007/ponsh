@@ -673,10 +673,19 @@ impl Shell {
         let _ = self.unset("COMPREPLY", None);
         let previous = call.words.iter().rev().nth(1).cloned().unwrap_or_default();
         let args = vec![call.command.clone(), call.current.clone(), previous];
-        let status = self.call_named(function, args)?;
+        let status = self.call_named(function, args);
+        let words = self.elements("COMPREPLY");
+        // As in bash, what the function was told and what it answered are gone after it.
+        let told = ["COMP_LINE", "COMP_POINT", "COMP_KEY", "COMP_TYPE"];
+        for name in told
+            .into_iter()
+            .chain(["COMP_WORDS", "COMP_CWORD", "COMPREPLY"])
+        {
+            let _ = self.unset(name, None);
+        }
         Ok(Reply {
-            words: self.elements("COMPREPLY"),
-            retry: status == 124,
+            words,
+            retry: status? == 124,
         })
     }
 
