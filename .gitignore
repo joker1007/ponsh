@@ -4,7 +4,8 @@
 # Lean (formal/)
 .lake/
 
-# bench outputs that are not recorded results
+# benchmark results: they say something only on the machine that they were taken on
+/bench/results/
 /bench/tmp/
 
 # agent skills: installed from skills-lock.json, not kept here
