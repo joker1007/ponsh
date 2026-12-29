@@ -1,0 +1,33 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "platformAutomerge": false,
+  "osvVulnerabilityAlerts": true,
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true
+  },
+  "packageRules": [
+    {
+      "description": "Automerge patch updates once CI passes",
+      "matchUpdateTypes": ["patch"],
+      "automerge": true
+    },
+    {
+      "description": "Automerge minor updates once CI passes (0.x minor bumps can be breaking, so leave them for review)",
+      "matchUpdateTypes": ["minor"],
+      "matchCurrentVersion": "!/^0/",
+      "automerge": true
+    },
+    {
+      "description": "Automerge every update of GitHub Actions, majors included: CI itself runs them",
+      "matchManagers": ["github-actions"],
+      "automerge": true
+    },
+    {
+      "description": "Nobody looks at what is automerged, so wait for a bad release to be found and yanked",
+      "matchDatasources": ["crate"],
+      "minimumReleaseAge": "3 days"
+    }
+  ]
+}
