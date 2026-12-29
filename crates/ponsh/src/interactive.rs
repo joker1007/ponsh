@@ -333,10 +333,9 @@ fn run_file(path: &Path, run: impl FnOnce(&[u8]) -> ControlFlow<()>) -> ControlF
     ControlFlow::Continue(())
 }
 
-/// Reads commands from the terminal and runs them until the shell is told to exit. Returns
-/// the status it exits with.
+/// Reads commands from the terminal and runs them until `shell`, which is interactive, is
+/// told to exit. Returns the status it exits with.
 pub(crate) fn run(shell: &mut Shell, startup: Startup) -> i32 {
-    shell.set_interactive();
     read_commands(shell, startup);
     finish(shell)
 }
@@ -349,10 +348,9 @@ fn finish(shell: &mut Shell) -> i32 {
     status
 }
 
-/// Runs `command`, the argument of `-c`, in an interactive shell: with the user's startup
+/// Runs `command`, the argument of `-c`, in `shell`, which is interactive: with the user's startup
 /// files read, but without a prompt. Returns the status the shell exits with.
 pub(crate) fn run_command(shell: &mut Shell, startup: Startup, command: &[u8]) -> i32 {
-    shell.set_interactive();
     if startup == Startup::Bare || run_startup_files(shell).is_continue() {
         // Nobody will be waited for: what was put off until then runs now.
         shell.run_all_deferred();

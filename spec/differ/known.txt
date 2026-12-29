@@ -142,9 +142,6 @@ read ... | cat ... & wait
 EXIT ... |
 
 
-# -e and the other options of `set` are not taken from the command line.
-"$BASH" -ec
-
 # `set -E` and `set -T` have no effect.
 set -E
 set -T

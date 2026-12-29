@@ -13,8 +13,9 @@ ponsh - a fast shell that is compatible with bash
 # SYNOPSIS
 
 ```
-ponsh [-il] [--login] [--norc] [script [argument ...]]
-ponsh [-il] [--login] [--norc] -c command [name [argument ...]]
+ponsh [option ...] [script [argument ...]]
+ponsh [option ...] -c command [name [argument ...]]
+ponsh [option ...] -s [argument ...]
 ponsh --lint script ...
 ponsh --version
 ```
@@ -48,13 +49,22 @@ The options are:
   startup files, has aliases and job control, and runs *command* without a prompt; without
   `-c` it has no effect where there is no terminal.
 - `-l`, `--login`: Makes this a login shell, as a name that starts with a dash does.
+- `-s`: Reads the commands from the standard input; every argument is a positional
+  parameter.
+- `-o` *option*, `+o` *option*: Turns an option of `set -o` on or off, as in
+  `-o pipefail`.
+- `-O` *option*, `+O` *option*: Turns an option of `shopt` on or off.
+- `-a`, `-e`, `-f`, `-n`, `-u`, `-v`, `-x` and the other letters of `set`: Turn that
+  option on, and with `+` in place of the dash off. While the startup files are read, a
+  command that fails does not end the shell.
 - `--norc`: Reads none of the startup files.
 - `--lint` *script ...*: Runs nothing, but writes what in each *script* means another
   thing here than in zsh: syntax only zsh has, and variables without quotes, whose
   values are split into words here. There is a line for each finding.
 - `--version`: Writes the version and the license of this build.
 
-Letters can be written together, as in `-lc`. The options come before *script*.
+Letters can be written together, as in `-lc` and `-eo pipefail`. The options come before
+*script* and before *command*; `--` or `-` ends them.
 
 # STARTUP FILES
 

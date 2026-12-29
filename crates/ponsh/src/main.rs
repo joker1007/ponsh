@@ -1,11 +1,12 @@
 //! The ponsh shell.
 
 use std::ffi::OsString;
+use std::iter::Peekable;
 use std::os::unix::ffi::OsStringExt;
 use std::process::ExitCode;
 use std::{env, fs, io, thread};
 
-use ponsh_interp::Shell;
+use ponsh_interp::{OptionName, Shell, StartOption};
 
 mod complete;
 mod files;
@@ -20,7 +21,7 @@ use interactive::Startup;
 /// reserved, not used, until they do.
 const STACK_SIZE: usize = 1 << 30;
 
-const USAGE: &str = "usage: ponsh [-il] [--login] [--norc] [-c command [name [argument ...]]] [script [argument ...]]\n       ponsh --lint script ...\n       ponsh --version";
+const USAGE: &str = "usage: ponsh [-ilsabefhkmnptuvxBCEHPT] [-o option] [-O shopt_option] [--login] [--norc] [-c command [name [argument ...]]] [script [argument ...]]\n       ponsh --lint script ...\n       ponsh --version";
 
 /// What `--version` says of the license when code that comes from bash is linked in.
 const GPL_NOTICE: &str = "\
@@ -50,6 +51,8 @@ struct Invocation {
     startup: Startup,
     /// Whether the shell was started as a login shell.
     login: bool,
+    /// The options of `set` and `shopt`, in the order they are given.
+    options: Vec<StartOption>,
 }
 
 /// Where the commands of the shell come from.
@@ -67,10 +70,104 @@ enum Origin {
     Input,
 }
 
-/// Whether `letters`, what follows the dash of an argument, are options of one letter
-/// each that the shell takes.
-fn is_cluster(letters: &[u8]) -> bool {
-    !letters.is_empty() && letters.iter().all(|letter| b"ilc".contains(letter))
+/// The options at the start of the command line.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is an option that can be given with any other"
+)]
+struct Flags {
+    /// `-c`: the next argument is what to run.
+    command: bool,
+    /// `-i`: the shell is an interactive one.
+    interactive: bool,
+    /// `-s`: the commands come from the standard input, whatever arguments there are.
+    input: bool,
+    login: bool,
+    startup: Startup,
+    options: Vec<StartOption>,
+}
+
+impl Flags {
+    /// Takes the options off the front of `args`.
+    fn take(
+        args: &mut Peekable<impl Iterator<Item = Vec<u8>>>,
+        login: bool,
+    ) -> Result<Flags, String> {
+        let mut flags = Flags {
+            command: false,
+            interactive: false,
+            input: false,
+            login,
+            startup: Startup::File,
+            options: Vec::new(),
+        };
+        while let Some(arg) = args.next_if(|arg| arg.len() > 1 && matches!(arg[0], b'-' | b'+')) {
+            match arg.as_slice() {
+                b"--" => return Ok(flags),
+                b"--login" => flags.login = true,
+                b"--norc" => flags.startup = Startup::Bare,
+                [b'-', b'-', ..] => return Err(invalid_option(&arg)),
+                // Letters that are written together, as in `-lc`.
+                [sign, letters @ ..] => {
+                    for &letter in letters {
+                        flags.take_letter(*sign, letter, args)?;
+                    }
+                }
+                [] => unreachable!("an option has a sign"),
+            }
+        }
+        // A dash alone ends the options too.
+        args.next_if(|arg| arg == b"-");
+        Ok(flags)
+    }
+
+    /// Takes one letter after `sign`, with the next of `args` if it is followed by a name.
+    fn take_letter(
+        &mut self,
+        sign: u8,
+        letter: u8,
+        args: &mut impl Iterator<Item = Vec<u8>>,
+    ) -> Result<(), String> {
+        let written = || format!("{}{}", char::from(sign), char::from(letter));
+        let mut named = || {
+            let name = args.next();
+            let name = name.ok_or_else(|| format!("{}: option requires an argument", written()))?;
+            Ok::<_, String>(String::from_utf8_lossy(&name).into_owned())
+        };
+        let name = match (sign, letter) {
+            (b'-', b'c') => {
+                self.command = true;
+                return Ok(());
+            }
+            (b'-', b'i') => {
+                self.interactive = true;
+                return Ok(());
+            }
+            (b'-', b's') => {
+                self.input = true;
+                return Ok(());
+            }
+            (b'-', b'l') => {
+                self.login = true;
+                return Ok(());
+            }
+            (_, b'o') => OptionName::Set(named()?),
+            (_, b'O') => OptionName::Shopt(named()?),
+            _ => OptionName::Letter(letter),
+        };
+        self.options.push(StartOption {
+            name,
+            on: sign == b'-',
+        });
+        Ok(())
+    }
+}
+
+fn invalid_option(option: &[u8]) -> String {
+    format!(
+        "{}: invalid option\n{USAGE}",
+        String::from_utf8_lossy(option)
+    )
 }
 
 fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
@@ -78,29 +175,16 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
         .next()
         .map_or_else(|| b"ponsh".to_vec(), OsString::into_vec);
     // The dash is how a program is told that it is a login shell.
-    let mut login = shell_name.starts_with(b"-");
-    let mut command = false;
+    let login = shell_name.starts_with(b"-");
     let mut args = args.map(OsString::into_vec).peekable();
-    let mut asked = false;
-    let mut startup = Startup::File;
-    loop {
-        match args.peek().map(Vec::as_slice) {
-            Some(b"--login") => login = true,
-            Some(b"--norc") => startup = Startup::Bare,
-            // Letters that are written together, as in `-lc`: a `c` ends the options.
-            Some([b'-', letters @ ..]) if is_cluster(letters) => {
-                asked |= letters.contains(&b'i');
-                login |= letters.contains(&b'l');
-                if letters.contains(&b'c') {
-                    args.next();
-                    command = true;
-                    break;
-                }
-            }
-            _ => break,
-        }
-        args.next();
-    }
+    let Flags {
+        command,
+        interactive: asked,
+        input,
+        login,
+        startup,
+        options,
+    } = Flags::take(&mut args, login)?;
     let at_terminal =
         ponsh_sys::is_terminal(ponsh_sys::STDIN) && ponsh_sys::is_terminal(ponsh_sys::STDERR);
     if command {
@@ -116,24 +200,22 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
             args: args.collect(),
             startup,
             login,
+            options,
         });
     }
-    match args.peek().map(Vec::as_slice) {
+    match args.peek().map(Vec::as_slice).filter(|_| !input) {
         // Without a terminal there is nobody to prompt: the commands are read as a script.
         None if at_terminal => Ok(Invocation {
             name: shell_name,
             source: Vec::new(),
             origin: Origin::Terminal,
-            args: Vec::new(),
+            args: args.collect(),
             startup,
             login,
+            options,
         }),
         Some(option) if asked => Err(format!(
             "{}: -i takes no script\n{USAGE}",
-            String::from_utf8_lossy(option)
-        )),
-        Some(option) if option.starts_with(b"-") && option != b"-" => Err(format!(
-            "{}: invalid option\n{USAGE}",
             String::from_utf8_lossy(option)
         )),
         Some(_) => {
@@ -147,6 +229,7 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
                 args: args.collect(),
                 startup,
                 login,
+                options,
             })
         }
         None => {
@@ -160,9 +243,10 @@ fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, St
                 name: shell_name,
                 source,
                 origin: Origin::Input,
-                args: Vec::new(),
+                args: args.collect(),
                 startup,
                 login,
+                options,
             })
         }
     }
@@ -181,6 +265,23 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
     let mut shell = Shell::new(invocation.name, invocation.args);
     if invocation.login {
         shell.set_login();
+    }
+    // What such a shell turns on by itself can be turned off on the command line.
+    let interactive = matches!(
+        invocation.origin,
+        Origin::Terminal | Origin::InteractiveCommandString
+    );
+    if interactive {
+        shell.set_interactive();
+    }
+    for option in &invocation.options {
+        if let Err(error) = shell.start_with(option) {
+            if interactive {
+                shell.leave_interactive();
+            }
+            eprintln!("ponsh: {error}\n{USAGE}");
+            return 2;
+        }
     }
     if invocation.origin == Origin::Terminal {
         let status = interactive::run(&mut shell, invocation.startup);

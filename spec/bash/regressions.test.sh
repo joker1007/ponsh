@@ -431,3 +431,62 @@ grep -q ld-nosuch prog || { echo 127; exit; }
 ## STDOUT:
 127
 ## END
+
+#### the options of set are taken from the command line
+"$BASH" -ec 'case $- in *e*) echo e ;; esac; false; echo unreached'; echo $?
+"$BASH" -c -e 'false; echo unreached' name; echo $?
+"$BASH" -eu -o pipefail -c 'true | false | true; echo unreached'; echo $?
+"$BASH" -eo pipefail -c 'shopt -qo errexit pipefail && echo both'
+"$BASH" -e +e -c 'false; echo "reached $0 $1"' a b
+"$BASH" -xc 'echo traced' 2>&1
+"$BASH" -vc 'echo shown' 2>&1
+"$BASH" -nc 'echo unreached'; echo $?
+"$BASH" -c -- 'echo "$0"' name
+"$BASH" -O extglob -c 'shopt extglob' | tr -d ' \t'
+"$BASH" +O sourcepath -c 'shopt -q sourcepath'; echo $?
+"$BASH" -Z -c 'echo unreached' 2>/dev/null; echo $?
+"$BASH" -o nosuch -c 'echo unreached' 2>/dev/null; echo $?
+"$BASH" -O nosuch -c 'echo unreached' 2>/dev/null; echo $?
+## STDOUT:
+e
+1
+1
+1
+both
+reached a b
++ echo traced
+traced
+echo shown
+shown
+0
+name
+extglobon
+1
+2
+2
+2
+## END
+
+#### a script and the standard input are run with options
+printf 'echo "$*"; false; echo after\n' > s
+"$BASH" -e s a b; echo $?
+"$BASH" -e -- s a; echo $?
+"$BASH" -n s; echo $?
+"$BASH" -s a b < s; echo $?
+"$BASH" -es a < s; echo $?
+"$BASH" - s a; echo $?
+## STDOUT:
+a b
+1
+a
+1
+0
+a b
+after
+0
+a
+1
+a
+after
+0
+## END

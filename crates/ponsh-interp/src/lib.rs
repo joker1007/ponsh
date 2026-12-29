@@ -20,6 +20,7 @@ mod test;
 mod util;
 mod vars;
 
+pub use builtins::{OptionName, StartOption, UnknownOption};
 pub use complete::{Behavior, Engine, Origin, Programmed, Source};
 pub use interactive::{CommandSearch, CommandWord};
 pub use shell::Shell;

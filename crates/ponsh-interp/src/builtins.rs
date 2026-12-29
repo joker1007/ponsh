@@ -464,7 +464,75 @@ fn shift(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     }
 }
 
+/// How an option is named when the shell is started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptionName {
+    /// By its letter for `set`, as in `-e`.
+    Letter(u8),
+    /// By its name for `set -o`, as in `-o pipefail`.
+    Set(String),
+    /// By its name for `shopt`, as in `-O extglob`.
+    Shopt(String),
+}
+
+/// An option that is turned on or off when the shell is started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartOption {
+    /// Which option it is.
+    pub name: OptionName,
+    /// Whether it is turned on.
+    pub on: bool,
+}
+
+/// The error for the name of an option that there is not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownOption(StartOption);
+
+impl std::fmt::Display for UnknownOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sign = if self.0.on { '-' } else { '+' };
+        match &self.0.name {
+            OptionName::Letter(letter) => {
+                write!(f, "{sign}{}: invalid option", char::from(*letter))
+            }
+            OptionName::Set(name) => write!(f, "{name}: invalid option name"),
+            OptionName::Shopt(name) => write!(f, "{name}: invalid shell option name"),
+        }
+    }
+}
+
+impl std::error::Error for UnknownOption {}
+
 impl Shell {
+    /// Turns an option on or off, as the command line of the shell asks.
+    ///
+    /// # Errors
+    ///
+    /// If there is no option of the name.
+    pub fn start_with(&mut self, option: &StartOption) -> Result<(), UnknownOption> {
+        let found = match &option.name {
+            OptionName::Letter(letter) => {
+                let known = SET_OPTIONS
+                    .iter()
+                    .find(|(_, known)| *known == Some(*letter));
+                match known {
+                    Some((name, _)) => self.option_by_name(name),
+                    // Letters of bash that have no effect.
+                    None if b"hBbEPTkpt".contains(letter) => return Ok(()),
+                    None => None,
+                }
+            }
+            OptionName::Set(name) => self.option_by_name(name),
+            OptionName::Shopt(name) => self.shopt_by_name(name),
+        };
+        *found.ok_or_else(|| UnknownOption(option.clone()))? = option.on;
+        // Nobody could take that back at a prompt.
+        if self.interactive && !self.subshell {
+            self.options.noexec = false;
+        }
+        Ok(())
+    }
+
     /// The option of `set -o` spelled `name`.
     pub(crate) fn option_by_name(&mut self, name: &str) -> Option<&mut bool> {
         let options = &mut self.options;
@@ -715,17 +783,12 @@ fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 }
                 continue;
             }
-            let name = SET_OPTIONS.iter().find(|(_, letter)| *letter == Some(flag));
-            match name.and_then(|(name, _)| shell.option_by_name(name)) {
-                Some(option) => *option = enable,
-                None if b"hBmbEPTkpt".contains(&flag) => {}
-                None => {
-                    return usage(
-                        shell,
-                        args,
-                        &format!("-{}: invalid option", char::from(flag)),
-                    );
-                }
+            let option = StartOption {
+                name: OptionName::Letter(flag),
+                on: enable,
+            };
+            if let Err(error) = shell.start_with(&option) {
+                return usage(shell, args, &error.to_string());
             }
         }
     }

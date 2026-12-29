@@ -6,8 +6,9 @@ ponsh \- a fast shell that is compatible with bash
 .SH SYNOPSIS
 .IP
 .EX
-ponsh [\-il] [\-\-login] [\-\-norc] [script [argument ...]]
-ponsh [\-il] [\-\-login] [\-\-norc] \-c command [name [argument ...]]
+ponsh [option ...] [script [argument ...]]
+ponsh [option ...] \-c command [name [argument ...]]
+ponsh [option ...] \-s [argument ...]
 ponsh \-\-lint script ...
 ponsh \-\-version
 .EE
@@ -53,6 +54,22 @@ job control, and runs \f[I]command\f[R] without a prompt; without
 \f[B]\-l\f[R], \f[B]\-\-login\f[R]: Makes this a login shell, as a name
 that starts with a dash does.
 .IP \(bu 2
+\f[B]\-s\f[R]: Reads the commands from the standard input; every
+argument is a positional parameter.
+.IP \(bu 2
+\f[B]\-o\f[R] \f[I]option\f[R], \f[B]+o\f[R] \f[I]option\f[R]: Turns an
+option of \f[B]set \-o\f[R] on or off, as in \f[B]\-o pipefail\f[R].
+.IP \(bu 2
+\f[B]\-O\f[R] \f[I]option\f[R], \f[B]+O\f[R] \f[I]option\f[R]: Turns an
+option of \f[B]shopt\f[R] on or off.
+.IP \(bu 2
+\f[B]\-a\f[R], \f[B]\-e\f[R], \f[B]\-f\f[R], \f[B]\-n\f[R],
+\f[B]\-u\f[R], \f[B]\-v\f[R], \f[B]\-x\f[R] and the other letters of
+\f[B]set\f[R]: Turn that option on, and with \f[B]+\f[R] in place of the
+dash off.
+While the startup files are read, a command that fails does not end the
+shell.
+.IP \(bu 2
 \f[B]\-\-norc\f[R]: Reads none of the startup files.
 .IP \(bu 2
 \f[B]\-\-lint\f[R] \f[I]script ...\f[R]: Runs nothing, but writes what
@@ -63,8 +80,10 @@ There is a line for each finding.
 .IP \(bu 2
 \f[B]\-\-version\f[R]: Writes the version and the license of this build.
 .PP
-Letters can be written together, as in \f[B]\-lc\f[R].
-The options come before \f[I]script\f[R].
+Letters can be written together, as in \f[B]\-lc\f[R] and
+\f[B]\-eo pipefail\f[R].
+The options come before \f[I]script\f[R] and before \f[I]command\f[R];
+\f[B]\-\-\f[R] or \f[B]\-\f[R] ends them.
 .SH STARTUP FILES
 An interactive shell reads these files in this order, those that are
 there:
