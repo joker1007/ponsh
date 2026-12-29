@@ -1635,3 +1635,98 @@ fn the_widgets_of_the_example_configuration_work() {
     terminal.send(CTRL_R);
     terminal.run("", "git switch main");
 }
+
+/// Starts a shell at a terminal that can only print.
+fn printing_only(home: &Path) -> Terminal {
+    Terminal::start_with(home, &[("TERM", "dumb")], PROMPT)
+}
+
+#[test]
+fn a_terminal_that_can_only_print_gets_what_is_typed_and_nothing_else() {
+    let home = home();
+    let mut terminal = printing_only(home.path());
+    // The first prompt came with nothing before it, and the line comes back as typed.
+    assert_eq!(terminal.session.output(), PROMPT.as_bytes());
+    terminal.send("echo plain\r");
+    terminal.expect("echo plain\r\nplain\r\n");
+    terminal.expect(PROMPT);
+    assert!(
+        !terminal.session.output().contains(&0x1b),
+        "an escape was written"
+    );
+    // The cursor moves with backspaces, and what follows it is written again.
+    terminal.send("echo ac\x02b");
+    terminal.expect("echo ac\u{8}bc\u{8}");
+    terminal.send("\r");
+    terminal.expect("\r\nabc\r\n");
+    terminal.expect(PROMPT);
+    // The keys with an arrow bring back what ran, and a command goes on in another line.
+    terminal.send(UP);
+    terminal.expect("echo abc");
+    terminal.send(CTRL_A);
+    terminal.send(CTRL_K);
+    terminal.send("echo 'two\r");
+    terminal.expect("> ");
+    terminal.send("lines'\r");
+    terminal.expect("\r\ntwo\r\nlines\r\n");
+    terminal.expect(PROMPT);
+    terminal.send("echo gone");
+    terminal.send(CTRL_C);
+    terminal.expect("^C\r\n");
+    terminal.expect(PROMPT);
+    // Nothing is removed at the start of the line, and nothing is put there for it. The
+    // command of two lines is passed over on the way through the history.
+    terminal.send("\x7f");
+    terminal.send(UP);
+    terminal.expect("echo abc");
+    terminal.send("\r");
+    terminal.expect("\r\nabc\r\n");
+    terminal.expect(PROMPT);
+}
+
+#[test]
+fn a_terminal_that_can_only_print_lists_what_a_word_can_become() {
+    let home = home();
+    for name in ["alpha.txt", "alpine.txt", "beta.txt"] {
+        std::fs::write(home.path().join(name), "").expect("a file");
+    }
+    let mut terminal = printing_only(home.path());
+    terminal.send("completer -d carapace\r");
+    terminal.expect(PROMPT);
+    // One word is written into the line, with the blank after it.
+    terminal.send("echo be\t");
+    terminal.expect("echo beta.txt ");
+    terminal.send("\r");
+    terminal.expect("\r\nbeta.txt\r\n");
+    terminal.expect(PROMPT);
+    // Several are listed below the line, which is written anew with what they share.
+    terminal.send("echo al\t");
+    terminal.expect("echo al\r\nalpha.txt\r\nalpine.txt\r\n");
+    terminal.expect(&format!("{PROMPT}echo alp"));
+    terminal.send("h\t\r");
+    terminal.expect("\r\nalpha.txt\r\n");
+    terminal.expect(PROMPT);
+    // What a function was told about the line is gone when it has answered.
+    terminal.send("_words() { COMPREPLY=(one-\"$COMP_CWORD\"); }; complete -F _words mytool\r");
+    terminal.expect(PROMPT);
+    terminal.send("mytool() { echo \"got $*\"; }\r");
+    terminal.expect(PROMPT);
+    terminal.send("mytool o\t\r");
+    terminal.expect("\r\ngot one-1\r\n");
+    terminal.expect(PROMPT);
+    terminal.send("echo \"${COMP_LINE-none} ${COMP_CWORD-none} ${COMPREPLY-none}\"\r");
+    terminal.expect("\r\nnone none none\r\n");
+    terminal.expect(PROMPT);
+}
+
+#[test]
+fn an_unset_variable_under_nounset_does_not_end_a_shell_that_is_typed_to() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("set -u\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo $nothing_here; echo not reached\r");
+    terminal.expect("nothing_here: unbound variable");
+    terminal.expect(PROMPT);
+    terminal.run("echo \"still here $?\"", "still here 1");
+}

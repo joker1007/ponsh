@@ -8,6 +8,7 @@
 pub mod buffer;
 pub mod keymap;
 pub mod layout;
+mod plain;
 pub mod widgets;
 
 use std::borrow::Cow;
@@ -24,6 +25,7 @@ use ponsh_sys::{Fd, TerminalModes};
 use buffer::Buffer;
 use keymap::{Binding, Keymap, Lookup};
 use layout::{Position, Prompt, Prompts};
+pub use plain::Plain;
 
 /// A stretch of the text that is drawn in a style of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
