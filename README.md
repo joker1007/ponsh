@@ -94,7 +94,8 @@ that bash does not have.
 | `PONSH_COLORS` | The colors of the highlighting, suggestions and menu, in the format of `LS_COLORS`: `command=1;32:unknown=31:file=4`. |
 | `ponsh --lint file...` | Finds what a script written for zsh needs changed: zsh-only syntax, and unquoted variables where bash splits words. |
 
-`examples/dotfiles/` holds a configuration moved from zsh, with a table of what became what.
+[examples/config](examples/config) holds a configuration to start from, with a table of what to
+rewrite when you come from zsh.
 
 ## Performance
 

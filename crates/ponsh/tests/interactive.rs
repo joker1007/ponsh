@@ -1598,23 +1598,24 @@ fn a_directory_typed_as_a_command_is_entered() {
 #[test]
 fn the_widgets_of_the_example_configuration_work() {
     let home = home();
-    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dotfiles");
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/config");
     let directory = home.path().join("config/ponsh/conf.d");
     std::fs::create_dir_all(&directory).expect("the scratch directory can be written");
     std::fs::copy(
-        examples.join("conf.d/peco.ponsh"),
-        directory.join("peco.ponsh"),
+        examples.join("conf.d/fzf.ponsh"),
+        directory.join("fzf.ponsh"),
     )
     .expect("the example is there");
-    std::fs::create_dir_all(home.path().join("src/repo"))
+    let work = home.path().join("work");
+    std::fs::create_dir_all(work.join("a project")).expect("the scratch directory can be written");
+    std::fs::write(work.join("a project/some file"), "found\n")
         .expect("the scratch directory can be written");
-    // Stand-ins for the programs: peco picks the first line it is given.
-    script(home.path(), "peco", "#!/bin/sh\nhead -n 1\n");
-    script(home.path(), "ghq", "#!/bin/sh\necho \"$HOME/src/repo\"\n");
+    // Stand-ins for the programs: fzf picks the last line it is given.
+    script(home.path(), "fzf", "#!/bin/sh\ntail -n 1\n");
     script(
         home.path(),
         "git",
-        "#!/bin/sh\nif [ \"$1\" = branch ]; then echo '  main'; echo '* topic'; else echo \"git $*\"; fi\n",
+        "#!/bin/sh\nif [ \"$1\" = branch ]; then echo main; echo topic; else echo \"git $*\"; fi\n",
     );
     let config = home.path().join("config").display().to_string();
     let path = format!("{}:/usr/bin:/bin", home.path().display());
@@ -1623,17 +1624,23 @@ fn the_widgets_of_the_example_configuration_work() {
         ("PATH", path.as_str()),
     ];
     let mut terminal = Terminal::start_with(home.path(), &environment, PROMPT);
-    // Meta-g: to a repository.
-    terminal.send("\x1bg");
+    terminal.send("cd work\r");
     terminal.expect(PROMPT);
-    terminal.run("basename \"$PWD\"", "repo");
-    // Meta-b: the name of a branch goes into the line.
+    // Control-t: the name of a file goes into the line, quoted.
+    terminal.send("cat ");
+    terminal.send("\x14");
+    terminal.run("", "found");
+    // Meta-c: into a directory.
+    terminal.send("\x1bc");
+    terminal.expect(PROMPT);
+    terminal.run("echo \"${PWD##*/}\"", "a project");
+    // Control-g: the name of a branch goes into the line.
     terminal.send("git switch ");
-    terminal.send("\x1bb");
-    terminal.run("", "git switch main");
-    // Control-r: the last command comes back.
+    terminal.send("\x07");
+    terminal.run("", "git switch topic");
+    // Control-r: the stand-in picks the oldest command, `cd work`.
     terminal.send(CTRL_R);
-    terminal.run("", "git switch main");
+    terminal.run(" 2> /dev/null || echo not here", "not here");
 }
 
 /// Starts a shell at a terminal that can only print.

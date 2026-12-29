@@ -217,8 +217,8 @@ fn lint_finds_what_a_script_for_zsh_has_to_change() {
 #[test]
 fn the_example_configuration_is_read_without_complaint() {
     let home = home();
-    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dotfiles");
-    for file in ["env.ponsh", "config.ponsh", "conf.d/peco.ponsh"] {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/config");
+    for file in ["env.ponsh", "config.ponsh", "conf.d/fzf.ponsh"] {
         let path = examples.join(file);
         let script = format!(". {}; echo read", path.display());
         let output = shell(home.path(), &script);

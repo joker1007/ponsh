@@ -1,0 +1,55 @@
+# The interactive shell. Every part stands by itself: keep what you like.
+
+# ---- Directories
+setopt autocd            # the name of a directory alone enters it
+setopt autopushd         # cd keeps the directory it leaves on the stack
+setopt pushdignoredups   # but each one only once
+setopt pushdminus        # cd -1 is the directory before this one
+
+alias -- -='cd -'
+alias 1='cd -1' 2='cd -2' 3='cd -3'
+
+# ---- History
+HISTSIZE=50000
+# Leaves out lines that start with a blank, and keeps only the last run of a command.
+HISTCONTROL=ignoreboth:erasedups
+
+# A function for addhistory says whether a line is kept: these are not worth it.
+_skip_history() {
+  [[ ! $1 =~ ^(ls|pwd|clear|exit)$ ]]
+}
+hook add addhistory _skip_history
+
+# ---- Keys
+# The arrows search for commands that start with what is typed.
+bindkey '^[[A' up-line-or-beginning-search
+bindkey '^[[B' down-line-or-beginning-search
+
+# ---- Aliases and abbreviations
+alias ls='ls --color=auto'
+alias ll='ls -l'
+alias la='ls -lA'
+alias grep='grep --color=auto'
+
+# An abbreviation expands while you type, so that you see what will run.
+abbr g='git'
+abbr gs='git status -sb'
+abbr gd='git diff'
+# With -g it expands anywhere in the line.
+abbr -g ...='../..'
+abbr -g ....='../../..'
+abbr -g L='| less'
+abbr -g G='| grep'
+
+# ---- Other programs, where they are installed
+# eval-cached keeps what a program prints until the program changes.
+_have() { type "$1" > /dev/null 2>&1; }
+_have starship && PONSH_PROMPT=starship
+_have zoxide && eval-cached zoxide init bash
+_have direnv && eval-cached direnv hook bash
+unset -f _have
+
+# Runs after the first prompt is drawn, so that it does not hold up the start.
+if [[ -r /usr/share/bash-completion/bash_completion ]]; then
+  defer source /usr/share/bash-completion/bash_completion
+fi

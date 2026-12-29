@@ -1,0 +1,51 @@
+# Widgets around fzf: shell functions that change the line being typed. They see it as
+# BUFFER, and what is before and after the cursor as LBUFFER and RBUFFER.
+
+# Control-r: a command from the history, the latest first.
+fzf-history() {
+  local found
+  found=$(history | sed 's/^ *[0-9]* *//' | tac | fzf --no-sort --query "$LBUFFER")
+  if [[ -n $found ]]; then
+    BUFFER=$found
+    zle end-of-line
+  fi
+}
+
+# Control-t: the name of a file, put in at the cursor.
+fzf-file() {
+  local found
+  found=$(find . -name '.?*' -prune -o -type f -print | sed 's|^\./||' | fzf)
+  if [[ -n $found ]]; then
+    LBUFFER+=$(printf %q "$found")
+  fi
+}
+
+# Control-g: the name of a git branch, put in at the cursor.
+fzf-branch() {
+  local found
+  found=$(git branch --format '%(refname:short)' | fzf)
+  if [[ -n $found ]]; then
+    LBUFFER+=$(printf %q "$found")
+  fi
+}
+
+# Meta-c: enters a directory below this one.
+fzf-cd() {
+  local found
+  found=$(find . -name '.?*' -prune -o -type d -print | sed 's|^\./||' | fzf)
+  if [[ -n $found ]]; then
+    BUFFER="cd -- $(printf %q "$found")"
+    zle accept-line
+  fi
+}
+
+if type fzf > /dev/null 2>&1; then
+  zle -N fzf-history
+  zle -N fzf-file
+  zle -N fzf-branch
+  zle -N fzf-cd
+  bindkey '^r' fzf-history
+  bindkey '^t' fzf-file
+  bindkey '^g' fzf-branch
+  bindkey '\ec' fzf-cd
+fi
