@@ -366,6 +366,7 @@ dependencies = [
 name = "ponsh-interp"
 version = "0.0.0"
 dependencies = [
+ "memchr",
  "ponsh-bashfmt",
  "ponsh-complete",
  "ponsh-expand",

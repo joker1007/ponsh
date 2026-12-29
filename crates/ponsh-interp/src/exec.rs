@@ -1,6 +1,7 @@
 //! Running commands: lists, pipelines, compound commands, simple commands and functions.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -49,6 +50,13 @@ pub(crate) enum Rhs {
     Scalar(Bytes),
     /// The elements of an array literal, each with its key if it was written `[key]=value`.
     Array(Vec<(Option<Bytes>, Bytes)>),
+}
+
+/// Whether an `ERR` trap was set when a command started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrTrap {
+    Set,
+    Unset,
 }
 
 /// A command in which aliases were replaced by what they stand for.
@@ -123,6 +131,7 @@ impl Shell {
             offset: 0,
             end: 0,
             lines_before,
+            counted: Cell::new((0, 0)),
         });
         let mut offset = 0;
         let mut any = false;
@@ -277,14 +286,26 @@ impl Shell {
 
     /// Runs the `RETURN` trap after a function or a sourced file that ended with `result`.
     /// The trap sees the status of the command before the `return`, not that of `return`.
-    pub(crate) fn run_return_trap<T>(&mut self, result: Exec<T>) -> Exec<T> {
+    /// Without a `return`, what ran ends at `start`, as far as its lines go.
+    pub(crate) fn run_return_trap<T>(&mut self, result: Exec<T>, start: Option<u32>) -> Exec<T> {
+        let Some(command) = self.traps.get("RETURN").cloned() else {
+            return result;
+        };
+        if self.trap_running {
+            return result;
+        }
+        let interrupted = self.current_command();
         let status = self.status;
         match result {
-            Ok(_) => {}
+            Ok(_) => {
+                if let (Some(start), Some(position)) = (start, &mut self.position) {
+                    position.offset = start;
+                }
+            }
             Err(Flow::Return) => self.status = self.status_before_return,
             Err(_) => return result,
         }
-        self.run_trap("RETURN")?;
+        self.run_trap_command(&command, interrupted)?;
         self.status = status;
         result
     }
@@ -393,7 +414,13 @@ impl Shell {
                 }
                 let lone = list.rest.is_empty() && is_plain(&list.first);
                 self.replace_next = lone;
-                let result = if lone {
+                // The status of a subshell was judged where it ran.
+                let subshell = list.rest.is_empty()
+                    && !list.first.negated
+                    && list.first.timed.is_none()
+                    && list.first.rest.is_empty()
+                    && matches!(list.first.first.kind, CommandKind::Subshell(_));
+                let result = if lone || subshell {
                     self.run_command(chunk, &list.first.first)
                 } else {
                     self.run_and_or(chunk, list)
@@ -440,6 +467,7 @@ impl Shell {
     }
 
     fn run_pipeline(&mut self, chunk: &Chunk, pipeline: &Pipeline) -> Exec {
+        let trap = self.err_trap();
         let started = pipeline.timed.map(|format| {
             let (own, children) = (
                 ponsh_sys::cpu_time(Who::Own),
@@ -509,14 +537,26 @@ impl Shell {
         if pipeline.rest.is_empty() && (from_alias || passes_status_on(first)) {
             return Ok(());
         }
-        self.heed_failure()
+        self.heed_failure(trap)
+    }
+
+    /// Whether there is an `ERR` trap for the command that starts now.
+    fn err_trap(&self) -> ErrTrap {
+        if !self.traps.is_empty() && self.traps.contains_key("ERR") {
+            ErrTrap::Set
+        } else {
+            ErrTrap::Unset
+        }
     }
 
     /// Does what a command calls for that has failed, unless its status is tested: runs the
-    /// `ERR` trap, and ends the shell under `set -e`.
-    fn heed_failure(&mut self) -> Exec {
+    /// `ERR` trap, and ends the shell under `set -e`. A trap that the command itself has set
+    /// is for the commands after it.
+    fn heed_failure(&mut self, trap: ErrTrap) -> Exec {
         if self.status != 0 && self.no_errexit == 0 {
-            self.run_trap("ERR")?;
+            if trap == ErrTrap::Set {
+                self.run_trap("ERR")?;
+            }
             if self.options.errexit {
                 return Err(Flow::Exit);
             }
@@ -800,7 +840,7 @@ impl Shell {
                 self.restore(saved);
                 // No command in it has run that could have failed.
                 return if passes_status_on(&command.kind) {
-                    self.heed_failure()
+                    self.heed_failure(self.err_trap())
                 } else {
                     Ok(())
                 };
@@ -993,7 +1033,13 @@ impl Shell {
                     self.status = 1;
                     return Ok(());
                 }
+                let body = definition.body.span.start;
+                let breaks = self
+                    .position
+                    .as_ref()
+                    .map_or(0, |position| position.breaks_before(body));
                 let function = Function {
+                    breaks,
                     name: name.clone(),
                     chunk: chunk.clone(),
                     body: (*definition.body).clone(),
@@ -1643,6 +1689,7 @@ impl Shell {
             offset: function.body.span.start,
             end: function.body.span.start,
             lines_before: function.chunk.lines_before,
+            counted: Cell::new((function.body.span.start, function.breaks)),
         });
         self.vars.push_scope();
         self.local_options.push(None);
@@ -1653,13 +1700,7 @@ impl Shell {
             _ => Ok(()),
         };
         let mut result = entered.and_then(|()| self.run_command(&function.chunk, &function.body));
-        if self.traps.contains_key("RETURN") {
-            // Without a `return`, the function ends where it starts, as far as lines go.
-            if let (Ok(()), Some(position)) = (&result, &mut self.position) {
-                position.offset = function.body.span.start;
-            }
-            result = self.run_return_trap(result);
-        }
+        result = self.run_return_trap(result, Some(function.body.span.start));
         self.show_traps(hidden);
         self.call_lines.pop();
         self.call_stack.pop();

@@ -796,3 +796,62 @@ start
 2
 3 [ c ]
 ## END
+
+#### a trap for ERR that a command sets is not for that command
+main() { trap 'echo in' ERR; false; }; (main; echo $?)
+f() { trap 'echo in' ERR; return 3; }; (f; echo $?)
+(eval 'trap "echo in" ERR; false'; echo $?)
+trap 'echo out' ERR; (main; echo $?); main; echo $?
+## STDOUT:
+in
+1
+3
+in
+1
+in
+1
+in
+in
+1
+## END
+
+#### under set -E a subshell in the background judges its status once
+set -E; trap 'echo E' ERR; (exit 3) & wait $! || echo $?
+(exit 4) < /dev/null & wait $! || echo $?
+## STDOUT:
+3
+4
+## END
+
+#### BASH_COMMAND in a trap for RETURN is the last command
+f() {
+  trap 'echo "R $BASH_COMMAND ${FUNCNAME[*]}"' RETURN
+  echo a
+}
+f; trap - RETURN
+echo 'echo in-file' > file; set -T; trap 'echo "R $BASH_COMMAND"' RETURN; . ./file
+## STDOUT:
+a
+R echo a f
+in-file
+R . ./file
+## END
+
+#### the expressions of declare -g see the local variables
+sum() { local total=10; declare -gi total=total+1; }; sum; echo "$total"
+f() { local n=3; declare -ga n=([n]=x); }; n=7; f; declare -p n
+f() { local a=3; declare -g "b[a]=9"; }; f; declare -p b
+f() { local k=3; declare -gA k=([k]=9); }; f; echo "${!k[*]}"
+## STDOUT:
+11
+declare -a n=([3]="x")
+declare -a b=([3]="9")
+k
+## END
+
+#### +c takes a command string as -c does
+"$BASH" +c 'echo "$1"' name word; "$BASH" +ec 'false; echo on'
+## STDOUT:
+word
+on
+## END

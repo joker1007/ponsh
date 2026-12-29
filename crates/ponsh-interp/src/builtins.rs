@@ -1044,11 +1044,12 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         shell.traps.entry("DEBUG".to_owned()).or_insert(command);
     }
     shell.debug_armed = shell.traps.contains_key("DEBUG");
-    let result = shell.run_return_trap(ran);
+    // The file is no longer being read when the trap runs.
+    shell.sources.pop();
+    let result = shell.run_return_trap(ran, None);
     if result == Ok(false) {
         shell.status = 0;
     }
-    shell.sources.pop();
     shell.source_depth -= 1;
     if let Some(positional) = saved {
         // The parameters that the file has set outlive it, but for a file read in a function.
@@ -2401,6 +2402,16 @@ pub(crate) fn declare(
         }
         // What `-g` declares is not the variable of a function that has the same name.
         let swapped = set.global && !local && shell.vars.swap_global(name);
+        if swapped {
+            // Its expressions are, though.
+            let var = shell.vars.get(name);
+            let integer = (set.integer || var.is_some_and(|var| var.integer)) && !clear.integer;
+            let associative = set.associative
+                || var.is_some_and(|var| matches!(var.value, Some(Value::Assoc(_))));
+            shell.vars.swap_global(name);
+            evaluate_operand(shell, &mut operand, integer, associative);
+            shell.vars.swap_global(name);
+        }
         if !declare_variable(shell, command, &mut operand, set, clear) {
             status = 1;
         }
@@ -2409,6 +2420,34 @@ pub(crate) fn declare(
         }
     }
     Ok(status)
+}
+
+/// Puts numbers in the place of the expressions in `operand`: its values if they are
+/// `integer`, and its subscripts unless they are keys of an `associative` array. One with an
+/// error stays, and is reported where it is used.
+fn evaluate_operand(shell: &mut Shell, operand: &mut Operand, integer: bool, associative: bool) {
+    let mut evaluate = |text: &mut Bytes| {
+        if let Ok(number) = ponsh_expand::arith::eval_text(text, shell) {
+            *text = int_bytes(number);
+        }
+    };
+    if !associative && let Some(subscript) = &mut operand.subscript {
+        evaluate(subscript);
+    }
+    match &mut operand.value {
+        Some(Rhs::Scalar(value)) if integer => evaluate(value),
+        Some(Rhs::Array(items)) => {
+            for (key, value) in items {
+                if !associative && let Some(key) = key {
+                    evaluate(key);
+                }
+                if integer {
+                    evaluate(value);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Declares `operand` with the attributes of `set` and without those of `clear`, and gives it

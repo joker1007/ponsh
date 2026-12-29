@@ -16,6 +16,7 @@ default = ["bash-format"]
 bash-format = ["dep:ponsh-bashfmt"]
 
 [dependencies]
+memchr = "2.8.4"
 ponsh-bashfmt = { path = "../ponsh-bashfmt", optional = true }
 ponsh-complete = { path = "../ponsh-complete" }
 ponsh-expand = { path = "../ponsh-expand" }

@@ -68,6 +68,9 @@ pub(crate) struct Chunk {
 /// Where in which text the command being run is.
 #[derive(Debug, Clone)]
 pub(crate) struct Position {
+    /// An offset and how many line breaks come before it, as they were last counted. The
+    /// next ones are counted from there, so that a long script is not read for every line.
+    pub(crate) counted: Cell<(u32, i64)>,
     pub(crate) source: Rc<[u8]>,
     pub(crate) offset: u32,
     /// Where the command ends.
@@ -75,6 +78,28 @@ pub(crate) struct Position {
     /// How many lines come before the first one of the text: the text of `eval`, of an alias
     /// or of a trap is numbered from the line where it runs.
     pub(crate) lines_before: i64,
+}
+
+impl Position {
+    /// How many line breaks come before `offset`.
+    pub(crate) fn breaks_before(&self, offset: u32) -> i64 {
+        let (counted, breaks) = self.counted.get();
+        let between = |from: u32, to: u32| {
+            let end = self.source.len();
+            let text = &self.source[(from as usize).min(end)..(to as usize).min(end)];
+            let found = memchr::memchr_iter(b'\n', text).count();
+            i64::try_from(found).unwrap_or(i64::MAX)
+        };
+        let breaks = if offset >= counted {
+            breaks.saturating_add(between(counted, offset))
+        } else if offset > counted / 2 {
+            breaks - between(offset, counted)
+        } else {
+            between(0, offset)
+        };
+        self.counted.set((offset, breaks));
+        breaks
+    }
 }
 
 impl Chunk {
@@ -91,6 +116,8 @@ pub(crate) struct Function {
     pub(crate) name: Bytes,
     pub(crate) chunk: Chunk,
     pub(crate) body: Command,
+    /// How many line breaks come before the body in the source.
+    pub(crate) breaks: i64,
     /// The file it was defined in, or the name of the shell.
     pub(crate) file: Bytes,
 }
@@ -114,6 +141,36 @@ pub(crate) struct Frame<'a> {
     pub(crate) file: &'a [u8],
     /// The line it was called from.
     pub(crate) line: i64,
+}
+
+impl Function {
+    /// Its frame for a call from `line`.
+    fn frame(&self, line: i64) -> Frame<'_> {
+        Frame {
+            name: &self.name,
+            file: &self.file,
+            line,
+        }
+    }
+}
+
+impl SourceFile {
+    fn frame(&self) -> Frame<'_> {
+        Frame {
+            name: SOURCE_FRAME,
+            file: &self.path,
+            line: self.line,
+        }
+    }
+}
+
+/// The frame of the script `file`, which was not called from any line.
+fn script_frame(file: &[u8]) -> Frame<'_> {
+    Frame {
+        name: SCRIPT_FRAME,
+        file,
+        line: 0,
+    }
 }
 
 /// The name of a file read by `.` among those of the functions.
@@ -586,13 +643,10 @@ impl Shell {
                 .map_or(0, |elapsed| {
                     i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
                 }),
-            "FUNCNAME" => {
-                let function = self.call_stack.last()?;
-                return Some(Cow::Borrowed(match self.innermost_source() {
-                    Some(_) => SOURCE_FRAME,
-                    None => function.name.as_slice(),
-                }));
-            }
+            // Outside functions there are no names, also in a file that is being read.
+            "FUNCNAME" if self.call_stack.is_empty() => return None,
+            "FUNCNAME" => return Some(Cow::Borrowed(self.innermost_frame()?.name)),
+            "BASH_SOURCE" => return Some(Cow::Borrowed(self.innermost_frame()?.file)),
             "PIPESTATUS" => i64::from(self.pipestatus.first().copied().unwrap_or(self.status)),
             "SHELLOPTS" => return Some(Cow::Owned(self.shell_options().into_bytes())),
             "BASHOPTS" => return Some(Cow::Owned(self.shopt_options().into_bytes())),
@@ -614,10 +668,7 @@ impl Shell {
                 let entries = self.history.as_ref().map_or(0, ponsh_history::History::len);
                 i64::try_from(entries).unwrap_or(i64::MAX).saturating_add(1)
             }
-            "BASH_SOURCE" | "BASH_LINENO" => {
-                let items = self.dynamic_array(name)?;
-                return items.into_iter().next().map(Cow::Owned);
-            }
+            "BASH_LINENO" => self.innermost_frame()?.line,
             _ => {
                 let name = self.resolve(name);
                 let var = self.vars.get(&name)?;
@@ -649,13 +700,11 @@ impl Shell {
         let Some(position) = &self.position else {
             return 0;
         };
-        let source = &position.source;
-        let before = &source[..(position.offset as usize).min(source.len())];
         // One line more than there are line breaks before the position.
-        let lines = before.split(|&byte| byte == b'\n').count();
-        i64::try_from(lines)
-            .unwrap_or(i64::MAX)
+        position
+            .breaks_before(position.offset)
             .saturating_add(position.lines_before)
+            .saturating_add(1)
     }
 
     /// The elements of `name` in order: the values of an array, or the one value of a scalar.
@@ -687,6 +736,17 @@ impl Shell {
         (source.calls == self.call_stack.len()).then_some(source)
     }
 
+    /// The first of [`Shell::frames`].
+    fn innermost_frame(&self) -> Option<Frame<'_>> {
+        if let Some(source) = self.innermost_source() {
+            Some(source.frame())
+        } else if let Some(function) = self.call_stack.last() {
+            Some(function.frame(self.call_lines.last().copied().unwrap_or(0)))
+        } else {
+            self.script.as_deref().map(script_frame)
+        }
+    }
+
     /// The file that what is being run comes from, for the functions it defines.
     pub(crate) fn current_file(&self) -> &[u8] {
         if let Some(source) = self.innermost_source() {
@@ -708,30 +768,15 @@ impl Shell {
         let mut shown = Vec::with_capacity(self.call_stack.len() + self.sources.len() + 1);
         let mut calls = self.call_stack.iter().zip(&self.call_lines).rev();
         let mut running = self.call_stack.len();
-        let function = |(function, &line): (&Rc<Function>, &i64)| {
-            show(Frame {
-                name: &function.name,
-                file: &function.file,
-                line,
-            })
-        };
+        let function = |(function, &line): (&Rc<Function>, &i64)| show(function.frame(line));
         for source in self.sources.iter().rev() {
             shown.extend(calls.by_ref().take(running - source.calls).map(function));
             running = source.calls;
-            shown.push(show(Frame {
-                name: SOURCE_FRAME,
-                file: &source.path,
-                line: source.line,
-            }));
+            shown.push(show(source.frame()));
         }
         shown.extend(calls.map(function));
         if let Some(script) = &self.script {
-            // The script itself was not called.
-            shown.push(show(Frame {
-                name: SCRIPT_FRAME,
-                file: script,
-                line: 0,
-            }));
+            shown.push(show(script_frame(script)));
         }
         shown
     }

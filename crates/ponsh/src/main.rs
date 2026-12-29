@@ -135,7 +135,7 @@ impl Flags {
             Ok::<_, String>(String::from_utf8_lossy(&name).into_owned())
         };
         let name = match (sign, letter) {
-            (b'-', b'c') => {
+            (_, b'c') => {
                 self.command = true;
                 return Ok(());
             }
