@@ -471,6 +471,8 @@ impl Shell {
         Some(match name {
             "allexport" => &mut options.allexport,
             "errexit" => &mut options.errexit,
+            "histexpand" => &mut options.histexpand,
+            "history" => &mut options.history,
             "noclobber" => &mut options.noclobber,
             "monitor" => &mut options.monitor,
             "noexec" => &mut options.noexec,
@@ -489,6 +491,8 @@ impl Shell {
         let acting = [
             ("allexport", options.allexport),
             ("errexit", options.errexit),
+            ("histexpand", options.histexpand),
+            ("history", options.history),
             ("noclobber", options.noclobber),
             ("monitor", options.monitor),
             ("noexec", options.noexec),
@@ -562,6 +566,8 @@ impl Shell {
 const SET_OPTIONS: &[(&str, Option<u8>)] = &[
     ("allexport", Some(b'a')),
     ("errexit", Some(b'e')),
+    ("histexpand", Some(b'H')),
+    ("history", None),
     ("monitor", Some(b'm')),
     ("noclobber", Some(b'C')),
     ("noexec", Some(b'n')),
@@ -579,8 +585,6 @@ pub(crate) const OTHER_SET_OPTIONS: &[(&str, bool)] = &[
     ("errtrace", false),
     ("functrace", false),
     ("hashall", true),
-    ("histexpand", false),
-    ("history", false),
     ("ignoreeof", false),
     ("interactive-comments", true),
     ("keyword", false),
@@ -704,7 +708,7 @@ fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             let name = SET_OPTIONS.iter().find(|(_, letter)| *letter == Some(flag));
             match name.and_then(|(name, _)| shell.option_by_name(name)) {
                 Some(option) => *option = enable,
-                None if b"hBHmbEPTkpt".contains(&flag) => {}
+                None if b"hBmbEPTkpt".contains(&flag) => {}
                 None => {
                     return usage(
                         shell,
@@ -906,8 +910,7 @@ fn unset_referent(shell: &mut Shell, name: &str, subscript: Option<&str>) -> Res
 
 fn eval(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let source = operands(args).join(&b' ');
-    shell.status = 0;
-    shell.run_text(&source)?;
+    shell.run_as_builtin(&source)?;
     Ok(shell.status)
 }
 
@@ -952,8 +955,7 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         .then(|| std::mem::replace(&mut shell.positional, operands[1..].to_vec()));
     shell.source_depth += 1;
     shell.sources.push(path.unwrap_or_default());
-    shell.status = 0;
-    let mut result = shell.run_text(&text);
+    let mut result = shell.run_as_builtin(&text);
     if matches!(result, Ok(()) | Err(Flow::Return)) {
         result = shell.run_trap("RETURN").and(result);
     }

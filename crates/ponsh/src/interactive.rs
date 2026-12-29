@@ -141,7 +141,8 @@ impl Context for Typing<'_> {
     }
 
     fn expand(&self, text: &str) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
-        let Some(history) = self.shell.loaded_history() else {
+        let history = self.shell.loaded_history();
+        let Some(history) = history.filter(|_| self.shell.expands_history()) else {
             return Ok(None);
         };
         match history.expand(text) {

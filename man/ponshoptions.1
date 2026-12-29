@@ -127,6 +127,14 @@ exported.
 \f[B]errexit\f[R]: \f[B]\-e\f[R]: the shell exits when a command fails,
 except where its status is tested.
 .IP \(bu 2
+\f[B]histexpand\f[R]: \f[B]\-H\f[R]: references to the history, such as
+\f[B]!!\f[R], are expanded in the lines that are typed, as long as
+\f[B]history\f[R] is on too.
+On in an interactive shell; it has no effect in another.
+.IP \(bu 2
+\f[B]history\f[R]: The lines that are typed go into the history.
+On in an interactive shell; it has no effect in another.
+.IP \(bu 2
 \f[B]monitor\f[R]: \f[B]\-m\f[R]: job control.
 On in an interactive shell.
 .IP \(bu 2
@@ -166,11 +174,6 @@ functions.
 not inherited by functions.
 .IP \(bu 2
 \f[B]hashall\f[R]: Where commands are is always remembered.
-.IP \(bu 2
-\f[B]histexpand\f[R]: An interactive shell always expands references to
-the history.
-.IP \(bu 2
-\f[B]history\f[R]: An interactive shell always keeps one.
 .IP \(bu 2
 \f[B]ignoreeof\f[R]: Control\-D on an empty line ends the shell.
 .IP \(bu 2

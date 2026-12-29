@@ -91,6 +91,11 @@ letter: `set -e` and `set +e`. `set -o` alone lists all of them.
 - `allexport`: `-a`: every variable that is assigned is exported.
 - `errexit`: `-e`: the shell exits when a command fails, except where its status is
   tested.
+- `histexpand`: `-H`: references to the history, such as `!!`, are expanded in the lines
+  that are typed, as long as `history` is on too. On in an interactive shell; it has no
+  effect in another.
+- `history`: The lines that are typed go into the history. On in an interactive shell; it
+  has no effect in another.
 - `monitor`: `-m`: job control. On in an interactive shell.
 - `noclobber`: `-C`: `>` does not overwrite a file. `>|` does.
 - `noexec`: `-n`: nothing more runs, but the rest of a script is still read, which finds
@@ -111,8 +116,6 @@ These options of bash are taken and listed, so that scripts go on, but change no
 - `errtrace`: A trap for `ERR` is not inherited by functions.
 - `functrace`: Traps for `DEBUG` and `RETURN` are not inherited by functions.
 - `hashall`: Where commands are is always remembered.
-- `histexpand`: An interactive shell always expands references to the history.
-- `history`: An interactive shell always keeps one.
 - `ignoreeof`: Control-D on an empty line ends the shell.
 - `interactive-comments`: Comments are always read.
 - `keyword`: Only assignments before a command go to its environment.

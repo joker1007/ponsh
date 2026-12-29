@@ -341,8 +341,7 @@ pub(super) fn eval_cached(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         let _ = keep(&file, header.as_bytes(), &output.stdout);
         output.stdout
     };
-    shell.status = 0;
-    shell.run_text(&text)?;
+    shell.run_as_builtin(&text)?;
     Ok(shell.status)
 }
 

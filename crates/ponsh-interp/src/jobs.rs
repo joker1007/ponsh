@@ -541,6 +541,8 @@ impl Shell {
         self.traps_armed = true;
         // A person uses aliases; a script has to ask for them.
         self.shopts.expand_aliases = true;
+        self.options.history = true;
+        self.options.histexpand = true;
         if self.lookup("COMP_WORDBREAKS").is_none() {
             self.set("COMP_WORDBREAKS", b" \t\n\"'><=;|&(:".to_vec());
         }

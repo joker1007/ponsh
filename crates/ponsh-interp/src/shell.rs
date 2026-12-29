@@ -84,6 +84,10 @@ pub(crate) struct Coprocess {
 pub(crate) struct Options {
     pub(crate) allexport: bool,
     pub(crate) errexit: bool,
+    /// References to the history are expanded in the lines that are typed.
+    pub(crate) histexpand: bool,
+    /// The lines that are typed go into the history.
+    pub(crate) history: bool,
     pub(crate) noclobber: bool,
     /// Nothing runs: what follows is only read.
     pub(crate) noexec: bool,
@@ -134,6 +138,8 @@ pub struct Shell {
     pub(crate) aliases: BTreeMap<Bytes, Bytes>,
     /// The commands of aliases that are being run.
     pub(crate) expanding: Vec<crate::exec::AliasExpansion>,
+    /// Whether the last command was an alias that stands for no command at all.
+    pub(crate) empty_alias: bool,
     /// `$1` and up.
     pub(crate) positional: Vec<Bytes>,
     /// `$0`.
@@ -288,6 +294,7 @@ impl Shell {
             functions: FastMap::default(),
             aliases: BTreeMap::new(),
             expanding: Vec::new(),
+            empty_alias: false,
             positional: args,
             name,
             status: 0,

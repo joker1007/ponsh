@@ -101,15 +101,23 @@ impl Shell {
     ///
     /// At the top level, an error that abandons a command line goes on with the next line.
     pub(crate) fn run_lines(&mut self, source: &[u8], top_level: bool) -> Exec {
+        self.run_any_lines(source, top_level).map(|_| ())
+    }
+
+    /// Does what [`Shell::run_lines`] does, and returns whether there was anything to run.
+    fn run_any_lines(&mut self, source: &[u8], top_level: bool) -> Exec<bool> {
         let source: Rc<[u8]> = Rc::from(source);
         let saved = self.position.replace((Rc::clone(&source), 0));
         let mut offset = 0;
+        let mut any = false;
         let mut result = Ok(());
         while offset < source.len() {
             match ponsh_syntax::parse_line(&source, offset, self.parse_options()) {
                 Ok((mut script, next)) => {
                     self.show_input(&source, offset..next);
                     offset = next;
+                    let items = script.items.len();
+                    self.empty_alias = false;
                     if self.options.noexec {
                         continue;
                     }
@@ -117,7 +125,9 @@ impl Shell {
                         source: Rc::clone(&source),
                         heredocs: Rc::from(std::mem::take(&mut script.heredocs)),
                     };
-                    match self.run_list(&chunk, &script.items) {
+                    let ran = self.run_list(&chunk, &script.items);
+                    any |= items > 1 || (items == 1 && !self.empty_alias);
+                    match ran {
                         Ok(()) => {}
                         Err(Flow::Abort) if top_level => {}
                         // The rest is still searched for errors, but the caller stops.
@@ -137,12 +147,13 @@ impl Shell {
                     self.show_input(&source, offset..end.max(offset));
                     self.report(format_args!("syntax error: {error}"));
                     self.status = 2;
+                    any = true;
                     break;
                 }
             }
         }
         self.position = saved;
-        result
+        result.map(|()| any)
     }
 
     /// Writes the lines of `source` that were just read to standard error under `set -v`.
@@ -161,9 +172,18 @@ impl Shell {
         let _ = ponsh_sys::write_all(ponsh_sys::STDERR, &[lines, end].concat());
     }
 
-    /// Runs `source` as part of what the shell is doing: for `eval`, `.` and traps.
+    /// Runs `source` as part of what the shell is doing, as for a trap.
     pub(crate) fn run_text(&mut self, source: &[u8]) -> Exec {
         self.run_lines(source, false)
+    }
+
+    /// Runs `source` as the work of a builtin, for `eval` and `.`. Its commands see the
+    /// status of the command before the builtin; without any commands the status is 0.
+    pub(crate) fn run_as_builtin(&mut self, source: &[u8]) -> Exec {
+        if !self.run_any_lines(source, false)? {
+            self.status = 0;
+        }
+        Ok(())
     }
 
     /// Runs `source` as a script and returns the exit status.
@@ -1043,11 +1063,14 @@ impl Shell {
             // The commands of an alias are read in its place.
             let source = expansion.text.clone();
             self.expanding.push(expansion);
-            let result = self.run_text(&source);
+            let result = self.run_any_lines(&source, false);
             self.expanding.pop();
-            return result;
+            self.empty_alias = result == Ok(false);
+            return result.map(|_| ());
         }
-        self.run_simple_inner(chunk, command, simple, spawn)
+        let result = self.run_simple_inner(chunk, command, simple, spawn);
+        self.empty_alias = false;
+        result
     }
 
     /// The source of `command` with what its aliases stand for in their place; `None` if

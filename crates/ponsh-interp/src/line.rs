@@ -305,11 +305,18 @@ impl Shell {
         ControlFlow::Continue(())
     }
 
-    /// Whether `line` goes into the history: `HISTCONTROL` can keep it out, and so can a
-    /// function that is asked about it. This is asked before the line runs, so that a line
-    /// that changes the variable is judged by what the variable was.
+    /// Whether references to the history are expanded in what is typed: `set +H` turns that
+    /// off, and so does `set +o history`.
+    #[must_use]
+    pub fn expands_history(&self) -> bool {
+        self.options.histexpand && self.options.history
+    }
+
+    /// Whether `line` goes into the history: `set +o history` and `HISTCONTROL` can keep it
+    /// out, and so can a function that is asked about it. This is asked before the line runs,
+    /// so that a line that changes one of them is judged by what it was.
     pub fn wants_in_history(&mut self, line: &str) -> bool {
-        if self.hides_from_history(line) {
+        if !self.options.history || self.hides_from_history(line) {
             return false;
         }
         let asked = self.hooks_from_outside(Hook::AddHistory, &[line.as_bytes().to_vec()]);

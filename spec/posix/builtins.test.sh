@@ -112,3 +112,26 @@ rest
 wait $!
 echo $?
 ## stdout: 4
+
+#### eval and dot see the status of the command before them
+echo 'echo "in the file: $?"' > file
+f() { return "$?"; }
+false; eval 'echo "in eval: $?"'
+false; . ./file
+(exit 7); eval f; echo "$?"
+## STDOUT:
+in eval: 1
+in the file: 1
+7
+## END
+
+#### eval and dot without a command in them succeed
+printf '# nothing\n\n' > file
+false; eval ''; echo "$?"
+false; eval ' # nothing'; echo "$?"
+false; . ./file; echo "$?"
+## STDOUT:
+0
+0
+0
+## END

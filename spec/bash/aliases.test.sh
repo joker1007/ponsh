@@ -216,3 +216,20 @@ e
 4
 5
 ## END
+
+#### eval and dot of an alias that stands for nothing succeed
+shopt -s expand_aliases
+alias nothing='' comment='# nothing' no='false'
+echo nothing > file
+(exit 3); eval nothing; echo "$?"
+(exit 3); eval comment; echo "$?"
+(exit 3); . ./file; echo "$?"
+(exit 3); eval $'nothing\necho "$?"'
+(exit 3); eval no; echo "$?"
+## STDOUT:
+0
+0
+0
+3
+1
+## END

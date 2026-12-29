@@ -1402,6 +1402,30 @@ fn tab_asks_what_complete_has_set_up() {
     terminal.run("", "got stop");
 }
 
+#[test]
+fn a_shell_that_is_told_to_keeps_no_history() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.run(
+        "[[ -o history && -o histexpand ]] && echo both:$((2))",
+        "both:2",
+    );
+    terminal.send("set +o history\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo secret:$((3))", "secret:3");
+    // There is nothing to refer to either.
+    terminal.run("echo ty'pe'd !!", "typed !!");
+    terminal.send("set -o history\r");
+    terminal.expect(PROMPT);
+    terminal.send("set +H\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo with'out' !!", "without !!");
+    terminal.run(
+        "history",
+        "    1  [[ -o history && -o histexpand ]] && echo both:$((2))\r\n    2  set +o history\r\n    3  set +H\r\n    4  echo with'out' !!",
+    );
+}
+
 /// Where the bash-completion package puts the script that sets it up.
 const BASH_COMPLETION: &str = "/usr/share/bash-completion/bash_completion";
 
