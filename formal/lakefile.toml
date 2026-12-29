@@ -1,5 +1,5 @@
 name = "formal"
-defaultTargets = ["Ponsh", "pattern-model"]
+defaultTargets = ["Ponsh", "pattern-model", "quote-model"]
 
 [[lean_lib]]
 name = "Ponsh"
@@ -7,3 +7,7 @@ name = "Ponsh"
 [[lean_exe]]
 name = "pattern-model"
 root = "Main"
+
+[[lean_exe]]
+name = "quote-model"
+root = "QuoteMain"

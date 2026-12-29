@@ -24,9 +24,9 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-  # The proofs in formal/, and the matcher of ponsh-pattern against the model that they
-  # are about. Without the model those tests pass without having compared anything, so
-  # this job builds it first and makes sure it is there.
+  # The proofs in formal/, and the matcher of ponsh-pattern and the quoting of the shell
+  # against the models that they are about. Without the models those tests pass without
+  # having compared anything, so this job builds them first and makes sure they are there.
   lean:
     runs-on: ubuntu-latest
     steps:
@@ -42,10 +42,11 @@ jobs:
             ~/.elan/toolchains
             formal/.lake
           key: lean-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json') }}
-      - name: Check the proofs and build the model
+      - name: Check the proofs and build the models
         working-directory: formal
         run: lake build
-      - run: test -x formal/.lake/build/bin/pattern-model
+      - run: test -x formal/.lake/build/bin/pattern-model && test -x formal/.lake/build/bin/quote-model
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --package ponsh-pattern --test model
+      - run: cargo test --package ponsh --test quote

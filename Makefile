@@ -53,8 +53,8 @@ lint: ## clippy, with warnings as errors
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy --package ponsh --no-default-features -- -D warnings
 
-# The tests of the pattern matcher against its model need `make lean` once; without the
-# model they are skipped.
+# The tests of the pattern matcher and of quoting against their models need `make lean`
+# once; without the models they are skipped.
 test: ## the tests of every crate
 	cargo test --workspace
 
@@ -95,7 +95,7 @@ spec-bash: $(spec) ## the spec cases, run by bash, which they describe
 spec-completion: release ## the tests of bash-completion, compared with bash
 	spec/bash-completion/run.sh
 
-lean: ## checks the proofs in formal/ and builds the model the tests use
+lean: ## checks the proofs in formal/ and builds the models the tests use
 	cd formal && lake build
 
 bench: bench-scripts bench-syscalls bench-interactive bench-summary ## every benchmark, kept as LABEL

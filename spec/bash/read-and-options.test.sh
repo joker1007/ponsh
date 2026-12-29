@@ -206,3 +206,24 @@ restored
 false; set -n; false
 false
 ## status: 0
+
+#### printf %q quotes a tilde and a comma where they act
+printf '%q\n' '~' 'a~' 'a:~/b' 'a=~' 'a,b' '#a' 'a#b'
+v='/a:~/b'; eval "P=$(printf %q "$v")"; [[ $P == "$v" ]] && echo same
+## STDOUT:
+\~
+a~
+a:\~/b
+a=\~
+a\,b
+\#a
+a#b
+same
+## END
+
+#### quoted text names the control characters that have a letter
+x=$'\a\b\v\f\e\001'; printf '%q\n' "$x"; echo "${x@Q}"
+## STDOUT:
+$'\a\b\v\f\E\001'
+$'\a\b\v\f\E\001'
+## END

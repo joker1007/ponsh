@@ -103,11 +103,12 @@ pub(crate) fn unescape(text: &[u8], dialect: Dialect) -> (Bytes, bool) {
     (out, false)
 }
 
+/// Whether `byte` stands for itself in an argument or a value, outside of quotes.
 fn is_plain(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
             byte,
-            b'_' | b'/' | b'.' | b'-' | b'+' | b':' | b',' | b'@' | b'%' | b'='
+            b'_' | b'/' | b'.' | b'-' | b'+' | b':' | b'@' | b'%' | b'='
         )
         || byte >= 0x80
 }
@@ -134,6 +135,10 @@ fn quote_ansi_c(text: &[u8]) -> Bytes {
     let mut out = b"$'".to_vec();
     for &byte in text {
         match byte {
+            0x07 => out.extend_from_slice(b"\\a"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0b => out.extend_from_slice(b"\\v"),
+            0x0c => out.extend_from_slice(b"\\f"),
             b'\n' => out.extend_from_slice(b"\\n"),
             b'\t' => out.extend_from_slice(b"\\t"),
             b'\r' => out.extend_from_slice(b"\\r"),
@@ -149,7 +154,8 @@ fn quote_ansi_c(text: &[u8]) -> Bytes {
     out
 }
 
-/// Quotes `text` the way `printf %q` does: a backslash before each special character.
+/// Quotes `text` the way `printf %q` does: a backslash before each special character. It reads
+/// back as the same text also after `name=`, within a path list, and as an item of `{a,b}`.
 pub(crate) fn quote_backslash(text: &[u8]) -> Bytes {
     if text.is_empty() {
         return b"''".to_vec();
@@ -158,12 +164,20 @@ pub(crate) fn quote_backslash(text: &[u8]) -> Bytes {
         return quote_ansi_c(text);
     }
     let mut out = Bytes::with_capacity(text.len() + 4);
-    for (index, &byte) in text.iter().enumerate() {
-        let tilde_first = byte == b'~' && index == 0;
-        if !(is_plain(byte) || byte == b'~' && !tilde_first) {
+    let mut previous = None;
+    for &byte in text {
+        let plain = match byte {
+            // Here it can stand for a home directory.
+            b'~' => !matches!(previous, None | Some(b':' | b'=')),
+            // Here it starts a comment.
+            b'#' => previous.is_some(),
+            _ => is_plain(byte),
+        };
+        if !plain {
             out.push(b'\\');
         }
         out.push(byte);
+        previous = Some(byte);
     }
     out
 }
