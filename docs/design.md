@@ -807,47 +807,56 @@ fork しない起動の拡張 (2026-12-28)。`posix_spawn` で起動する範囲
 
 ### 10.10 2026-12-29 の計測と、次の性能改善の候補
 
-`bench/results/m8-2026-12-29` (`make bench`)。`ponsh-pgo` は同じ日に作り直した PGO ビルド (`make pgo`)。前日の `m8-2026-12-28` は、PGO ビルドだけが関数のコマンド置換を入れる前のものだった。
+`bench/results/m8-2026-12-29-2` (`make bench`、コミット `8987522`)。`ponsh-pgo` は同じコミットの PGO ビルド (`make pgo`)。同じ日の先の計測 `m8-2026-12-29` (`60e00f0`) も残してある。
 
 | 測るもの | zsh | bash | dash | ponsh | ponsh (PGO) |
 |---|---|---|---|---|---|
-| startup (`-c exit`) | 1.1 ms | 1.1 ms | 0.6 ms | 1.1 ms | 1.0 ms |
-| command-substitution (`$(echo a)` 2000 回) | 624 ms | 768 ms | 411 ms | 2.9 ms | 2.3 ms |
-| function-substitution (`$(f a b)` 2000 回) | 718 ms | 822 ms | 449 ms | 40 ms | 37 ms |
-| function-call | 1119 ms | 663 ms | 176 ms | 191 ms | 141 ms |
-| loop | 753 ms | 670 ms | 252 ms | 167 ms | 114 ms |
-| string-ops | 833 ms | 1004 ms | 494 ms | 256 ms | 168 ms |
-| glob | 464 ms | 371 ms | 294 ms | 79 ms | 66 ms |
-| word-splitting | 77 ms | 502 ms | 162 ms | 144 ms | 91 ms |
-| external-command | 1334 ms | 1120 ms | 702 ms | 714 ms | 710 ms |
-| path-lookup | 1480 ms | 1277 ms | 834 ms | 833 ms | 835 ms |
-| pipeline | 473 ms | 432 ms | 337 ms | 319 ms | 313 ms |
-| 対話: 最初の出力 | 51.5 ms | — | — | 6.9 ms | 6.9 ms |
-| 対話: 最初のプロンプト / 入力可能 | 86 / 89 ms | — | — | 39 / 57 ms | 38 / 57 ms |
-| 対話: コマンド 1 回の往復 | 67.7 ms | — | — | 6.5 ms | 6.4 ms |
-| 対話: キー入力の反映 | 2.3 ms | — | — | 0.09 ms | 0.09 ms |
-| 対話: 補完 | 44 ms | — | — | 46 ms | 46 ms |
+| startup (`-c exit`) | 1.1 ms | 1.2 ms | 0.6 ms | 1.1 ms | 1.0 ms |
+| command-substitution (`$(echo a)` 2000 回) | 580 ms | 757 ms | 360 ms | 3.1 ms | 2.3 ms |
+| function-substitution (`$(f a b)` 2000 回) | 715 ms | 827 ms | 438 ms | 41 ms | 39 ms |
+| program-substitution (`$(/bin/true)` 2000 回) | 1355 ms | 1319 ms | 1018 ms | 752 ms | 757 ms |
+| function-call | 1252 ms | 681 ms | 178 ms | 193 ms | 138 ms |
+| loop | 779 ms | 686 ms | 273 ms | 175 ms | 105 ms |
+| string-ops | 803 ms | 994 ms | 492 ms | 276 ms | 176 ms |
+| glob | 468 ms | 380 ms | 299 ms | 82 ms | 68 ms |
+| word-splitting | 77 ms | 505 ms | 162 ms | 148 ms | 99 ms |
+| read-lines (`while read` で 20 万行) | 3067 ms | 1148 ms | 209 ms | 599 ms | 532 ms |
+| external-command | 1335 ms | 1148 ms | 759 ms | 751 ms | 765 ms |
+| path-lookup | 1486 ms | 1326 ms | 868 ms | 865 ms | 877 ms |
+| pipeline | 476 ms | 443 ms | 346 ms | 324 ms | 321 ms |
+| 対話: 最初の出力 | 52.1 ms | — | — | 7.1 ms | 7.0 ms |
+| 対話: 最初のプロンプト / 入力可能 | 88 / 90 ms | — | — | 40 / 58 ms | 40 / 58 ms |
+| 対話: コマンド 1 回の往復 | 68.8 ms | — | — | 6.5 ms | 6.5 ms |
+| 対話: キー入力の反映 | 3.0 ms | — | — | 0.09 ms | 0.10 ms |
+| 対話: 補完 | 45 ms | — | — | 47 ms | 47 ms |
 | 起動のシステムコール | 153 | 159 | 48 | 121 | 111 |
+
+先の計測との差。
+
+- ponsh (通常のビルド) の命令数は、どのスクリプトも 0.3% 以内で変わらない。時間は同じ命令数でも計測ごとに 1 割弱動く (string-ops は 256 ms → 276 ms)。退行を見るには命令数を比べる。
+- 取り直しの 1 回目で string-ops の命令数だけが 1.4% 増えており、`read` の修正 (`49e27eb`) で `char_len` が ASCII の文字にも UTF-8 の検査をするようになっていたと分かった。直してから測り直したのが上の表。
+- program-substitution と read-lines は今回 `bench/scripts/` に加えた。それまでは手で測っていた。
 
 PGO の効き方。
 
-- **インタプリタが回るもの**は所要時間が 2〜4 割減る: word-splitting −37%、string-ops −34%、loop −32%、function-call −26%、command-substitution −23%、glob −17%。命令数も同じ割合で減っている (loop 2067 M → 1453 M)。
-- **function-call は PGO で dash を抜く** (141 ms 対 176 ms)。通常のビルドでは dash が速い (191 ms)。
-- **関数のコマンド置換**は −8% (40 → 37 ms) にとどまる。時間の大半が memfd の作成と読み出しのシステムコールで、インタプリタの外にある。
-- **プロセスを作るもの** (external-command、path-lookup、pipeline) と**対話の数値**は変わらない。fork と exec、starship と carapace の時間だから。
-- loop は前日の PGO ビルドでは 97 ms だった。プロファイルを取り直すと 1〜2 割動くので、PGO の数値は幅を持って読む。
+- **インタプリタが回るもの**は所要時間が 2〜4 割減る: loop −40%、string-ops −36%、word-splitting −33%、function-call −29%、command-substitution −26%、glob −17%、read-lines −11%。
+- **function-call は PGO で dash を抜く** (138 ms 対 178 ms)。通常のビルドでは dash が速い (193 ms)。
+- **関数のコマンド置換**は −6% (41 → 39 ms) にとどまる。時間の大半が memfd の作成と読み出しのシステムコールで、インタプリタの外にある。
+- **プロセスを作るもの** (external-command、path-lookup、pipeline、program-substitution) と**対話の数値**は変わらない。fork と exec、starship と carapace の時間だから。
+- プロファイルを取り直すと 1〜2 割動くので、PGO の数値は幅を持って読む。
 
 次の候補 (効果が見込める順):
 
-1. **word-splitting**。zsh に負けている唯一のスクリプト (144 ms 対 77 ms、命令数は 3 倍)。PGO でも 91 ms で届かない。分割した語ごとの確保を減らす。
-2. **対話の起動 (最初のプロンプト 39 ms、入力可能まで 57 ms)**。最初の出力は 7 ms で出ているので、残りは設定ファイルが呼ぶ外部コマンド (`carapace`、`starship init` など) と starship の最初の描画。出力をキャッシュする、補完の定義を最初の Tab まで読まない。
+1. **word-splitting**。zsh に負けている唯一のスクリプト (148 ms 対 77 ms、命令数は 3 倍)。PGO でも 99 ms で届かない。分割した語ごとの確保を減らす。
+2. **対話の起動 (最初のプロンプト 40 ms、入力可能まで 58 ms)**。最初の出力は 7 ms で出ているので、残りは設定ファイルが呼ぶ外部コマンド (`carapace`、`starship init` など) と starship の最初の描画。出力をキャッシュする、補完の定義を最初の Tab まで読まない。
 3. **コマンド 1 回の往復 6.5 ms**。ほぼ starship の起動時間。段階 3 (starship を呼ばずに確定できるときは呼ばない、6.3) が効く。当面は見送り。
-4. **補完 46 ms**。zsh と同じ程度で、carapace の起動が大半。結果のキャッシュか、よく使うコマンドの先読み。
+4. **補完 47 ms**。zsh と同じ程度で、carapace の起動が大半。結果のキャッシュか、よく使うコマンドの先読み。
 5. **関数のコマンド置換 1 回 20 µs** (`echo` だけなら 1.5 µs)。置換のたびに解析し、memfd を作って閉じている (システムコール約 10 回)。PGO では縮まないので、解析結果を関数とシェルの状態の印で覚える、memfd を使い回す。
 6. **まだ fork するコマンド置換**。`$(pwd)` のような他のビルトイン、外部コマンドを呼ぶ関数 (本物のパイプを読みながら実行する仕組みが要る)。
-7. **function-call** は通常のビルドで dash と同じ程度 (191 ms 対 176 ms)。呼び出しごとの退避 (trap、位置、オプション) を必要なときだけにする。
+7. **function-call** は通常のビルドで dash と同じ程度 (193 ms 対 178 ms)。呼び出しごとの退避 (trap、位置、オプション) を必要なときだけにする。
 8. **PGO を普段のビルドにする**。上のとおりインタプリタで 2〜4 割。対話の体感は変わらないので、効くのはスクリプトと設定ファイルの実行。
 9. external-command、path-lookup、pipeline は dash と同じで、fork と exec の時間。これ以上はカーネル側の仕事なので後回し。
+10. **read-lines**。dash に負けている (599 ms 対 209 ms)。命令数は同じ程度 (2622 M 対 2676 M) で、差はシステムコールにある。ponsh は 1 行ごとに `read`、`fstat`、`lseek` を 1 回ずつ (20 万行で約 60 万回) 呼び、dash は行ごとには呼ばない。読み位置を戻すのを、ほかのプログラムや別の fd が読みうるときまで遅らせれば減らせる。
 
 ## 11. 実装の方針
 

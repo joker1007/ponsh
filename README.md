@@ -101,25 +101,25 @@ rewrite when you come from zsh.
 
 Measured on the author's machine against bash 5.3, zsh 5.9 and dash. The scripts are in
 `bench/scripts/`, the results in `bench/results/`, and what was measured how in
-`docs/design.md`. Times are milliseconds; an empty cell was not measured.
+`docs/design.md`. Times are milliseconds.
 
 | Workload | ponsh | ponsh (PGO) | bash | zsh | dash |
 |---|---|---|---|---|---|
-| `-c exit` | 1.1 | 1.0 | 1.1 | 1.1 | 0.6 |
-| loop | 167 | 114 | 670 | 753 | 252 |
-| function calls | 191 | 141 | 663 | 1119 | 176 |
-| string operations | 256 | 168 | 1004 | 833 | 494 |
-| word splitting | 144 | 91 | 502 | 77 | 162 |
-| glob | 79 | 66 | 371 | 464 | 294 |
-| `x=$(echo a)`, 2000 times | 2.9 | 2.3 | 768 | 624 | 411 |
-| `x=$(f a b)`, a function, 2000 times | 40 | 37 | 822 | 718 | 449 |
-| `x=$(/bin/true)`, 2000 times (CPU) | 667 | | 1214 | | 920 |
-| `while read` over 200,000 lines | 560 | | 990 | 3030 | |
+| `-c exit` | 1.1 | 1.0 | 1.2 | 1.1 | 0.6 |
+| loop | 175 | 105 | 686 | 779 | 273 |
+| function calls | 193 | 138 | 681 | 1252 | 178 |
+| string operations | 276 | 176 | 994 | 803 | 492 |
+| word splitting | 148 | 99 | 505 | 77 | 162 |
+| glob | 82 | 68 | 380 | 468 | 299 |
+| `x=$(echo a)`, 2000 times | 3.1 | 2.3 | 757 | 580 | 360 |
+| `x=$(f a b)`, a function, 2000 times | 41 | 39 | 827 | 715 | 438 |
+| `x=$(/bin/true)`, 2000 times | 752 | 757 | 1319 | 1355 | 1018 |
+| `while read` over 200,000 lines | 599 | 532 | 1148 | 3067 | 209 |
 
 Interactively, with the author's configuration: the first output after start comes after
-7 ms (zsh: 52 ms), the prompt of starship after 39 ms (zsh: 86 ms), a prompt after a
-command after 6.5 ms (zsh: 68 ms), and a key is drawn, with highlighting and suggestion,
-in about 0.1 ms (zsh: 2 ms).
+7 ms (zsh: 52 ms), the prompt of starship after 40 ms (zsh: 88 ms), a prompt after a
+command after 6.5 ms (zsh: 69 ms), and a key is drawn, with highlighting and suggestion,
+in about 0.1 ms (zsh: 3 ms).
 
 How it gets there:
 
