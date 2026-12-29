@@ -473,6 +473,7 @@ impl Shell {
             "errexit" => &mut options.errexit,
             "noclobber" => &mut options.noclobber,
             "monitor" => &mut options.monitor,
+            "noexec" => &mut options.noexec,
             "noglob" => &mut options.noglob,
             "nounset" => &mut options.nounset,
             "pipefail" => &mut options.pipefail,
@@ -490,6 +491,7 @@ impl Shell {
             ("errexit", options.errexit),
             ("noclobber", options.noclobber),
             ("monitor", options.monitor),
+            ("noexec", options.noexec),
             ("noglob", options.noglob),
             ("nounset", options.nounset),
             ("pipefail", options.pipefail),
@@ -562,6 +564,7 @@ const SET_OPTIONS: &[(&str, Option<u8>)] = &[
     ("errexit", Some(b'e')),
     ("monitor", Some(b'm')),
     ("noclobber", Some(b'C')),
+    ("noexec", Some(b'n')),
     ("noglob", Some(b'f')),
     ("nounset", Some(b'u')),
     ("pipefail", None),
@@ -581,7 +584,6 @@ pub(crate) const OTHER_SET_OPTIONS: &[(&str, bool)] = &[
     ("ignoreeof", false),
     ("interactive-comments", true),
     ("keyword", false),
-    ("noexec", false),
     ("nolog", false),
     ("notify", false),
     ("onecmd", false),
@@ -631,6 +633,21 @@ fn shell_quoted(text: &[u8]) -> Bytes {
     }
 }
 
+/// Ends what is running if an option has just been set that nothing more is to run. The
+/// lines that follow are still read, for the errors in them.
+fn heed_noexec(shell: &mut Shell, status: i32) -> Exec<i32> {
+    if !shell.options.noexec {
+        return Ok(status);
+    }
+    // Nobody could take it back at a prompt.
+    if shell.interactive && !shell.subshell {
+        shell.options.noexec = false;
+        return Ok(status);
+    }
+    shell.status = status;
+    Err(Flow::Abort)
+}
+
 fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     if args.len() == 1 {
         let mut lines: Vec<Bytes> = Vec::new();
@@ -656,7 +673,7 @@ fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         index += 1;
         if arg == b"--" {
             shell.positional = args[index..].to_vec();
-            return Ok(0);
+            return heed_noexec(shell, 0);
         }
         if arg == b"-" {
             break;
@@ -687,7 +704,7 @@ fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             let name = SET_OPTIONS.iter().find(|(_, letter)| *letter == Some(flag));
             match name.and_then(|(name, _)| shell.option_by_name(name)) {
                 Some(option) => *option = enable,
-                None if b"hBHmbEPTknpt".contains(&flag) => {}
+                None if b"hBHmbEPTkpt".contains(&flag) => {}
                 None => {
                     return usage(
                         shell,
@@ -701,7 +718,7 @@ fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     if index < args.len() {
         shell.positional = args[index..].to_vec();
     }
-    Ok(0)
+    heed_noexec(shell, 0)
 }
 
 fn shopt(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
@@ -775,7 +792,15 @@ fn shopt(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     if !quiet && !listing.is_empty() {
         return Ok(print(shell, listing.as_bytes()).max(status));
     }
-    Ok(status)
+    heed_noexec(shell, status)
+}
+
+/// Splits `name[subscript]` into its parts. Any other text is a name alone.
+fn split_subscript(text: &str) -> (&str, Option<&str>) {
+    match text.split_once('[') {
+        Some((name, rest)) if rest.ends_with(']') => (name, Some(&rest[..rest.len() - 1])),
+        _ => (text, None),
+    }
 }
 
 /// Takes the function `name` away. Reports it and returns false if `readonly -f` keeps it.
@@ -794,20 +819,29 @@ fn remove_function(shell: &mut Shell, name: &[u8]) -> bool {
 
 fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut names = &args[1..];
-    let mut functions = false;
-    let mut variables = false;
+    let (mut functions, mut variables, mut references) = (false, false, false);
     while let Some((first, rest)) = names.split_first() {
-        match first.as_slice() {
-            b"-f" => functions = true,
-            b"-v" => variables = true,
-            b"-n" => {}
-            b"--" => {
-                names = rest;
-                break;
-            }
-            _ => break,
-        }
+        let Some(flags) = first.strip_prefix(b"-").filter(|flags| !flags.is_empty()) else {
+            break;
+        };
         names = rest;
+        if flags == b"-" {
+            break;
+        }
+        for flag in flags {
+            match flag {
+                b'f' => functions = true,
+                b'v' => variables = true,
+                b'n' => references = true,
+                _ => return usage(shell, args, "invalid option"),
+            }
+        }
+    }
+    if functions && variables {
+        shell.report(format_args!(
+            "unset: cannot simultaneously unset a function and a variable"
+        ));
+        return Ok(1);
     }
     let mut status = 0;
     for name in names {
@@ -817,28 +851,57 @@ fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             }
             continue;
         }
-        let text = lossy(name).into_owned();
-        let (variable, subscript) = match text.split_once('[') {
-            Some((variable, rest)) if rest.ends_with(']') => {
-                (variable, Some(&rest[..rest.len() - 1]))
-            }
-            _ => (text.as_str(), None),
-        };
+        let text = lossy(name);
+        let (variable, subscript) = split_subscript(&text);
         if !is_name(variable.as_bytes()) {
             shell.report(format_args!("unset: {text}: not a valid identifier"));
             status = 1;
             continue;
         }
-        let existed = shell.vars.get(variable).is_some();
-        if let Err(message) = shell.unset(variable, subscript.map(str::as_bytes)) {
+        let var = shell.vars.get(variable);
+        let (existed, reference) = (var.is_some(), var.is_some_and(|var| var.nameref));
+        let removed = if references {
+            // What is no reference stays.
+            if reference {
+                shell.unset(variable, None)
+            } else {
+                Ok(())
+            }
+        } else if reference {
+            unset_referent(shell, variable, subscript)
+        } else {
+            shell.unset(variable, subscript.map(str::as_bytes))
+        };
+        if let Err(message) = removed {
             shell.report(format_args!("unset: {message}"));
             status = 1;
         }
-        if !existed && !variables && !remove_function(shell, name) {
+        let may_be_function = !existed && !variables && !references;
+        if may_be_function && !remove_function(shell, name) {
             status = 1;
         }
     }
     Ok(status)
+}
+
+/// Removes what the reference `name` stands for, or the element `subscript` of it. A
+/// reference to nothing is itself removed.
+fn unset_referent(shell: &mut Shell, name: &str, subscript: Option<&str>) -> Result<(), String> {
+    let target = shell.resolve(name).into_owned();
+    // It may lead to an element of an array, which is no name.
+    let element = shell
+        .vars
+        .get(&target)
+        .filter(|var| var.nameref)
+        .and_then(Var::scalar)
+        .map(|text| lossy(text).into_owned());
+    match element.as_deref().map(split_subscript) {
+        Some((array, Some(index))) if is_name(array.as_bytes()) => {
+            let array = shell.resolve(array).into_owned();
+            shell.unset(&array, Some(index.as_bytes()))
+        }
+        _ => shell.unset(&target, subscript.map(str::as_bytes)),
+    }
 }
 
 fn eval(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
@@ -1302,6 +1365,8 @@ fn describe_command(shell: &Shell, name: &[u8], kind: &Kind) -> Bytes {
 fn type_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut names = &args[1..];
     let (mut kind_only, mut path_only, mut all) = (false, false, false);
+    // Whether the name is looked for in `PATH` alone, whatever else it stands for.
+    let mut files_only = false;
     while let Some((first, rest)) = names.split_first() {
         if first == b"--" {
             names = rest;
@@ -1316,7 +1381,8 @@ fn type_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         for option in options {
             match option {
                 b't' => kind_only = true,
-                b'p' | b'P' => path_only = true,
+                b'p' => path_only = true,
+                b'P' => files_only = true,
                 b'a' => all = true,
                 b'f' => {}
                 _ => return usage(shell, args, "invalid option"),
@@ -1327,13 +1393,20 @@ fn type_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut status = 0;
     let mut text = Bytes::new();
     for name in names {
-        let kinds = if all {
+        let kinds: Vec<Kind> = if files_only && all {
+            let paths = shell.programs_named(name);
+            paths.into_iter().map(Kind::File).collect()
+        } else if files_only {
+            let path = shell.find_command(name);
+            let path = path.filter(|path| crate::test::is_executable_file(path));
+            path.map(Kind::File).into_iter().collect()
+        } else if all {
             every_kind(shell, name)
         } else {
             classify(shell, name).into_iter().collect()
         };
         if kinds.is_empty() {
-            if !kind_only && !path_only {
+            if !kind_only && !path_only && !files_only {
                 // What was found so far comes first, as the names were given.
                 print(shell, &std::mem::take(&mut text));
                 shell.report(format_args!("type: {}: not found", lossy(name)));
@@ -1341,7 +1414,7 @@ fn type_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             status = 1;
         }
         for kind in kinds {
-            if kind_only {
+            if kind_only && !files_only {
                 text.extend_from_slice(match kind {
                     Kind::Alias(_) => b"alias\n",
                     Kind::Keyword => b"keyword\n",
@@ -1349,7 +1422,7 @@ fn type_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                     Kind::Builtin => b"builtin\n",
                     Kind::File(_) => b"file\n",
                 });
-            } else if path_only {
+            } else if path_only || files_only {
                 if let Kind::File(path) = kind {
                     text.extend_from_slice(&path);
                     text.push(b'\n');

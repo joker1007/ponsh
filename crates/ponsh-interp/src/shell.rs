@@ -85,6 +85,8 @@ pub(crate) struct Options {
     pub(crate) allexport: bool,
     pub(crate) errexit: bool,
     pub(crate) noclobber: bool,
+    /// Nothing runs: what follows is only read.
+    pub(crate) noexec: bool,
     pub(crate) noglob: bool,
     pub(crate) nounset: bool,
     /// Job control: every command gets a process group of its own.

@@ -93,9 +93,12 @@ letter: `set -e` and `set +e`. `set -o` alone lists all of them.
   tested.
 - `monitor`: `-m`: job control. On in an interactive shell.
 - `noclobber`: `-C`: `>` does not overwrite a file. `>|` does.
+- `noexec`: `-n`: nothing more runs, but the rest of a script is still read, which finds
+  the syntax errors in it. An interactive shell ignores it.
 - `noglob`: `-f`: file names are not matched.
 - `nounset`: `-u`: a parameter that is not set is an error.
 - `pipefail`: The status of a pipeline is that of the last command in it that failed.
+- `verbose`: `-v`: input is written to the standard error as it is read.
 - `xtrace`: `-x`: each command is written before it runs, after the value of `PS4`,
   which is not expanded.
 
@@ -113,14 +116,12 @@ These options of bash are taken and listed, so that scripts go on, but change no
 - `ignoreeof`: Control-D on an empty line ends the shell.
 - `interactive-comments`: Comments are always read.
 - `keyword`: Only assignments before a command go to its environment.
-- `noexec`: Commands run all the same. This is no way to check the syntax of a script.
 - `nolog`: It has no effect in bash either.
 - `notify`: The end of a job is told before the next prompt.
 - `onecmd`: The shell goes on after one command.
 - `physical`: Use `cd -P`.
 - `posix`: The rules are always those of bash.
 - `privileged`: It changes nothing.
-- `verbose`: Input is not written as it is read. `set -x` shows the commands that run.
 - `vi`: There is no vi mode.
 
 # OPTIONS OF SHOPT

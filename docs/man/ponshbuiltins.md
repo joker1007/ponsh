@@ -545,13 +545,16 @@ restores the options of `set` when the function returns.
 ## `mapfile`, `readarray`
 
 ```
-mapfile [-t] [-d delim] [-n count] [-O origin] [-s count] [-u fd] [array]
+mapfile [-t] [-d delim] [-n count] [-O origin] [-s count] [-u fd]
+        [-C callback] [-c count] [array]
 readarray [option ...] [array]
 ```
 
 Reads lines into an array, by default `MAPFILE`. `-t` removes the delimiter, `-d` sets
 it, `-n` is how many lines are read, `-O` the index of the first, `-s` how many are
-skipped and `-u` the file descriptor. There is no `-C`, and `-c` changes nothing.
+skipped and `-u` the file descriptor. `-C` names a command that is run before every
+5000th line is assigned, or with `-c` before every so many, with the index and the line
+as arguments.
 
 ## `popd`
 
@@ -592,16 +595,20 @@ Prints the working directory, with `-P` without symbolic links.
 ## `read`
 
 ```
-read [-r] [-a array] [-d delim] [-n count | -N count] [-p prompt] [-u fd] [name ...]
+read [-rs] [-a array] [-d delim] [-n count | -N count] [-p prompt] [-t timeout]
+     [-u fd] [name ...]
 ```
 
 Reads a line and splits it into the variables, or into an array with `-a`. Without names
 it goes into `REPLY`. `-r` leaves backslashes alone, `-d` ends the line at another
-character, `-n` after so many bytes, `-N` after exactly so many, `-p` shows a prompt if
-the input is a terminal, and `-u` reads another file descriptor.
+character, `-n` after so many characters, `-N` after exactly so many whatever they are,
+`-p` shows a prompt if the input is a terminal, and `-u` reads another file descriptor.
+With `-s` a terminal does not show what is typed.
 
-The options `-e`, `-i`, `-s` and `-t` are taken and change nothing: what is typed is
-shown even with `-s`, and there is no time limit.
+`-t` gives up after so many seconds, which may have a fraction. The status is then 142,
+and the variables get what has come so far. With 0 it reads nothing and only tells by
+its status whether there is something to read. The options `-e` and `-i` are taken and
+change nothing.
 
 ## `readonly`
 
@@ -701,8 +708,9 @@ Does nothing, with the status 0.
 type [-aptP] name ...
 ```
 
-Says what a name stands for. `-t` says it in one word, `-p` and `-P` print the path if
-the name stands for a file, and `-a` shows everything of that name.
+Says what a name stands for. `-t` says it in one word, `-p` prints the path if the name
+stands for a file, `-P` the path of the file of that name whatever else it stands for,
+and `-a` shows everything of that name.
 
 ## `ulimit`
 
@@ -735,8 +743,8 @@ Removes aliases, or with `-a` all of them.
 unset [-f | -v | -n] name ...
 ```
 
-Removes variables, or functions with `-f`. `-n` removes a reference itself, not what it
-refers to. An element of an array is `name[index]`.
+Removes variables, or functions with `-f`. For a reference, what it refers to is
+removed, or with `-n` the reference itself. An element of an array is `name[index]`.
 
 ## `wait`
 

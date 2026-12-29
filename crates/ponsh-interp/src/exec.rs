@@ -108,7 +108,11 @@ impl Shell {
         while offset < source.len() {
             match ponsh_syntax::parse_line(&source, offset, self.parse_options()) {
                 Ok((mut script, next)) => {
+                    self.show_input(&source, offset..next);
                     offset = next;
+                    if self.options.noexec {
+                        continue;
+                    }
                     let chunk = Chunk {
                         source: Rc::clone(&source),
                         heredocs: Rc::from(std::mem::take(&mut script.heredocs)),
@@ -116,6 +120,8 @@ impl Shell {
                     match self.run_list(&chunk, &script.items) {
                         Ok(()) => {}
                         Err(Flow::Abort) if top_level => {}
+                        // The rest is still searched for errors, but the caller stops.
+                        Err(Flow::Abort) if self.options.noexec => result = Err(Flow::Abort),
                         Err(flow) => {
                             result = Err(flow);
                             break;
@@ -123,6 +129,12 @@ impl Shell {
                     }
                 }
                 Err(error) => {
+                    // The line with the error was read too.
+                    let read = usize::try_from(error.span().start).unwrap_or(source.len());
+                    let rest = &source[read.min(source.len())..];
+                    let end = rest.iter().position(|&byte| byte == b'\n');
+                    let end = end.map_or(source.len(), |end| source.len() - rest.len() + end + 1);
+                    self.show_input(&source, offset..end.max(offset));
                     self.report(format_args!("syntax error: {error}"));
                     self.status = 2;
                     break;
@@ -131,6 +143,22 @@ impl Shell {
         }
         self.position = saved;
         result
+    }
+
+    /// Writes the lines of `source` that were just read to standard error under `set -v`.
+    fn show_input(&self, source: &[u8], read: std::ops::Range<usize>) {
+        // What an alias stands for was not read from anywhere.
+        let of_alias = || {
+            self.expanding
+                .last()
+                .is_some_and(|alias| alias.text == source)
+        };
+        let lines = &source[read];
+        if !self.options.verbose || lines.is_empty() || of_alias() {
+            return;
+        }
+        let end: &[u8] = if lines.ends_with(b"\n") { b"" } else { b"\n" };
+        let _ = ponsh_sys::write_all(ponsh_sys::STDERR, &[lines, end].concat());
     }
 
     /// Runs `source` as part of what the shell is doing: for `eval`, `.` and traps.
@@ -164,7 +192,9 @@ impl Shell {
 
     /// Runs the `EXIT` trap, if one is set, and returns the status the shell exits with.
     pub fn finish(&mut self) -> i32 {
-        if let Some(command) = self.traps.remove("EXIT") {
+        if let Some(command) = self.traps.remove("EXIT")
+            && !self.options.noexec
+        {
             let status = self.status;
             if self.run_text(&command) != Err(Flow::Exit) {
                 self.status = status;

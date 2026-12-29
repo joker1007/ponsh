@@ -11,16 +11,21 @@ pub(crate) fn parse_int(text: &[u8]) -> Option<i64> {
     std::str::from_utf8(text).ok()?.trim().parse().ok()
 }
 
+/// The length in bytes of a character that starts with `first`, if what follows is right.
+pub(crate) fn char_width(first: u8) -> usize {
+    match first {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => 1,
+    }
+}
+
 /// The length in bytes of the character at the start of `bytes`, which must not be empty.
 ///
 /// A byte that does not start a valid UTF-8 sequence is a character of its own.
 pub(crate) fn char_len(bytes: &[u8]) -> usize {
-    let width = match bytes[0] {
-        0xc2..=0xdf => 2,
-        0xe0..=0xef => 3,
-        0xf0..=0xf4 => 4,
-        _ => return 1,
-    };
+    let width = char_width(bytes[0]);
     let valid = bytes
         .get(..width)
         .is_some_and(|sequence| std::str::from_utf8(sequence).is_ok());

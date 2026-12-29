@@ -582,7 +582,8 @@ function returns.
 .SS \f[B]mapfile\f[R], \f[B]readarray\f[R]
 .IP
 .EX
-mapfile [\-t] [\-d delim] [\-n count] [\-O origin] [\-s count] [\-u fd] [array]
+mapfile [\-t] [\-d delim] [\-n count] [\-O origin] [\-s count] [\-u fd]
+        [\-C callback] [\-c count] [array]
 readarray [option ...] [array]
 .EE
 .PP
@@ -591,7 +592,9 @@ Reads lines into an array, by default \f[B]MAPFILE\f[R].
 \f[B]\-n\f[R] is how many lines are read, \f[B]\-O\f[R] the index of the
 first, \f[B]\-s\f[R] how many are skipped and \f[B]\-u\f[R] the file
 descriptor.
-There is no \f[B]\-C\f[R], and \f[B]\-c\f[R] changes nothing.
+\f[B]\-C\f[R] names a command that is run before every 5000th line is
+assigned, or with \f[B]\-c\f[R] before every so many, with the index and
+the line as arguments.
 .SS \f[B]popd\f[R]
 .IP
 .EX
@@ -632,20 +635,26 @@ Prints the working directory, with \f[B]\-P\f[R] without symbolic links.
 .SS \f[B]read\f[R]
 .IP
 .EX
-read [\-r] [\-a array] [\-d delim] [\-n count | \-N count] [\-p prompt] [\-u fd] [name ...]
+read [\-rs] [\-a array] [\-d delim] [\-n count | \-N count] [\-p prompt] [\-t timeout]
+     [\-u fd] [name ...]
 .EE
 .PP
 Reads a line and splits it into the variables, or into an array with
 \f[B]\-a\f[R].
 Without names it goes into \f[B]REPLY\f[R].
 \f[B]\-r\f[R] leaves backslashes alone, \f[B]\-d\f[R] ends the line at
-another character, \f[B]\-n\f[R] after so many bytes, \f[B]\-N\f[R]
-after exactly so many, \f[B]\-p\f[R] shows a prompt if the input is a
-terminal, and \f[B]\-u\f[R] reads another file descriptor.
+another character, \f[B]\-n\f[R] after so many characters, \f[B]\-N\f[R]
+after exactly so many whatever they are, \f[B]\-p\f[R] shows a prompt if
+the input is a terminal, and \f[B]\-u\f[R] reads another file
+descriptor.
+With \f[B]\-s\f[R] a terminal does not show what is typed.
 .PP
-The options \f[B]\-e\f[R], \f[B]\-i\f[R], \f[B]\-s\f[R] and
-\f[B]\-t\f[R] are taken and change nothing: what is typed is shown even
-with \f[B]\-s\f[R], and there is no time limit.
+\f[B]\-t\f[R] gives up after so many seconds, which may have a fraction.
+The status is then 142, and the variables get what has come so far.
+With 0 it reads nothing and only tells by its status whether there is
+something to read.
+The options \f[B]\-e\f[R] and \f[B]\-i\f[R] are taken and change
+nothing.
 .SS \f[B]readonly\f[R]
 .IP
 .EX
@@ -747,9 +756,10 @@ type [\-aptP] name ...
 .EE
 .PP
 Says what a name stands for.
-\f[B]\-t\f[R] says it in one word, \f[B]\-p\f[R] and \f[B]\-P\f[R] print
-the path if the name stands for a file, and \f[B]\-a\f[R] shows
-everything of that name.
+\f[B]\-t\f[R] says it in one word, \f[B]\-p\f[R] prints the path if the
+name stands for a file, \f[B]\-P\f[R] the path of the file of that name
+whatever else it stands for, and \f[B]\-a\f[R] shows everything of that
+name.
 .SS \f[B]ulimit\f[R]
 .IP
 .EX
@@ -781,7 +791,8 @@ unset [\-f | \-v | \-n] name ...
 .EE
 .PP
 Removes variables, or functions with \f[B]\-f\f[R].
-\f[B]\-n\f[R] removes a reference itself, not what it refers to.
+For a reference, what it refers to is removed, or with \f[B]\-n\f[R] the
+reference itself.
 An element of an array is \f[B]name[index]\f[R].
 .SS \f[B]wait\f[R]
 .IP

@@ -371,3 +371,18 @@ done
 echo $n";
     assert_eq!(output(home.path(), script), "20\n");
 }
+
+#[test]
+fn a_script_that_is_not_to_run_is_still_searched_for_syntax_errors() {
+    let home = home();
+    let output = shell(home.path(), "set -n\necho a\nif ; then\n");
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(errors.contains("syntax error"), "{errors}");
+
+    std::fs::write(home.path().join("part"), "echo in; set -n; echo no\nif ;\n").expect("a file");
+    let output = shell(home.path(), ". ./part; echo after\n");
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "in\n");
+}

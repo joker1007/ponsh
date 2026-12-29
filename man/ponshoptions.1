@@ -134,6 +134,10 @@ On in an interactive shell.
 file.
 \f[B]>|\f[R] does.
 .IP \(bu 2
+\f[B]noexec\f[R]: \f[B]\-n\f[R]: nothing more runs, but the rest of a
+script is still read, which finds the syntax errors in it.
+An interactive shell ignores it.
+.IP \(bu 2
 \f[B]noglob\f[R]: \f[B]\-f\f[R]: file names are not matched.
 .IP \(bu 2
 \f[B]nounset\f[R]: \f[B]\-u\f[R]: a parameter that is not set is an
@@ -141,6 +145,9 @@ error.
 .IP \(bu 2
 \f[B]pipefail\f[R]: The status of a pipeline is that of the last command
 in it that failed.
+.IP \(bu 2
+\f[B]verbose\f[R]: \f[B]\-v\f[R]: input is written to the standard error
+as it is read.
 .IP \(bu 2
 \f[B]xtrace\f[R]: \f[B]\-x\f[R]: each command is written before it runs,
 after the value of \f[B]PS4\f[R], which is not expanded.
@@ -172,9 +179,6 @@ the history.
 \f[B]keyword\f[R]: Only assignments before a command go to its
 environment.
 .IP \(bu 2
-\f[B]noexec\f[R]: Commands run all the same.
-This is no way to check the syntax of a script.
-.IP \(bu 2
 \f[B]nolog\f[R]: It has no effect in bash either.
 .IP \(bu 2
 \f[B]notify\f[R]: The end of a job is told before the next prompt.
@@ -186,9 +190,6 @@ This is no way to check the syntax of a script.
 \f[B]posix\f[R]: The rules are always those of bash.
 .IP \(bu 2
 \f[B]privileged\f[R]: It changes nothing.
-.IP \(bu 2
-\f[B]verbose\f[R]: Input is not written as it is read.
-\f[B]set \-x\f[R] shows the commands that run.
 .IP \(bu 2
 \f[B]vi\f[R]: There is no vi mode.
 .SH OPTIONS OF SHOPT

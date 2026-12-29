@@ -76,3 +76,58 @@ sleep 5 & sleep 0.1; kill -9 %1; sleep 0.1; jobs; echo end
 [1]+  Killed                     sleep 5
 end
 ## END
+
+#### set -v writes the lines as they are read
+exec 2>&1
+set -v
+echo a \
+  b; echo c
+
+# comment
+if true; then
+  echo d
+fi
+cat <<END
+e $((1 + 1))
+END
+x=$(echo sub); y=`echo sub`
+eval 'echo f
+echo g'
+set +v
+echo h
+## STDOUT:
+echo a \
+  b; echo c
+a b
+c
+
+# comment
+if true; then
+  echo d
+fi
+d
+cat <<END
+e $((1 + 1))
+END
+e 2
+x=$(echo sub); y=`echo sub`
+eval 'echo f
+echo g'
+echo f
+f
+echo g
+g
+set +v
+h
+## END
+
+#### set -v does not write what an alias stands for
+exec 2>&1
+shopt -s expand_aliases
+alias e='echo q'
+set -v
+e
+## STDOUT:
+e
+q
+## END

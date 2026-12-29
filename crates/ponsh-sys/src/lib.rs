@@ -1226,6 +1226,31 @@ pub fn pending_signal() -> Option<i32> {
     i32::try_from(at).ok()
 }
 
+/// Whether the caught signal `signal` has arrived and has not been taken yet.
+#[must_use]
+pub fn is_pending(signal: i32) -> bool {
+    usize::try_from(signal)
+        .ok()
+        .and_then(|index| PENDING.get(index))
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Whether `signal` does what the system has it do by default: it is neither caught nor
+/// ignored.
+#[must_use]
+pub fn has_default_action(signal: i32) -> bool {
+    // SAFETY: an all-zero sigaction is a valid value for the call to overwrite, and without
+    // a new action the call changes nothing.
+    let (asked, action) = unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        let asked = libc::sigaction(signal, std::ptr::null(), &raw mut action);
+        (asked, action)
+    };
+    asked == 0 && action.sa_sigaction == libc::SIG_DFL
+}
+
+/// The number of the signal of an alarm clock.
+pub const SIGALRM: i32 = libc::SIGALRM;
 /// The number of the signal a terminal sends for its interrupt key.
 pub const SIGINT: i32 = libc::SIGINT;
 /// The signal that ends a process, which cannot ignore or catch it.
@@ -1469,6 +1494,24 @@ impl TerminalModes {
         let mut modes = self.0;
         modes.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
         modes.c_iflag &= !(libc::IXON | libc::ICRNL | libc::INLCR | libc::IGNCR | libc::ISTRIP);
+        modes.c_cc[libc::VMIN] = 1;
+        modes.c_cc[libc::VTIME] = 0;
+        TerminalModes(modes)
+    }
+
+    /// These modes, but what is typed is not shown.
+    #[must_use]
+    pub fn without_echo(&self) -> Self {
+        let mut modes = self.0;
+        modes.c_lflag &= !libc::ECHO;
+        TerminalModes(modes)
+    }
+
+    /// These modes, but every key arrives at once and not only with the end of its line.
+    #[must_use]
+    pub fn key_by_key(&self) -> Self {
+        let mut modes = self.0;
+        modes.c_lflag &= !libc::ICANON;
         modes.c_cc[libc::VMIN] = 1;
         modes.c_cc[libc::VTIME] = 0;
         TerminalModes(modes)
