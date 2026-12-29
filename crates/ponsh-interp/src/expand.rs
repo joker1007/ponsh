@@ -774,10 +774,12 @@ impl Shell {
     }
 
     /// How a parameter that has to be set and is not ends what runs: with the shell, or with
-    /// the line in a shell that somebody types to.
+    /// the line in a shell that somebody types to and in a startup file.
     fn end_for_unset(&mut self) -> Flow {
         self.status = self.unbound_status();
-        if self.is_interactive() && !self.subshell && !self.options.errexit {
+        // Nor does a file that is read at the start keep the shell from what it was started for.
+        let recovers = self.is_interactive() || self.startup_file.is_some();
+        if recovers && !self.subshell && !self.options.errexit {
             Flow::Abort
         } else {
             Flow::Exit

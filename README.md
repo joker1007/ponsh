@@ -57,10 +57,11 @@ about 900 cases, and both shells have to pass it. What differs is the interactiv
 - **Configuration files.** An interactive shell reads `$XDG_CONFIG_HOME/ponsh/env.ponsh`,
   `config.ponsh`, `conf.d/*.ponsh` in order of name, and then `~/.ponshrc`. It does not read
   `~/.bashrc` or `~/.bash_profile`. A script reads nothing, as in bash. A login shell (one
-  whose name starts with `-`, or started with `-l` or `--login`) that is not interactive
-  reads `env.ponsh` alone, so that what a session starts has the environment; there
-  `shopt -q login_shell` tells the two apart. `--norc` keeps every one of these files
-  from being read.
+  whose name starts with `-`, or started with `-l` or `--login`) reads `/etc/profile`
+  first, but only for the environment: the parts of it that set up bash are passed over. If
+  it is not interactive it reads `env.ponsh` alone after that, and so does a shell that ssh
+  starts to run a command. `shopt -q login_shell` tells a login shell from others.
+  `--norc` keeps every one of these files from being read.
 - **History.** The file has ponsh's own format and is named by `PONSH_HISTFILE` (default
   `$XDG_DATA_HOME/ponsh/history`), not `HISTFILE`, so that a ponsh started from another shell
   never touches that shell's history. Every shell sees what the others ran, at its next

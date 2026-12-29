@@ -160,6 +160,33 @@ impl Shell {
         }
     }
 
+    /// Runs `source`, the contents of the system's `path` for login shells of every kind, for
+    /// the environment it sets up. Returns whether the shell goes on.
+    ///
+    /// Such a file goes on to set up bash where it finds the variables of bash: a prompt,
+    /// aliases, completions. Those are for the user's own files to say here, so while it is
+    /// read there is no sign of bash. The prompt stays what it was, and so do the variables
+    /// of the history: a size meant for bash would have the file of this shell cut.
+    pub fn run_system_profile(&mut self, path: Vec<u8>, source: &[u8]) -> ControlFlow<()> {
+        const SIGNS_OF_BASH: [&str; 3] = ["BASH", "BASH_VERSION", "BASH_VERSINFO"];
+        const FOR_THE_USER: [&str; 4] = ["PS1", "HISTSIZE", "HISTFILESIZE", "HISTCONTROL"];
+        let hidden = SIGNS_OF_BASH.map(|name| {
+            let var = self.vars.get(name).cloned();
+            self.vars.remove(name);
+            (name, var)
+        });
+        let kept = FOR_THE_USER.map(|name| (name, self.vars.get(name).cloned()));
+        let flow = self.run_startup_file(path, source);
+        for (name, var) in hidden.into_iter().chain(kept) {
+            self.vars.remove(name);
+            if let Some(var) = var {
+                *self.vars.entry(name) = var;
+            }
+        }
+        self.vars.exports_changed();
+        flow
+    }
+
     /// Sets the exit status of the last command, as for a line that was abandoned.
     pub fn set_status(&mut self, status: i32) {
         self.status = status;

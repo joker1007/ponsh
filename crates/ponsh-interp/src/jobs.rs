@@ -625,6 +625,11 @@ impl Shell {
         }
     }
 
+    /// Whether it was told that it is a login shell.
+    pub fn is_login(&self) -> bool {
+        self.login
+    }
+
     /// Tells the shell that it is a login shell, which nobody is there to continue.
     pub fn set_login(&mut self) {
         self.login = true;

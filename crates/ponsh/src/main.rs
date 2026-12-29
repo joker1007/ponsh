@@ -190,10 +190,15 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
         let status = interactive::run_command(&mut shell, invocation.startup, &invocation.source);
         return u8::try_from(status).unwrap_or(1);
     }
-    // A login shell that nobody types to still sets up the environment of its session,
-    // and the file that does can tell the shell to exit.
-    let reads_file = invocation.login && invocation.startup == Startup::File;
-    if reads_file && interactive::run_login_file(&mut shell).is_break() {
+    // A login shell that nobody types to still sets up the environment of its session, and
+    // so does one that ssh starts for a command: no login shell came before it. The files
+    // that do can tell the shell to exit.
+    let sets_up = invocation.login
+        || invocation.origin == Origin::CommandString && interactive::is_run_by_ssh(&shell);
+    if sets_up
+        && invocation.startup == Startup::File
+        && interactive::run_environment_files(&mut shell).is_break()
+    {
         return u8::try_from(shell.finish()).unwrap_or(1);
     }
     if invocation.origin == Origin::CommandString {

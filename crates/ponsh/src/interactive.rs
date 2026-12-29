@@ -6,9 +6,9 @@ use std::error::Error;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::ops::ControlFlow;
-use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use ponsh_history::History;
@@ -278,15 +278,37 @@ fn startup_files(shell: &Shell) -> Vec<PathBuf> {
     files
 }
 
-/// Runs `env.ponsh`, the one file a login shell that nobody types to reads: what sets up
-/// the environment for the programs of a session. Returns whether the shell goes on.
-pub(crate) fn run_login_file(shell: &mut Shell) -> ControlFlow<()> {
+/// The file of the system that login shells of every kind read.
+const SYSTEM_PROFILE: &str = "/etc/profile";
+
+/// Whether the shell was started by the server of ssh to run a command. The programs of a
+/// session have the variable too, but not a shell that is the first one.
+pub(crate) fn is_run_by_ssh(shell: &Shell) -> bool {
+    shell.variable("SSH_CLIENT").is_some() && shell.variable("SHLVL").as_deref() == Some(b"1")
+}
+
+/// Runs the files that set up the environment for the programs of a session, which is all
+/// that a shell that nobody types to reads: `/etc/profile` in a login shell, and
+/// `env.ponsh`. Returns whether the shell goes on.
+pub(crate) fn run_environment_files(shell: &mut Shell) -> ControlFlow<()> {
+    run_system_profile(shell, Path::new(SYSTEM_PROFILE))?;
     let file = config_directory(shell).map(|directory| directory.join("env.ponsh"));
     run_files(shell, file)
 }
 
+/// Runs `profile`, the file of the system, in a login shell.
+fn run_system_profile(shell: &mut Shell, profile: &Path) -> ControlFlow<()> {
+    if !shell.is_login() {
+        return ControlFlow::Continue(());
+    }
+    run_file(profile, |source| {
+        shell.run_system_profile(profile.as_os_str().as_bytes().to_vec(), source)
+    })
+}
+
 /// Runs the startup files that are there.
 fn run_startup_files(shell: &mut Shell) -> ControlFlow<()> {
+    run_system_profile(shell, Path::new(SYSTEM_PROFILE))?;
     let files = startup_files(shell);
     run_files(shell, files)
 }
@@ -294,13 +316,19 @@ fn run_startup_files(shell: &mut Shell) -> ControlFlow<()> {
 /// Runs those of `files` that are there, in order.
 fn run_files(shell: &mut Shell, files: impl IntoIterator<Item = PathBuf>) -> ControlFlow<()> {
     for path in files {
-        match std::fs::read(&path) {
-            Ok(source) => {
-                shell.run_startup_file(path.into_os_string().into_vec(), &source)?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => warn(&path.display().to_string(), &error),
-        }
+        run_file(&path, |source| {
+            shell.run_startup_file(path.as_os_str().as_bytes().to_vec(), source)
+        })?;
+    }
+    ControlFlow::Continue(())
+}
+
+/// Has `run` run the contents of `path`, if it is there. Tells why if it cannot be read.
+fn run_file(path: &Path, run: impl FnOnce(&[u8]) -> ControlFlow<()>) -> ControlFlow<()> {
+    match std::fs::read(path) {
+        Ok(source) => return run(&source),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => warn(&path.display().to_string(), &error),
     }
     ControlFlow::Continue(())
 }
@@ -441,4 +469,63 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
 pub(crate) enum Startup {
     File,
     Bare,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a login shell has after it has read `profile`.
+    fn after(profile: &str) -> Shell {
+        let directory = tempfile::tempdir().expect("a scratch directory");
+        let path = directory.path().join("profile");
+        std::fs::write(&path, profile).expect("the scratch directory can be written");
+        let mut shell = Shell::new(b"-ponsh".to_vec(), Vec::new());
+        shell.set_login();
+        assert!(run_system_profile(&mut shell, &path).is_continue());
+        shell
+    }
+
+    #[test]
+    fn the_profile_of_the_system_sets_the_environment_and_not_the_prompt() {
+        let before = Shell::new(b"ponsh".to_vec(), Vec::new());
+        let shell = after(
+            "export FROM_PROFILE=yes; PS1='the system> '\nexport HISTSIZE=7 HISTFILESIZE=7 HISTCONTROL=ignoredups\n",
+        );
+        assert_eq!(shell.variable("FROM_PROFILE").as_deref(), Some(&b"yes"[..]));
+        for name in ["PS1", "HISTSIZE", "HISTFILESIZE", "HISTCONTROL"] {
+            assert_eq!(shell.variable(name), before.variable(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_error_in_the_profile_does_not_end_the_shell() {
+        let shell =
+            after(": ${missing?not there}\nset -u; echo $missing; set +u\nset +u; LATE=yes\n");
+        assert_eq!(shell.variable("LATE").as_deref(), Some(&b"yes"[..]));
+    }
+
+    #[test]
+    fn the_profile_of_the_system_sees_no_bash() {
+        let shell = after("SEEN=\"${BASH-}${BASH_VERSION-}${BASH_VERSINFO-}\"\n");
+        assert_eq!(shell.variable("SEEN").as_deref(), Some(&b""[..]));
+        let before = Shell::new(b"ponsh".to_vec(), Vec::new());
+        for name in ["BASH", "BASH_VERSION"] {
+            assert!(shell.variable(name).is_some(), "{name}");
+            assert_eq!(shell.variable(name), before.variable(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_login_shell_reads_the_profile_and_it_need_not_be_there() {
+        let directory = tempfile::tempdir().expect("a scratch directory");
+        let path = directory.path().join("profile");
+        let mut shell = Shell::new(b"-ponsh".to_vec(), Vec::new());
+        shell.set_login();
+        assert!(run_system_profile(&mut shell, &path).is_continue());
+        std::fs::write(&path, "exit 3\n").expect("the scratch directory can be written");
+        assert!(run_system_profile(&mut shell, &path).is_break());
+        let mut other = Shell::new(b"ponsh".to_vec(), Vec::new());
+        assert!(run_system_profile(&mut other, &path).is_continue());
+    }
 }

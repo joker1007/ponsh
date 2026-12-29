@@ -80,7 +80,22 @@ configuration, in the order of their names.
 .PP
 Where \f[B]XDG_CONFIG_HOME\f[R] is not set, \f[B]\(ti/.config\f[R] is
 used.
-A login shell that is not interactive reads \f[B]env.ponsh\f[R] alone.
+.PP
+A login shell, interactive or not, reads \f[B]/etc/profile\f[R] before
+all of them, for the environment of the system.
+While it does, \f[B]BASH\f[R], \f[B]BASH_VERSION\f[R] and
+\f[B]BASH_VERSINFO\f[R] are not set, so that the file does not go on to
+set up bash.
+\f[B]PS1\f[R], \f[B]HISTSIZE\f[R], \f[B]HISTFILESIZE\f[R] and
+\f[B]HISTCONTROL\f[R] are put back afterwards; whatever else the file
+changes stays.
+.PP
+A shell that is not interactive reads \f[B]env.ponsh\f[R] alone of the
+files above, and that only if it is a login shell or if ssh starts it to
+run a command: with \f[B]\-c\f[R], where \f[B]SSH_CLIENT\f[R] is set and
+\f[B]SHLVL\f[R] is 1, as in the first shell of a session.
+What the files write to the standard output then gets in the way of
+programs such as \f[B]scp\f[R].
 Any other shell reads nothing.
 The files of bash, such as \f[B]\(ti/.bashrc\f[R], are not read, and
 neither is what \f[B]BASH_ENV\f[R] or \f[B]ENV\f[R] names.

@@ -299,6 +299,33 @@ fn a_shell_that_is_no_login_shell_or_is_told_not_to_reads_no_file() {
 }
 
 #[test]
+fn a_command_that_ssh_runs_has_the_environment_of_the_user() {
+    let home = home();
+    write_startup_files(home.path(), "FROM=env\n");
+    let script = "echo \"from:$FROM\"";
+    let run = |level: Option<&str>, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ponsh"));
+        command
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .env("SSH_CLIENT", "192.0.2.1 50000 22")
+            .envs(level.map(|level| ("SHLVL", level)))
+            .stdin(std::process::Stdio::null());
+        let output = command.output().expect("ponsh starts");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert_eq!(run(None, &["-c", script]), "from:env\n");
+    // A shell within the session has the environment already.
+    assert_eq!(run(Some("1"), &["-c", script]), "from:\n");
+    assert_eq!(run(None, &["--norc", "-c", script]), "from:\n");
+    std::fs::write(home.path().join("script"), script).expect("written");
+    let path = home.path().join("script").display().to_string();
+    assert_eq!(run(None, &[&path]), "from:\n");
+}
+
+#[test]
 fn the_file_of_a_login_shell_can_end_the_shell() {
     let home = home();
     write_startup_files(home.path(), "echo env; exit 7\n");

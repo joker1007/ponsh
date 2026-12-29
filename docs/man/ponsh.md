@@ -66,9 +66,19 @@ An interactive shell reads these files in this order, those that are there:
   their names.
 - `~/.ponshrc`: More of the configuration.
 
-Where `XDG_CONFIG_HOME` is not set, `~/.config` is used. A login shell that is not
-interactive reads `env.ponsh` alone. Any other shell reads nothing. The files of bash,
-such as `~/.bashrc`, are not read, and neither is what `BASH_ENV` or `ENV` names.
+Where `XDG_CONFIG_HOME` is not set, `~/.config` is used.
+
+A login shell, interactive or not, reads `/etc/profile` before all of them, for the
+environment of the system. While it does, `BASH`, `BASH_VERSION` and `BASH_VERSINFO` are
+not set, so that the file does not go on to set up bash. `PS1`, `HISTSIZE`, `HISTFILESIZE`
+and `HISTCONTROL` are put back afterwards; whatever else the file changes stays.
+
+A shell that is not interactive reads `env.ponsh` alone of the files above, and that only
+if it is a login shell or if ssh starts it to run a command: with `-c`, where `SSH_CLIENT`
+is set and `SHLVL` is 1, as in the first shell of a session. What the files write to the
+standard output then gets in the way of programs such as `scp`. Any other shell reads
+nothing. The files of bash, such as `~/.bashrc`, are not read, and neither is what
+`BASH_ENV` or `ENV` names.
 
 A small configuration:
 
