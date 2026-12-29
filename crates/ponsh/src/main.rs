@@ -20,7 +20,24 @@ use interactive::Startup;
 /// reserved, not used, until they do.
 const STACK_SIZE: usize = 1 << 30;
 
-const USAGE: &str = "usage: ponsh [-il] [--login] [--norc] [-c command [name [argument ...]]] [script [argument ...]]\n       ponsh --lint script ...";
+const USAGE: &str = "usage: ponsh [-il] [--login] [--norc] [-c command [name [argument ...]]] [script [argument ...]]\n       ponsh --lint script ...\n       ponsh --version";
+
+/// What `--version` says of the license when code that comes from bash is linked in.
+const GPL_NOTICE: &str = "\
+Copyright (C) 2026 joker1007
+Parts are derived from GNU Bash, Copyright (C) 1989-2025 Free Software Foundation, Inc.
+License GPLv3+: GNU GPL version 3 or later <https://www.gnu.org/licenses/gpl.html>
+
+This is free software; you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.";
+
+/// What `--version` says of the license of a shell without that code.
+const MIT_NOTICE: &str = "\
+Copyright (c) 2026 joker1007
+License MIT: <https://opensource.org/license/mit>
+
+This is free software; you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.";
 
 /// What the command line asks the shell to run.
 struct Invocation {
@@ -214,10 +231,29 @@ fn lint(scripts: impl Iterator<Item = OsString>) -> ExitCode {
     ExitCode::from(status)
 }
 
+/// `ponsh --version`: writes the version and the license of this build. The status is 1 if
+/// they cannot be written.
+fn version() -> ExitCode {
+    use std::io::Write as _;
+
+    let notice = if ponsh_interp::HAS_BASH_FORMAT {
+        GPL_NOTICE
+    } else {
+        MIT_NOTICE
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    match writeln!(io::stdout(), "ponsh {version}\n{notice}") {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os();
-    if args.nth(1).is_some_and(|first| first == "--lint") {
-        return lint(args);
+    match args.nth(1) {
+        Some(first) if first == "--lint" => return lint(args),
+        Some(first) if first == "--version" => return version(),
+        _ => {}
     }
     let invocation = match invocation(env::args_os()) {
         Ok(invocation) => invocation,

@@ -230,9 +230,10 @@ docs/design.md         the design and its history (Japanese)
 
 ponsh is under the MIT license ([LICENSE-MIT](LICENSE-MIT)), but for one crate:
 `crates/ponsh-bashfmt` is under the GNU General Public License, version 3 or later
-([its LICENSE](crates/ponsh-bashfmt/LICENSE)), as parts of it were written after the
-source of bash.
+([LICENSE-GPL-3.0](LICENSE-GPL-3.0)), as parts of it were written after the source of
+bash.
 
 The default build links that crate, so the binary it makes is distributed under the GPL,
 version 3 or later. A build without the feature `bash-format` (`make release-mit`)
-has none of it, and is under the MIT license alone.
+has none of it, and is under the MIT license alone. `ponsh --version` says which of the
+two a binary is, and [LICENSE.md](LICENSE.md) has this as a table.
