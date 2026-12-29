@@ -16,3 +16,5 @@ What a binary is under depends on whether that crate is linked into it:
 |---|---|
 | the default (`make release`, `make pgo`) | GPL-3.0-or-later |
 | without the feature `bash-format` (`make release-mit`) | MIT |
+
+`ponsh --version` says which of the two a binary is.

@@ -23,3 +23,7 @@ mod vars;
 pub use complete::{Behavior, Origin, Programmed, Source};
 pub use interactive::{CommandSearch, CommandWord};
 pub use shell::Shell;
+
+/// Whether the crate that lays commands out as bash does, which is under the GPL, is
+/// linked into this one. A program that has it is under the GPL too.
+pub const HAS_BASH_FORMAT: bool = cfg!(feature = "bash-format");

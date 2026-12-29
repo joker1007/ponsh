@@ -11,9 +11,12 @@
 // You should have received a copy of the GNU General Public License along with this
 // program. If not, see <https://www.gnu.org/licenses/>.
 //
-// How the text of here-documents is placed, and the tree of joined commands that it is
-// placed by, follow print_cmd.c of GNU Bash 5.3, which is
+// This file is a modified version of parts of print_cmd.c of GNU Bash 5.3, which is
 // Copyright (C) 1989-2025 Free Software Foundation, Inc. and under the same license.
+// It was rewritten in Rust for ponsh on 2026-12-28, and has been changed since; the
+// history of the repository has the date of each change. What it takes from print_cmd.c is
+// how the text of here-documents is placed, and the tree of joined commands that it is
+// placed by. It is not a part of GNU Bash.
 
 //! Writing a tree the way bash writes the commands it has read: what `declare -f` and
 //! `type` show of a function, and what `jobs` shows of a job.

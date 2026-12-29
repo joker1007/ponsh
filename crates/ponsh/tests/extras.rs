@@ -334,3 +334,24 @@ fn what_goes_wrong_in_the_file_of_a_login_shell_is_told_with_its_name() {
     );
     assert_eq!(errors, expected);
 }
+
+#[test]
+fn version_names_the_license_of_the_build() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ponsh"))
+        .arg("--version")
+        .output()
+        .expect("ponsh starts");
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).expect("the output is text");
+    let first = concat!("ponsh ", env!("CARGO_PKG_VERSION"), "\n");
+    assert!(text.starts_with(first), "{text}");
+    assert!(text.contains("NO WARRANTY"), "{text}");
+    let under_gpl = cfg!(feature = "bash-format");
+    assert_eq!(text.contains("License GPLv3+"), under_gpl, "{text}");
+    assert_eq!(
+        text.contains("Free Software Foundation"),
+        under_gpl,
+        "{text}"
+    );
+    assert_eq!(text.contains("License MIT"), !under_gpl, "{text}");
+}
