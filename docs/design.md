@@ -494,6 +494,17 @@ zsh の補完関数は動かさない。その代わり、次の層で同等の�
 
 M2 では、言語の隅を突く短いスクリプトを約 500 本書いて bash と比べ、合わない所を直した。bash の出力を期待値として記録したものを `spec/bash/corpus-*.test.sh` に置いてある。行の切り方で意味が変わるものは `spec/bash/line-sensitive.test.sh` に分けた (整形した形を bash で実行して確かめるテストの対象から外すため)。スクリプトの自動生成による比較はまだない。
 
+### 9.3.1 bash-completion のテストスイート (2026-12-29)
+
+`make spec-completion` (`spec/bash-completion/run.sh`) は、bash-completion 2.18.0 のテストスイート (pytest と pexpect で対話シェルを操作する約 2200 件) を bash と ponsh の両方で流して比べる。
+
+- **判定は bash との差**。そのマシンで bash が通すテストだけを数える (入っているコマンドで結果が変わるため)。そのうち ponsh が通さないものは `spec/bash-completion/known-failures.txt` に載っていなければならず、載っていないものがあれば失敗する。つまり「いま通っているものを落とさない」ための検査で、一覧は 115 件から始めた (bash 1751 件、ponsh 1636 件)。直したら `--update` で一覧を縮める。新しく落ちたものは 1 件ずつ流し直してから判定する (並列実行の負荷で 3 回に 1 回ほど落ちるテストが 1 件あった)。
+- **パッケージはリポジトリに入れない**。GPL-2.0-or-later なので、実行時に GitHub のリリースから `target/bash-completion/` に取得し、SHA-512 を確かめて展開する。pytest、pexpect、pytest-xdist、pytest-timeout は `uv run --with` で入れる。ネットワークと uv が要るので `make check` には入れていない。
+- **carapace は止めて流す**。一時的なホームディレクトリの `config.ponsh` に `completer -d carapace` を書く。スイートはシェルを `--norc` 付きで起動するので、`ponsh -c 'exec "$0"' ponsh` を経由してオプションを落とす (`/bin/sh` のスクリプトを挟むと、bash が非対話で `PS1` を消し、スイートが待つプロンプトが出なくなる)。
+- **`TERM=dumb` の行エディタが前提** (`ponsh-line/src/plain.rs`)。スイートは readline の素朴な出力 (打った文字がそのまま返る、候補が行の下に 1 行ずつ並び、そのあと行が書き直される) を正規表現で待つ。色付けと再描画をする通常のエディタでは 1 件も通らない。`TERM` が `dumb` のときはこのエディタを使う: 色、サジェスト、メニュー、右プロンプト、ウィジェット、略語はなく、カーソル移動 (Ctrl-A/E/B/F と矢印)、削除、履歴 (Ctrl-P/N)、履歴展開、複数行、補完だけがある。補完の実行中は Ctrl-C で止められる。
+- **最初に流したときに見つかった本体の穴** (既存の spec 891 件では見つかっていなかった): `BASHOPTS` がない、対話シェルが `set -u` の未定義変数で終了する (bash はその行を捨てて続ける)、補完関数のあとに `COMP_LINE` `COMP_POINT` `COMP_KEY` `COMP_TYPE` `COMP_WORDS` `COMP_CWORD` `COMPREPLY` が残る、`getopts` が `OPTARG` をいったん unset してから代入するので呼び出し元の関数のローカル変数を消してグローバルに作ってしまう。4 つとも直した。
+- **残っている 115 件**は `_comp_compgen_filedir` のユニットテスト (約 50 件) と `_comp_get_first_arg` (`words: unbound variable`、14 件) に集中している。原因は調べていない。
+
 ### 9.4 Lean 4
 
 Rust のコード全体を証明するのは現実的でない。純粋な核に絞り、次の形で使う。
@@ -831,4 +842,3 @@ PGO の効き方。
 2026-12-29 に決定。
 
 - ライセンスは、全体を MIT、`ponsh-bashfmt` だけを GPL-3.0-or-later とする。既定のビルドはこのクレートを含むので、配るバイナリは GPL-3.0-or-later になる。feature `bash-format` を外したビルド (`make release-mit`) は MIT だけになる。経緯は 5 章の「ライセンス」。
-

@@ -33,6 +33,10 @@ took 90 ms to show its first prompt and 200 ms until everything was loaded.
   shell, so that it is asked in the way that is fastest for it. `completer -d carapace`
   turns it off and `completer -e carapace` on again; turned off, or not installed, the other
   sources complete.
+- **A plain line for a terminal that can only print.** With `TERM=dumb`, as under a
+  test or in a program that shows what a shell writes, nothing is colored or drawn again: what is typed is
+  written once, and the words of a completion are listed below the line as readline lists
+  them.
 - **A prompt that does not make you wait.** With `PONSH_PROMPT=starship` the prompt is drawn
   from what starship drew last time, and corrected when starship answers. Right prompts and
   continuation prompts are supported.
@@ -193,6 +197,7 @@ defer source /usr/share/bash-completion/bash_completion
 | `make test` | `cargo test --workspace`: unit tests, property tests (proptest), scenarios driven through a pseudoterminal, and the process counts. |
 | `make spec` | The cases of `spec/` (`#### name`, a script, the expected output) run by ponsh. |
 | `make spec-bash` | The same cases run by bash, which is what they describe. |
+| `make spec-completion` | The test suite of the [bash-completion](https://github.com/scop/bash-completion) package, run in bash and in ponsh. A test that bash passes on this machine and ponsh does not has to be listed in `spec/bash-completion/known-failures.txt`, so the completions that work keep working. The package (GPL) is fetched into `target/`, and its tests need [uv](https://docs.astral.sh/uv/). Not part of `make check`. |
 | `make lean` | Checks the Lean 4 proofs in `formal/` and builds the model of the pattern matcher. `make test` then compares the Rust matcher with the proved model on generated inputs. Needs [elan](https://github.com/leanprover/elan). |
 | `make bench LABEL=name` | All benchmarks, kept in `bench/results/name/`. Needs hyperfine, strace and jq; dash and the PGO build take part when they are there. |
 | `make bench-scripts` | Times `bench/scripts/*.sh` in every shell. |
