@@ -620,3 +620,34 @@ maybe; echo end
 ERR
 end
 ## END
+
+#### what is around $* and $@ in a word goes with the first and the last field
+p() { printf '<%s>' "$@"; echo; }
+set -- a b c; p x$*y; p x$@y; p $*$@; p x"$1"$*"$2"y; arr=(1 2 3); p x${arr[*]}y; p x${arr[@]:1}y
+set -- a; p x$*y; set --; p x$*y; p $*
+set -- '' b ''; p x$*y; p $*; IFS=:; p x$*y; p $*; IFS=; p x$*y; p $*
+IFS=' :'; set -- 'a:' ':b'; p $*; p $@z
+for i in x$*y; do p "$i"; done; list=(x$*y); echo "${#list[@]}"
+## STDOUT:
+<xa><b><cy>
+<xa><b><cy>
+<a><b><ca><b><c>
+<xaa><b><cby>
+<x1><2><3y>
+<x2><3y>
+<xay>
+<xy>
+<>
+<x><b><y>
+<b>
+<x><b><y>
+<><b>
+<x><b><y>
+<b>
+<a><><b>
+<a><><bz>
+<xa>
+<>
+<by>
+3
+## END

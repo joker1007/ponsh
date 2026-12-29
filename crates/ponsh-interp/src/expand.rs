@@ -815,9 +815,18 @@ impl Shell {
                         out.quoted(item);
                     }
                 } else {
-                    for item in &items {
-                        out.expansion(item, cx.ifs);
-                        out.end_field();
+                    // The items are split as one text with a separator between them. What
+                    // comes before it in the word goes with the first field, and what
+                    // follows with the last.
+                    if cx.ifs.is_empty() {
+                        for (index, item) in items.iter().enumerate() {
+                            if index > 0 {
+                                out.end_field();
+                            }
+                            out.expansion(item, cx.ifs);
+                        }
+                    } else {
+                        out.expansion(&joined(cx.ifs.first()), cx.ifs);
                     }
                 }
             }

@@ -120,9 +120,6 @@ x=a export
 # The status of a script whose EXIT trap fails or calls `exit`.
 status: EXIT
 
-# $* and $@ inside a word leave a break in front of what follows them.
-a$*b
-
 # FUNCNAME does not name the files that are read with `.`.
 . ./t ... FUNCNAME
 FUNCNAME ... . ./t
