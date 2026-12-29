@@ -213,6 +213,27 @@ impl Vars {
         }
     }
 
+    /// Puts the global variable `name` in the place of the one that functions have made
+    /// local, and returns whether there is a local one. A second call puts that back.
+    pub(crate) fn swap_global(&mut self, name: &str) -> bool {
+        // The first scope that hides the name has the global variable.
+        let Some((_, hidden)) = self
+            .scopes
+            .iter_mut()
+            .flatten()
+            .find(|(hidden, _)| hidden == name)
+        else {
+            return false;
+        };
+        let shown = self.table.remove(name);
+        if let Some(var) = std::mem::replace(hidden, shown) {
+            self.table.insert(name.to_owned(), var);
+        }
+        self.watched_changes += u64::from(is_watched(name));
+        self.export_changes += 1;
+        true
+    }
+
     /// Every variable, in no particular order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Var)> {
         self.table.iter().map(|(name, var)| (name.as_str(), var))

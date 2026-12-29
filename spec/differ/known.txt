@@ -168,9 +168,6 @@ unset 'a[0]'
 # expansions take it as empty.
 status: set -u
 
-# `declare -g` in a function that has a variable of the same name.
-declare -g
-
 # `read` into a readonly variable gives up the line, and `getopts` writes to it.
 readonly x ... read
 readonly x ... getopts

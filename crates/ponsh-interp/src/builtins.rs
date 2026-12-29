@@ -2303,7 +2303,7 @@ pub(crate) fn declare(
                 b'u' => target.upper = true,
                 b'n' if command == b"export" => unexport = true,
                 b'n' => target.nameref = true,
-                b'g' => target.global = true,
+                b'g' if !matches!(command, b"export" | b"readonly") => target.global = true,
                 b'p' => target.print = true,
                 b'f' => target.functions = true,
                 b'F' => {
@@ -2364,6 +2364,7 @@ pub(crate) fn declare(
         }
         return Ok(print(shell, &lines.concat()).max(status));
     }
+    clear.exported |= unexport;
     let local = command == b"local"
         || matches!(command, b"declare" | b"typeset") && shell.vars.in_scope() && !set.global;
     if command == b"local" && !shell.vars.in_scope() {
@@ -2371,8 +2372,9 @@ pub(crate) fn declare(
         return Ok(1);
     }
     let mut status = 0;
-    for operand in operands {
-        let name = &*operand.name;
+    for mut operand in operands {
+        let name = operand.name.clone();
+        let name = &*name;
         if name == "-" && command == b"local" && operand.value.is_none() {
             // The options are put back when the function returns.
             let options = shell.options;
@@ -2392,52 +2394,73 @@ pub(crate) fn declare(
         if local {
             shell.vars.make_local(name, false);
         }
-        let var = shell.vars.entry(name);
-        if var.readonly && (operand.value.is_some() || clear.readonly) {
-            shell.report(format_args!(
-                "{}: {name}: readonly variable",
-                lossy(command)
-            ));
-            status = 1;
-            continue;
-        }
-        if set.associative && !matches!(var.value, Some(Value::Assoc(_))) {
-            var.value = Some(Value::Assoc(std::collections::BTreeMap::new()));
-        } else if set.indexed && !matches!(var.value, Some(Value::Indexed(_))) {
-            let elements = match var.value.take() {
-                Some(Value::Scalar(text)) => std::iter::once((0, text)).collect(),
-                _ => std::collections::BTreeMap::new(),
-            };
-            var.value = Some(Value::Indexed(elements));
-        }
-        var.integer = (var.integer || set.integer) && !clear.integer;
-        var.lower = (var.lower || set.lower) && !clear.lower && !set.upper;
-        var.upper = (var.upper || set.upper) && !clear.upper && !set.lower;
-        var.nameref = (var.nameref || set.nameref) && !clear.nameref;
-        var.exported = (var.exported || set.exported) && !clear.exported && !unexport;
-        let nameref = var.nameref;
-        shell.vars.exports_changed();
-        let assigned = match operand.value {
-            None => Ok(()),
-            Some(Rhs::Scalar(value)) if nameref && operand.subscript.is_none() => {
-                // The value of a name reference is the name it stands for, not a value for it.
-                shell.vars.entry(name).value = Some(Value::Scalar(value));
-                Ok(())
-            }
-            Some(Rhs::Scalar(value)) => {
-                shell.try_assign(name, operand.subscript.as_deref(), value, operand.append)
-            }
-            Some(Rhs::Array(items)) => shell.assign_array(name, items, operand.append),
-        };
-        if let Err(message) = assigned {
-            shell.report(format_args!("{}: {message}", lossy(command)));
+        // What `-g` declares is not the variable of a function that has the same name.
+        let swapped = set.global && !local && shell.vars.swap_global(name);
+        if !declare_variable(shell, command, &mut operand, set, clear) {
             status = 1;
         }
-        if set.readonly {
-            shell.vars.entry(name).readonly = true;
+        if swapped {
+            shell.vars.swap_global(name);
         }
     }
     Ok(status)
+}
+
+/// Declares `operand` with the attributes of `set` and without those of `clear`, and gives it
+/// its value. Returns whether that worked.
+fn declare_variable(
+    shell: &mut Shell,
+    command: &[u8],
+    operand: &mut Operand,
+    set: Attributes,
+    clear: Attributes,
+) -> bool {
+    let name = &*operand.name;
+    let var = shell.vars.entry(name);
+    if var.readonly && (operand.value.is_some() || clear.readonly) {
+        shell.report(format_args!(
+            "{}: {name}: readonly variable",
+            lossy(command)
+        ));
+        return false;
+    }
+    if set.associative && !matches!(var.value, Some(Value::Assoc(_))) {
+        var.value = Some(Value::Assoc(std::collections::BTreeMap::new()));
+    } else if set.indexed && !matches!(var.value, Some(Value::Indexed(_))) {
+        let elements = match var.value.take() {
+            Some(Value::Scalar(text)) => std::iter::once((0, text)).collect(),
+            _ => std::collections::BTreeMap::new(),
+        };
+        var.value = Some(Value::Indexed(elements));
+    }
+    var.integer = (var.integer || set.integer) && !clear.integer;
+    var.lower = (var.lower || set.lower) && !clear.lower && !set.upper;
+    var.upper = (var.upper || set.upper) && !clear.upper && !set.lower;
+    var.nameref = (var.nameref || set.nameref) && !clear.nameref;
+    var.exported = (var.exported || set.exported) && !clear.exported;
+    let nameref = var.nameref;
+    shell.vars.exports_changed();
+    let mut assigns = true;
+    let assigned = match operand.value.take() {
+        None => Ok(()),
+        Some(Rhs::Scalar(value)) if nameref && operand.subscript.is_none() => {
+            // The value of a name reference is the name it stands for, not a value for it.
+            shell.vars.entry(name).value = Some(Value::Scalar(value));
+            Ok(())
+        }
+        Some(Rhs::Scalar(value)) => {
+            shell.try_assign(name, operand.subscript.as_deref(), value, operand.append)
+        }
+        Some(Rhs::Array(items)) => shell.assign_array(name, items, operand.append),
+    };
+    if let Err(message) = assigned {
+        shell.report(format_args!("{}: {message}", lossy(command)));
+        assigns = false;
+    }
+    if set.readonly {
+        shell.vars.entry(name).readonly = true;
+    }
+    assigns
 }
 
 impl Shell {

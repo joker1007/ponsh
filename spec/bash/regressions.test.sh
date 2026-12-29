@@ -713,3 +713,34 @@ done
 127
 set 1
 ## END
+
+#### declare -g leaves the local variable of the same name alone
+x=0; f() { local x=1; declare -g x=2; echo "f $x"; g; }
+g() { local x=3; declare -g y=$x x+=5; typeset -g z=1; echo "g $x"; }; f; echo "$x $y $z"
+f() { local a; declare -ga a=(1 2); declare -gA m=([k]=v); declare -gi n=2+3; echo "[$a]"; }; f
+echo "${a[*]} ${m[k]} $n"
+f() { local v=1; declare -gx v=2; echo "$v"; }; f; echo "$v"; env | grep ^v=
+f() { local v=1; declare -g +x v; }; f; env | grep ^v= || echo "not exported"
+f() { local IFS=:; declare -g IFS=,; set -- a b; echo "$*"; }; f; set -- a b; echo "$*"
+f() { local u; declare -g u; }; f; declare -p u
+## STDOUT:
+f 1
+g 3
+25 3 1
+[]
+1 2 v 5
+1
+2
+v=2
+not exported
+a:b
+a,b
+declare -- u
+## END
+
+#### declare -g passes over a readonly local variable
+f() { local -r x=1; declare -g x=2; echo "$x"; }; f; echo "$x"
+## STDOUT:
+1
+2
+## END
