@@ -108,7 +108,6 @@ x=a readonly
 \nlet x++
 \nlet $1
 
-
 # A command in the background does not read the input that a group around it was given.
 { cat\n} & wait ... <<<
 
@@ -120,7 +119,6 @@ x=a export
 
 # The status of a script whose EXIT trap fails or calls `exit`.
 status: EXIT
-
 
 # $* and $@ inside a word leave a break in front of what follows them.
 a$*b
@@ -141,13 +139,9 @@ read ... | cat ... & wait
 # A trap for EXIT that a part of a pipeline sets decides its status.
 EXIT ... |
 
-
 # `set -E` and `set -T` have no effect.
 set -E
 set -T
-
-# The ERR trap runs again for the group that the command which failed is in.
-ERR\n{ echo
 
 # `let` and `((` with an error give up the line in place of failing.
 let 1/0

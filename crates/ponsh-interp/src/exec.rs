@@ -497,7 +497,18 @@ impl Shell {
         result?;
         if pipeline.negated {
             self.status = i32::from(self.status == 0);
-        } else if self.status != 0 && self.no_errexit == 0 {
+            return Ok(());
+        }
+        if pipeline.rest.is_empty() && passes_status_on(&pipeline.first.kind) {
+            return Ok(());
+        }
+        self.heed_failure()
+    }
+
+    /// Does what a command calls for that has failed, unless its status is tested: runs the
+    /// `ERR` trap, and ends the shell under `set -e`.
+    fn heed_failure(&mut self) -> Exec {
+        if self.status != 0 && self.no_errexit == 0 {
             self.run_err_trap()?;
             if self.options.errexit {
                 return Err(Flow::Exit);
@@ -774,7 +785,15 @@ impl Shell {
         let mut saved = Vec::new();
         let result = match self.redirect(chunk, &command.redirects, Some(&mut saved)) {
             Ok(true) => self.run_compound(chunk, command),
-            Ok(false) => Ok(()),
+            Ok(false) => {
+                self.restore(saved);
+                // No command in it has run that could have failed.
+                return if passes_status_on(&command.kind) {
+                    self.heed_failure()
+                } else {
+                    Ok(())
+                };
+            }
             Err(flow) => Err(flow),
         };
         self.restore(saved);
@@ -1863,6 +1882,22 @@ fn sorted(environment: &Strings) -> Vec<&[u8]> {
     let mut strings: Vec<&[u8]> = environment.slices().collect();
     strings.sort_unstable();
     strings
+}
+
+/// Whether the status of `command` is that of a command in it. Whatever a failure there
+/// calls for was done when that command ended.
+fn passes_status_on(command: &CommandKind) -> bool {
+    matches!(
+        command,
+        CommandKind::BraceGroup(_)
+            | CommandKind::If(_)
+            | CommandKind::While(_)
+            | CommandKind::Until(_)
+            | CommandKind::For(_)
+            | CommandKind::ArithFor(_)
+            | CommandKind::Case(_)
+            | CommandKind::Select(_)
+    )
 }
 
 /// Whether `pipeline` is one simple command and nothing else, so that a subshell made to

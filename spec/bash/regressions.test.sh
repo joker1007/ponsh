@@ -490,3 +490,48 @@ a
 after
 0
 ## END
+
+#### a failure in a group or a loop counts once
+trap 'echo "ERR $?"' ERR
+{ false; }; { { (exit 3); }; } > /dev/null; if true; then (exit 4); fi
+for i in 1 2; do (exit "$i"); done; case a in a) [[ a = b ]] ;; esac
+{ false && true; }; for i in 1; do false && true; done; { ! true; }
+f() { return 5; }; { f; }; eval '{ (exit 6); }'
+{ :; } < nosuch 2>/dev/null; true | { (exit 7); }; echo end
+## STDOUT:
+ERR 1
+ERR 4
+ERR 1
+ERR 2
+ERR 1
+ERR 5
+ERR 6
+ERR 6
+ERR 1
+ERR 7
+end
+## END
+
+#### under set -e a tested failure at the end of a group does not end the shell
+set -e
+{ false && true; }; echo group
+if true; then false && true; fi; echo if
+for i in 1; do [[ $i = 2 ]] && true; done; echo for
+case a in a) false && true ;; esac; echo case
+while :; do false && break; break; done; echo while
+{ ! true; }; echo not
+(f() { false && true; }; f; echo unreached) || echo no
+(set -e; { :; } < nosuch; echo unreached) 2>/dev/null &
+wait "$!" || echo "redirection $?"
+(false && true); echo unreached
+## STDOUT:
+group
+if
+for
+case
+while
+not
+unreached
+redirection 1
+## END
+## status: 1
