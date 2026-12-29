@@ -11,7 +11,7 @@ const USAGE: &[(&str, &str)] = &[
     (".", ". [-p path] filename [arguments]"),
     (":", ":"),
     ("[", "[ arg... ]"),
-    ("abbr", "abbr [-g] [name=expansion ...] or abbr -e name ..."),
+    ("abbr", "abbr [-g] name=expansion or abbr erase [-g] name"),
     ("add-zsh-hook", "add-zsh-hook [-d] hook function"),
     ("alias", "alias [-p] [name[=value] ... ]"),
     ("bg", "bg [job_spec ...]"),

@@ -12,7 +12,7 @@ RUNS ?= 20
 spec = target/release/ponsh-spec
 
 .PHONY: help release release-mit pgo install install-pgo \
-	check fmt lint test spec spec-bash spec-completion doc lean \
+	install-man install-man-if-possible check fmt lint test spec spec-bash spec-completion doc man lean \
 	bench bench-scripts bench-syscalls bench-interactive bench-summary
 
 help: ## this list
@@ -33,11 +33,20 @@ pgo: ## the build with profile-guided optimization: target/pgo/release/ponsh
 	bench/build-pgo.sh
 
 # install(1) puts a new file in place of the old one, so shells that run it go on.
-install: release ## installs the release build as PREFIX/bin/ponsh
+install: release install-man-if-possible ## installs the release build as PREFIX/bin/ponsh, and the manual
 	install -Dm755 target/release/ponsh $(DESTDIR)$(PREFIX)/bin/ponsh
 
-install-pgo: pgo ## installs the build with profile-guided optimization there
+install-pgo: pgo install-man-if-possible ## installs the build with profile-guided optimization there
 	install -Dm755 target/pgo/release/ponsh $(DESTDIR)$(PREFIX)/bin/ponsh
+
+install-man: man ## installs the manual pages under PREFIX/share/man
+	install -d $(DESTDIR)$(PREFIX)/share/man/man1
+	install -m644 target/man/*.1 $(DESTDIR)$(PREFIX)/share/man/man1
+
+# The shell can be installed where there is nothing to make the manual with.
+install-man-if-possible:
+	@if command -v pandoc > /dev/null; then $(MAKE) --no-print-directory install-man; \
+	else echo "pandoc is not installed: the manual pages are left out"; fi
 
 check: fmt lint test doc spec ## all that a change has to pass
 
@@ -56,6 +65,13 @@ test: ## the tests of every crate
 
 doc: ## the documentation, with warnings as errors
 	RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
+
+# That the pages name every builtin and option is one of the tests.
+man: $(patsubst docs/man/%.md,target/man/%.1,$(wildcard docs/man/*.md)) ## makes the manual pages of docs/man: target/man (needs pandoc)
+
+target/man/%.1: docs/man/%.md docs/man/man.lua
+	@mkdir -p $(@D)
+	pandoc --standalone --from markdown-smart --to man --lua-filter docs/man/man.lua --output $@ $<
 
 $(spec): FORCE
 	cargo build --quiet --release --package ponsh-testkit --bin ponsh-spec

@@ -560,6 +560,14 @@ Rust のコード全体を証明するのは現実的でない。純粋な核に
 
 まずパターン照合だけで一周し、かかった手間を見てから対象を広げる。
 
+### 9.4 マニュアル (2026-12-29)
+
+原稿は `docs/man/*.md` の Markdown で、`make man` が pandoc で man ページに変換する (`target/man`、リポジトリには入れない)。go-md2man は定義リストで文が重複し、lowdown は `'` と `-` を `sed` で直す必要があった。pandoc はどちらも正しく出し、本文中のコードを太字にする `docs/man/man.lua` だけを足した。定義リストは GitHub で表示されないので使わず、見出しと箇条書きで書く。pandoc がない環境では `make install` は man を飛ばす。bash の `bash_builtins(1)` や zsh の `zshbuiltins(1)` のように、シェルの起動を書く `ponsh(1)` と、`ponshbuiltins(1)`、`ponshoptions(1)`、`ponshsyntax(1)`、`ponshline(1)` に分ける。
+
+- bash の説明文は GPL / GFDL なので写さず、実装から書き起こす。
+- 受け付けるだけで効かないオプションは、そう書く。効くように読めるのが一番困るため。
+- `crates/ponsh/tests/manual.rs` が、ビルトインと `setopt` / `set -o` / `shopt` のオプションはページとシェルで過不足なく一致することを、ウィジェットは既定のキーに割り当てたものが載っていることを確かめる。足したのに書き忘れると落ちる。
+
 ## 10. 進め方
 
 各マイルストーンは「テストを先に書く、通す、ベンチマークを記録する」で進める。

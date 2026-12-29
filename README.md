@@ -154,7 +154,7 @@ ponsh needs Linux and a recent stable Rust (edition 2024). It is developed with 
 
 ```sh
 make release        # target/release/ponsh
-make install        # installs it as ~/.local/bin/ponsh (PREFIX=... to change)
+make install        # installs it as ~/.local/bin/ponsh, with the manual (PREFIX=... to change)
 ```
 
 For the build with profile-guided optimization:
@@ -186,6 +186,21 @@ abbr g=git
 eval-cached zoxide init bash
 defer source /usr/share/bash-completion/bash_completion
 ```
+
+## Manual
+
+The manual is written in Markdown, in [docs/man](docs/man), and made into manual pages with
+[pandoc](https://pandoc.org/). `make install` installs them under
+`~/.local/share/man` if pandoc is there; `make install-man` installs them alone, and
+`make man` only makes them, in `target/man`.
+
+| | |
+|---|---|
+| [ponsh(1)](docs/man/ponsh.md) | Starting the shell, the files it reads, and the variables it goes by. |
+| [ponshbuiltins(1)](docs/man/ponshbuiltins.md) | The builtins: those that bash does not have, and those of bash. |
+| [ponshoptions(1)](docs/man/ponshoptions.md) | The options of `setopt`, `set` and `shopt`, and which of them have no effect. |
+| [ponshsyntax(1)](docs/man/ponshsyntax.md) | The language: commands, expansions, patterns, redirections. |
+| [ponshline(1)](docs/man/ponshline.md) | The line editor: keys, widgets, completion, history, prompts, colors. |
 
 ## Tests and benchmarks
 
@@ -224,6 +239,7 @@ formal/                Lean 4 model and proofs
 spec/                  cases checked against bash
 bench/                 benchmark scripts and results
 docs/design.md         the design and its history (Japanese)
+docs/man/              the manual, in Markdown
 ```
 
 ## License
