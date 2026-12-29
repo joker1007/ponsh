@@ -50,3 +50,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --package ponsh-pattern --test model
       - run: cargo test --package ponsh --test quote
+
+  # The scripts with which tools set themselves up in bash, run by bash and by ponsh. The
+  # versions are those of spec/tools/fetch.sh.
+  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: make spec-tools

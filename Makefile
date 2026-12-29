@@ -15,7 +15,7 @@ JOBS ?= 1
 spec = target/release/ponsh-spec
 
 .PHONY: help release release-mit pgo install install-pgo \
-	install-man man man-check check fmt lint test spec spec-bash spec-completion doc lean fuzz \
+	install-man man man-check check fmt lint test spec spec-bash spec-completion spec-tools doc lean fuzz \
 	bench bench-scripts bench-syscalls bench-interactive bench-summary
 
 help: ## this list
@@ -98,6 +98,11 @@ spec-bash: $(spec) ## the spec cases, run by bash, which they describe
 # it finds depends on the commands the machine has.
 spec-completion: release ## the tests of bash-completion, compared with bash
 	spec/bash-completion/run.sh
+
+# Not part of `make check`: it fetches the tools.
+spec-tools: ## sets up zoxide, rbenv, sdkman and others in bash and in ponsh, and uses them
+	spec/tools/fetch.sh
+	PONSH_TOOLS=$(CURDIR)/target/tools cargo test --package ponsh --test tools
 
 lean: ## checks the proofs in formal/ and builds the models the tests use
 	cd formal && lake build

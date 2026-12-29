@@ -506,6 +506,15 @@ M2 では、言語の隅を突く短いスクリプトを約 500 本書いて ba
 - **最初に流したときに見つかった本体の穴** (既存の spec 891 件では見つかっていなかった): `BASHOPTS` がない、対話シェルが `set -u` の未定義変数で終了する (bash はその行を捨てて続ける)、補完関数のあとに `COMP_LINE` `COMP_POINT` `COMP_KEY` `COMP_TYPE` `COMP_WORDS` `COMP_CWORD` `COMPREPLY` が残る、`getopts` が `OPTARG` をいったん unset してから代入するので呼び出し元の関数のローカル変数を消してグローバルに作ってしまう。4 つとも直した。
 - **残っている 115 件**は `_comp_compgen_filedir` のユニットテスト (約 50 件) と `_comp_get_first_arg` (`words: unbound variable`、14 件) に集中している。原因は調べていない。
 
+### 9.3.2 外部ツールの初期化のテスト (2026-12-29)
+
+`make spec-tools` は、zoxide、direnv、starship、fzf、navi、rbenv、nvm、sdkman を、それぞれが bash 用に用意しているスクリプトで bash と ponsh に組み込み、使ってみて同じ結果になることを確かめる (`crates/ponsh/tests/tools.rs`)。CI のジョブ `tools` でも流す。
+
+- **読み込むだけでなく使う**。どちらのシェルも一時的なホームで対話シェルとして端末に置き、プロンプトのフック (訪れた場所の記録、`.envrc` と `.sdkmanrc` の読み込み)、シェルの状態を変える関数 (`rbenv shell`、`nvm use`、`sdk use`)、キーに束縛されたウィジェット (fzf の Ctrl-T、navi の Ctrl-G) を通す。期待する結果はテストに書いてあり、bash でも同じ結果になることが、テスト自体が正しいことの確認になる。
+- **ツールの版は固定する**。`spec/tools/fetch.sh` がチェックサムかコミットを確かめて `target/tools/` に取得する。手元に入っているツールは使わない。Ruby、Node、Java は本物の代わりに版を表示するだけのスクリプトを置き、sdkman にはネットワークへ問い合わせさせない。
+- ツールがないとき、`cargo test` ではこのテストは何もせずに通る。`PONSH_TOOLS` で場所を指定したとき (`make spec-tools`) は、なければ失敗する。
+- **最初に流したときに見つかった本体の穴**: `eval` と `.` の中の最初の `$?` が、直前のコマンドの終了コードでなく 0 だった。対話シェルで `history` オプションが off のままで、zoxide 0.11 が訪れた場所を記録しなかった (`[[ -o history ]]` を見る)。どちらも直した。`history` と `histexpand` は効果のないオプションだったので、bash と同じに働くようにした (`set +o history` で以後の行を残さず、`set +o history` か `set +H` で `!!` などを展開しない)。
+
 ### 9.4 Lean 4
 
 Rust のコード全体を証明するのは現実的でない。純粋な核に絞り、次の形で使う。
