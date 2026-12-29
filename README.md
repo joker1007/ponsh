@@ -28,6 +28,11 @@ took 90 ms to show its first prompt and 200 ms until everything was loaded.
 - **Completion with a menu that filters as you type**, in the way of fzf-tab but without
   fzf. Candidates come from [carapace](https://carapace.sh), from bash completion functions,
   or from the shell itself, with descriptions, groups and `LS_COLORS`.
+- **External completers are optional.** A program that completion asks for words, which
+  today is carapace, is run without being waited for and has support of its own in the
+  shell, so that it is asked in the way that is fastest for it. `completer -d carapace`
+  turns it off and `completer -e carapace` on again; turned off, or not installed, the other
+  sources complete.
 - **A prompt that does not make you wait.** With `PONSH_PROMPT=starship` the prompt is drawn
   from what starship drew last time, and corrected when starship answers. Right prompts and
   continuation prompts are supported.
@@ -77,7 +82,7 @@ that bash does not have.
 | `hook` | `hook add precmd\|preexec\|chpwd\|addhistory function`. `add-zsh-hook` is accepted too. |
 | `defer` | Runs a command after the first prompt is drawn, while the shell waits for a key. What is still waiting runs before the next command line and before a completion, so nothing is ever missing when it is needed. `zsh-defer` is accepted too. |
 | `eval-cached` | `eval-cached starship init bash` evaluates the output of a program and keeps it until the program changes. |
-| `completer` | `completer carapace\|bash\|files name...` says where the completions of a command come from. |
+| `completer` | `completer carapace\|bash\|files name...` says where the completions of a command come from. `completer -d program...` turns off a program that completion asks, `completer -e` turns it on again; the only one so far is `carapace`, which is on. |
 | `path` | `path prepend\|append\|remove\|dedup dir...` edits `PATH`, adding only directories that exist. |
 | `setopt`, `unsetopt`, `cd -N` | zsh's option names for directories, the history and completion (`autocd`, `autopushd`, `hist_verify`, `share_history`, `always_to_end`, ...) and its way through the directory stack. An option the shell cannot follow is refused, not ignored. |
 | `history import --zsh file` | Reads a zsh history file, with its times and its encoding of non-ASCII text. |

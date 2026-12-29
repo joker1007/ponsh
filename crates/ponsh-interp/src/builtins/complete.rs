@@ -1,10 +1,11 @@
 //! The builtins of programmable completion: `complete`, `compgen`, `compopt`, and
-//! `completer`, which says where the words for a command come from.
+//! `completer`, which says where the words for a command come from and which programs
+//! are asked for them.
 
 use std::fmt::Write as _;
 
 use super::{print, usage};
-use crate::complete::{Action, Behavior, Source, Spec};
+use crate::complete::{Action, Behavior, Engine, Source, Spec};
 use crate::escape;
 use crate::shell::{Exec, Shell};
 use crate::util::{Bytes, is_name, lossy};
@@ -302,10 +303,23 @@ pub(super) fn compopt(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     Ok(status)
 }
 
+/// `completer [carapace | bash | files] name ...` says where the words for the commands
+/// `name` come from, and `completer -r name ...` takes that back. `completer -d program ...`
+/// turns off a program that completion asks for words, and `completer -e program ...`
+/// turns it on again. Without arguments, what was said is listed as the commands that
+/// say it.
 pub(super) fn completer(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     match &args[1..] {
         [] => {
             let mut text = String::new();
+            for engine in Engine::ALL {
+                let flag = if shell.completes_with(engine) {
+                    "-e"
+                } else {
+                    "-d"
+                };
+                let _ = writeln!(text, "completer {flag} {}", engine.name());
+            }
             for (name, source) in &shell.completions.sources {
                 let _ = writeln!(text, "completer {} {name}", source.name());
             }
@@ -314,6 +328,25 @@ pub(super) fn completer(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         [flag, names @ ..] if flag == b"-r" => {
             for name in names {
                 shell.completions.sources.remove(&*lossy(name));
+            }
+            Ok(0)
+        }
+        [flag, names @ ..] if flag == b"-e" || flag == b"-d" => {
+            let mut engines = Vec::with_capacity(names.len());
+            for name in names {
+                let Some(engine) = Engine::named(name) else {
+                    return usage(shell, args, "the program is carapace");
+                };
+                engines.push(engine);
+            }
+            let disabled = &mut shell.completions.disabled;
+            disabled.retain(|engine| !engines.contains(engine));
+            if flag == b"-d" {
+                for engine in engines {
+                    if !disabled.contains(&engine) {
+                        disabled.push(engine);
+                    }
+                }
             }
             Ok(0)
         }

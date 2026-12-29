@@ -20,6 +20,6 @@ mod test;
 mod util;
 mod vars;
 
-pub use complete::{Behavior, Origin, Programmed, Source};
+pub use complete::{Behavior, Engine, Origin, Programmed, Source};
 pub use interactive::{CommandSearch, CommandWord};
 pub use shell::Shell;

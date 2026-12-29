@@ -1139,6 +1139,7 @@ const TAB: &str = "\t";
 
 /// A stand-in for carapace that knows the command `mytool` and nothing else.
 const CARAPACE: &str = r#"#!/bin/sh
+echo "$*" >> "$HOME/.started"
 if [ "$1" = --list ]; then
     echo "mytool a tool for the tests"
     exit 0
@@ -1465,6 +1466,40 @@ fn tab_asks_carapace_for_the_commands_it_knows() {
     terminal.expect(PROMPT);
     terminal.run("mytool bui\t", "got build");
     terminal.run("completer", "completer carapace mytool");
+}
+
+#[test]
+fn carapace_can_be_turned_off_and_on_again() {
+    let (home, tools) = (home(), home());
+    let mut terminal = completing(home.path(), tools.path());
+    terminal.send("mytool() { echo \"got $*\"; }; touch buildfile\r");
+    terminal.expect(PROMPT);
+    terminal.run("completer | head -n 1", "completer -e carapace");
+    // Turned off, it is not run at all, not even to list what it knows, and the next
+    // source has the word.
+    terminal.send("completer -d carapace\r");
+    terminal.expect(PROMPT);
+    terminal.run("mytool bui\t", "got buildfile");
+    terminal.send("complete -W 'mine' mytool\r");
+    terminal.expect(PROMPT);
+    terminal.run("mytool mi\t", "got mine");
+    // Nor for a command that was said to be its own, which is completed as if that had
+    // not been said.
+    terminal.send("completer carapace mytool\r");
+    terminal.expect(PROMPT);
+    terminal.run("mytool mi\t", "got mine");
+    terminal.run(
+        "test -e ~/.started || echo nobody was asked",
+        "nobody was asked",
+    );
+    terminal.run("completer | head -n 1", "completer -d carapace");
+    terminal.send("completer -e carapace\r");
+    terminal.expect(PROMPT);
+    terminal.send("mytool bun\t");
+    terminal.expect("bundle");
+    terminal.run("", "got bundle");
+    // A program that there is no way of asking is refused.
+    terminal.run("completer -d nosuch; echo $?", "2");
 }
 
 #[test]

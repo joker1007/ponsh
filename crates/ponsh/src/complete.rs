@@ -1,6 +1,6 @@
 //! What the Tab key makes of the word before the cursor. The words come from the shell
-//! itself for what it knows best, from the program carapace, from what `complete` has
-//! set up as in bash, and at last from the names of files.
+//! itself for what it knows best, from the program carapace unless it is turned off, from
+//! what `complete` has set up as in bash, and at last from the names of files.
 
 use std::collections::HashSet;
 use std::io;
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use ponsh_complete::colors::{FileKind, LsColors};
 use ponsh_complete::parse::{self, Role};
 use ponsh_complete::{Candidate, Completion, End, Quoting, carapace, matcher};
-use ponsh_interp::{CommandWord, Origin, Shell, Source};
+use ponsh_interp::{CommandWord, Engine, Origin, Shell, Source};
 use ponsh_line::Asked;
 
 /// How long carapace is waited for, in milliseconds, unless `PONSH_COMPLETE_WAIT` says
@@ -452,6 +452,9 @@ impl Completer {
         current: &str,
         start: usize,
     ) -> Option<Completion> {
+        if !shell.completes_with(Engine::Carapace) {
+            return None;
+        }
         let name = words[0].rsplit('/').next().unwrap_or(&words[0]);
         // With bridges set up, carapace can ask the completions of other shells for
         // commands it has no words of its own for.
@@ -602,7 +605,12 @@ impl Completer {
         }
         let word = Typed::of(line);
         let origin = shell.completion_origin(name);
-        let sources: &[From] = match (shell.completion_source(name), origin) {
+        // A command that was given to a program that is turned off is completed as if it
+        // had not been.
+        let said = shell
+            .completion_source(name)
+            .filter(|&source| source != Source::Carapace || shell.completes_with(Engine::Carapace));
+        let sources: &[From] = match (said, origin) {
             // Only the shell can look into a variable.
             _ if word.referred(shell).is_some() => &[From::Shell, From::Files],
             (Some(Source::Carapace), _) => &[From::Carapace, From::Files],

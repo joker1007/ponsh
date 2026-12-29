@@ -278,6 +278,7 @@ M4 の時点では未対応で、あとから入れたもの。
   5. bash-completion などのパッケージが登録した bash の補完 (`complete -D` のローダーを含む)
   6. ファイル名
 - **carapace は外部プロセスとして呼ぶ** (`carapace 名前 export 名前 引数... 現在の語`)。答えは JSON で、説明、タグ、色、「後ろに空白を入れない文字」を使う。`carapace --list` の結果は 1 回だけ取って覚える。新しい carapace は一覧を JSON のオブジェクトで、古いものは 1 行 1 コマンドで出すので、どちらも読む。`PONSH_COMPLETE_WAIT` ミリ秒 (既定 3000) で打ち切る。
+- **外部の completer は個別に対応し、設定で切り替える** (2026-12-29)。補完が語を尋ねる外部プログラムは `Engine` (`ponsh-interp/src/complete.rs`) に 1 つずつ名前を持ち、いまは `carapace` だけ。`completer -d carapace` で無効、`completer -e carapace` で有効に戻す (既定は有効)。引数なしの `completer` は状態を `completer -e carapace` の形で先頭に出す。無効のあいだは `carapace --list` も含めて一切起動せず、`completer carapace 名前` で carapace に任せたコマンドは、その指定が無いものとして補完する (bash の補完があればそれを使う)。「外部 completer」という汎用のプロトコル (プログラム名を変数で差し替える形) も試作したが、やめた: 一覧の取り方 (`--list`)、引数の並び、答えの形式はプログラムごとに違い、それを設定で表すとコードが抽象的になるわりに、一覧のキャッシュのような個別の最適化が置きにくい。別の completer (argc-completions など) が要るときは、`Engine` に足して専用の呼び方を書く。carapace が入っていない環境では、最初の起動の失敗で「知っているコマンドはない」と覚え、以後は試さない (`CARAPACE_BRIDGES` を設定しているときは、補完のたびに起動を試みる)。
 - **bash のプログラマブル補完** (`ponsh-interp/src/complete.rs`、`builtins/complete.rs`)。`complete`、`compgen`、`compopt` を bash と同じオプションで実装した。`COMP_WORDS` `COMP_CWORD` `COMP_LINE` `COMP_POINT` `COMP_TYPE` `COMP_KEY` `COMP_WORDBREAKS` `COMPREPLY` を渡す。語の分け方は bash の実機で確かめた規則に合わせた (`--opt=val` は `--opt` `=` `val` の 3 語、引用と `$(...)` は切らない)。関数が 124 を返したらスペックを引き直してやり直す (最大 8 回)。補完関数の実行中の Ctrl-C は補完だけを止める。
 - **bash-completion を無改造で動かすために直した bash 互換の穴**。補完の関数群は bash の細かい挙動に強く依存していた。
   - 呼び出し元のローカル変数を `unset` すると、その外側の変数が見えるようになる (bash-completion の `_comp_upvars` が、呼び出し元の変数に値を返すのに使う)。自分のローカル変数を `unset` したときは、未設定のローカルとして残る
@@ -830,3 +831,4 @@ PGO の効き方。
 2026-12-29 に決定。
 
 - ライセンスは、全体を MIT、`ponsh-bashfmt` だけを GPL-3.0-or-later とする。既定のビルドはこのクレートを含むので、配るバイナリは GPL-3.0-or-later になる。feature `bash-format` を外したビルド (`make release-mit`) は MIT だけになる。経緯は 5 章の「ライセンス」。
+
