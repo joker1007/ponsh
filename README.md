@@ -190,9 +190,10 @@ defer source /usr/share/bash-completion/bash_completion
 ## Manual
 
 The manual is written in Markdown, in [docs/man](docs/man), and made into manual pages with
-[pandoc](https://pandoc.org/). `make install` installs them under
-`~/.local/share/man` if pandoc is there; `make install-man` installs them alone, and
-`make man` only makes them, in `target/man`.
+[pandoc](https://pandoc.org/) by `make man`. The pages it makes are kept in [man](man), so
+`make install` needs no pandoc to install them under `~/.local/share/man`;
+`make install-man` installs them alone. After a change in docs/man, run `make man` and
+commit both.
 
 | | |
 |---|---|
@@ -240,6 +241,7 @@ spec/                  cases checked against bash
 bench/                 benchmark scripts and results
 docs/design.md         the design and its history (Japanese)
 docs/man/              the manual, in Markdown
+man/                   the manual pages made of it
 ```
 
 ## License
