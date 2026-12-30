@@ -311,13 +311,19 @@ pub(crate) fn is_declaration(name: &[u8]) -> bool {
     )
 }
 
+/// Whether `name` is a builtin whose arguments may be assignments, and `enable -n` did not
+/// turn it off.
+pub(crate) fn declares(shell: &Shell, name: &[u8]) -> bool {
+    is_declaration(name) && !shell.disabled_builtins.contains(name)
+}
+
 /// How many words come before the name of a declaration builtin in `args`: `command` and
 /// `builtin` with their options, or none. `None` if `args` is another command.
 pub(crate) fn words_before_declaration(shell: &Shell, args: &[Bytes]) -> Option<usize> {
     let mut before = 0;
     loop {
         let name = args.get(before)?.as_slice();
-        if is_declaration(name) {
+        if declares(shell, name) {
             return Some(before);
         }
         let is_command = name == b"command";
@@ -1419,7 +1425,7 @@ fn every_kind(shell: &Shell, name: &[u8]) -> Vec<Kind> {
     if shell.functions.contains_key(name) {
         kinds.push(Kind::Function);
     }
-    if enabled(shell, name).is_some() || is_declaration(name) {
+    if enabled(shell, name).is_some() || declares(shell, name) {
         kinds.push(Kind::Builtin);
     }
     kinds.extend(shell.programs_named(name).into_iter().map(Kind::File));
@@ -1447,7 +1453,7 @@ fn classify_without_files(shell: &Shell, name: &[u8]) -> Option<Kind> {
     if shell.functions.contains_key(name) {
         return Some(Kind::Function);
     }
-    if enabled(shell, name).is_some() || is_declaration(name) {
+    if enabled(shell, name).is_some() || declares(shell, name) {
         return Some(Kind::Builtin);
     }
     None
@@ -1679,10 +1685,10 @@ fn builtin(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let Some(name) = words.first() else {
         return Ok(0);
     };
-    if is_declaration(name) {
+    if declares(shell, name) {
         return declare(shell, words, Vec::new(), &mut Hidden::new());
     }
-    if let Some(builtin) = find(name) {
+    if let Some(builtin) = enabled(shell, name) {
         builtin(shell, words)
     } else {
         shell.report(format_args!(
@@ -2645,7 +2651,7 @@ impl Shell {
     /// Runs the command `args` without looking for a function of that name: a builtin, or a
     /// program.
     pub(crate) fn run_argv(&mut self, args: &[Bytes]) -> Exec {
-        if is_declaration(&args[0]) {
+        if declares(self, &args[0]) {
             self.status = declare(self, args, Vec::new(), &mut Hidden::new())?;
             return Ok(());
         }

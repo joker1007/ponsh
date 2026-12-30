@@ -15,9 +15,9 @@ use ponsh_pattern::Pattern;
 use ponsh_syntax::ast::{
     AndOr, AndOrList, Arg, AssignValue, Assignment, CaseTerminator, Command, CommandKind, Coproc,
     ForCommand, ListItem, Pipe, Pipeline, ProcessDirection, Redirect, RedirectFd, RedirectOp,
-    RedirectTarget, SimpleCommand, TimeFormat, Word, WordPartKind,
+    RedirectTarget, SimpleCommand, TimeFormat, Word, WordPart, WordPartKind,
 };
-use ponsh_syntax::{ParseOptions, Script};
+use ponsh_syntax::{ParseOptions, Script, Span};
 use ponsh_sys::{Fd, Fork, Strings, Who};
 
 use crate::builtins;
@@ -1726,6 +1726,45 @@ impl Shell {
         Some(expansion)
     }
 
+    /// Adds what `assignment` expands to where the parser took it for the argument of a
+    /// declaration builtin, but the name in `args` stands for a function or, after
+    /// `enable -n`, for a program.
+    fn expand_undeclared(
+        &mut self,
+        chunk: &Chunk,
+        assignment: &Assignment,
+        args: &mut Vec<Bytes>,
+    ) -> Exec {
+        let AssignValue::Scalar(value) = &assignment.value else {
+            // As in bash, of an array only the name is left.
+            args.push(assignment.name.bytes(&chunk.source).to_vec());
+            return Ok(());
+        };
+        let target = Span {
+            start: assignment.span.start,
+            end: value.span.start,
+        };
+        if !self.disabled_builtins.contains(&args[0]) {
+            // The value is not split for a function that hides the builtin.
+            let mut word = target.bytes(&chunk.source).to_vec();
+            word.extend(self.expand_assignment(chunk, value)?);
+            args.push(word);
+            return Ok(());
+        }
+        // An ordinary word: what is before the value is plain text of it.
+        let target = WordPart {
+            span: target,
+            kind: WordPartKind::Literal,
+        };
+        let word = Word {
+            span: assignment.span,
+            parts: std::iter::once(target)
+                .chain(value.parts.iter().cloned())
+                .collect(),
+        };
+        self.expand_word_into(chunk, &word, args)
+    }
+
     fn run_simple_inner(
         &mut self,
         chunk: &Chunk,
@@ -1738,10 +1777,16 @@ impl Shell {
         for arg in &simple.args {
             match arg {
                 Arg::Word(word) => self.expand_word_into(chunk, word, &mut args)?,
-                Arg::Assignment(assignment) => {
+                Arg::Assignment(assignment)
+                    if !self.functions.contains_key(&args[0])
+                        && builtins::declares(self, &args[0]) =>
+                {
                     let assign = self.eval_assignment(chunk, assignment)?;
                     declared.push((args.len(), assign));
                     args.push(chunk.source[assignment.span.range()].to_vec());
+                }
+                Arg::Assignment(assignment) => {
+                    self.expand_undeclared(chunk, assignment, &mut args)?;
                 }
             }
         }

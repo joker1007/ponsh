@@ -325,7 +325,7 @@ impl Shell {
     /// Whether `name` is nothing that the shell runs itself.
     fn is_program_name(&self, name: &[u8]) -> bool {
         !self.functions.contains_key(name)
-            && !builtins::is_declaration(name)
+            && !builtins::declares(self, name)
             && builtins::enabled(self, name).is_none()
     }
 
