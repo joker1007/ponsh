@@ -219,7 +219,8 @@ impl Vars {
 
     /// Makes the variable `name`, which an assignment in front of the command put there, local
     /// to the innermost scope. Leaving the scope brings back `outer`, which it hid. As in bash,
-    /// the local is exported, and has no other attribute of what it hides.
+    /// the local is exported, and has no other attribute of what it hides. A variable that is
+    /// already local stays as it is, with its attributes.
     pub(crate) fn adopt_local(&mut self, name: String, outer: Option<Var>) {
         if self.is_local(&name) {
             return;
