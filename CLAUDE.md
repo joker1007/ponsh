@@ -1,0 +1,83 @@
+# ponsh の開発
+
+zsh で使っていた機能と補完の水準を保ったまま、zsh より桁違いに速い対話シェルを Rust で作る。言語は bash 互換 (POSIX を含む)。
+
+- 設計とその理由: `docs/design.md`
+- 残っている作業と提案: [GitHub の issue](https://github.com/joker1007/ponsh/issues)
+- 使い方: `README.md` と `docs/man/`
+
+作者とのやり取り、issue、`docs/design.md` は日本語。コード、コード内のコメント、コミット、PR、README、man ページは平易な英語。
+
+## 進め方
+
+1. **`main` に直接 push しない**。最新の `origin/main` からブランチを切り、PR にする。マージは作者が行う。
+2. 失敗するテストを先に書いてから直す。
+3. `make check` を通し、下の「変更の種類ごとの確認」をする。
+4. `/rust-review` スキルで、実装した本人とは別のエージェントにレビューさせ、指摘を直す。書くときは `rust-best-practices` スキルに従う。スキルは `skills-lock.json` で管理し、リポジトリには置いていない。
+5. Conventional Commits でコミットする (`fix: ...`、`feat(complete): ...`。件名は英語の小文字始まり)。
+6. PR の CI (`check`、`lean`、`tools`) を確かめる。ruleset の必須は `check` と `lean`。
+
+- 独立した作業は worktree を分けて並列に進める。Herdr の中 (`HERDR_ENV=1`) では `git worktree add` でなく `herdr worktree create --workspace <id> --branch <名前> --base origin/main --no-focus` で作る。worktree を消すのは、作者の承認を得てから。
+- 作者は rebase でマージすることが多い。PR のブランチは merge commit でなく rebase で更新し、`--force-with-lease` で push する。
+
+### issue の使い方
+
+- 残した作業、見つけた不具合、提案は、`docs/design.md` や会話の中に残さず issue にする。書く前に同じものがないか探す。
+- bash との違いは、再現するスクリプトと、bash と ponsh それぞれの結果を書く。
+- 直す PR の本文に `Closes #番号` と書く。一部だけ直したときは、issue の本文から直した分を消す。
+- ラベル: `bash-compat` (bash との違い)、`performance`、`interactive` (行エディタ、補完、プロンプト、履歴)、`testing`、`needs-decision` (やるかどうかが決まっていない)。
+- リポジトリは公開されている。個人の設定、パス、履歴、鍵を issue や PR に書かない。
+
+### docs/design.md の書き方
+
+いまの設計と理由だけを書く。経過、「修正済み」の記録、残作業は書かない (git の履歴と issue にある)。設計を変える PR で一緒に直す。計画だけで実装していないものを、あるように書かない。
+
+## コマンド
+
+`make help` で全部出る。
+
+| | |
+|---|---|
+| `make check` | 変更が通すべきもの (fmt、clippy、テスト、doc、man、spec) |
+| `make spec-bash` | 同じ spec を bash で流す。spec を足したら必ず通す |
+| `make fuzz-diff FUZZ_TIME=秒 JOBS=並列 [SEED=番号]` | 作ったスクリプトを bash と比べる。違いが見つかると失敗で終わる |
+| `make fuzz FUZZ_TIME=秒` | 構文解析器のファジング |
+| `make spec-tools` / `make spec-completion` | 外部ツールの初期化 / bash-completion のテスト (取得にネットワークが要る) |
+| `make lean` | 証明の検査。モデルがないと、照合のテストは何も比べずに通る |
+| `make bench LABEL=名前` / `make bench-summary LABEL=名前` | 計測 / 表示 |
+| `make man` | `docs/man/*.md` から `man/*.1` を作る |
+
+## 変更の種類ごとの確認
+
+- **言語やビルトイン**: `spec/bash/` に話題ごとのファイルでケースを足し、ponsh と bash の両方で通す。行番号や行の切り方に依存するものは `line-sensitive.test.sh` に置く。`spec/differ/known.txt` の項目を直したら、そこから消す。
+- **オプション、ビルトイン、ウィジェットの追加**: `docs/man/*.md` を直して `make man` し、両方コミットする (書き忘れるとテストが落ちる)。
+- **速い経路 (fork の省略など)**: `crates/ponsh/tests/processes.rs` にプロセスの数のテストを足す。出力だけでは、経路が使われなくなったことに気づけない。
+- **性能に関わる場所**: 変更の前後を測る。時間は 1 割ほど揺れるので、退行は命令数で見る。機能を使わないスクリプトの費用を増やさない。
+- **シグナルや待ち合わせ**: 1 回動いただけでは足りない。シグナルの時機をランダムにして数百回以上流す。`fork` した子に状態 (トラップ、保留中のシグナル、fd) が残らないかも見る。
+- **pty のテスト**: CI は遅い。決まった時間だけ待つのでなく、画面に現れるはずのものを待ってから次のキーを送る (補完は `Terminal::complete`)。
+- **マージの衝突を直したあと**: 自動で解決されたものも `cargo fmt --check` とビルドで確かめる。
+
+## コードの約束
+
+- `unsafe` は `ponsh-sys` だけに置き、`// SAFETY:` を付ける。
+- 仕事をするスレッドを増やさない。fork した子でデッドロックするため。tokio も使わない。
+- 依存を足す前に、得られるものを測る。
+- 公開する関数に `bool` の引数を作らない (enum か、別の関数にする)。
+- 値とスクリプトはバイト列。UTF-8 と決めつけない。
+
+## ライセンス
+
+- 全体は MIT、`crates/ponsh-bashfmt` だけ GPL-3.0-or-later。
+- MIT の側を書くときに bash のソースを読まない。動作の観察だけを頼りにする。レビューや調査を別のエージェントに頼むときも、そう伝える。
+- bash と zsh のマニュアルの文章を写さない。man ページは実装から書き起こす。
+
+## 安全のための注意
+
+- **対話シェルを手で動かすときは、本物のホームを使わない**。`-i`、`-l`、`history`、`fc` は、作者の本物の履歴 (`~/.local/share/ponsh/history`) と設定に触れる。必ず次の形で動かし、別のエージェントに頼むときもこの決まりを伝える。
+  ```sh
+  env -i PATH=/usr/bin:/bin HOME=<一時ディレクトリ> PONSH_HISTFILE=<一時ファイル> TERM=xterm <ponsh>
+  ```
+- `~/.config/ponsh/local/` と `~/.zshrc` などの個人の設定には秘密が入っている。値を表示したり、コミットしたりしない。
+- 終わらないスクリプトを作りやすいので、外部コマンドと試験には必ず `timeout` を付ける。
+- 止めてよいプロセスは、自分が起動したものだけ。作者はこのシェルをログイン中に使っているので、名前でまとめて止めない (`pkill ponsh` など)。`kill 0` や `kill -1` の試験は、別のセッションの中で行う。
+- 一時ファイルは終わったら消す。

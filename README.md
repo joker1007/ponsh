@@ -103,7 +103,7 @@ rewrite when you come from zsh.
 ## Performance
 
 Measured on the author's machine against bash 5.3, zsh 5.9 and dash. The scripts are in
-`bench/scripts/`, and what was measured how in `docs/design.md`. Times are milliseconds;
+`bench/scripts/`, and how they are taken is in `docs/design.md`. Times are milliseconds;
 `make bench` takes them on yours.
 
 | Workload | ponsh | ponsh (PGO) | bash | zsh | dash |
@@ -227,6 +227,9 @@ commit both.
 | `make bench-interactive` | Times prompts, keys and completion through a pseudoterminal, on a copy of your history. |
 | `make bench-summary LABEL=name` | Prints kept results as tables. |
 
+What is left to do, and what has been proposed, is in the
+[issues](https://github.com/joker1007/ponsh/issues).
+
 ## Layout
 
 ```
@@ -245,7 +248,8 @@ crates/ponsh-testkit   pty harness, spec runner, benchmark driver
 formal/                Lean 4 model and proofs
 spec/                  cases checked against bash
 bench/                 benchmark scripts and results
-docs/design.md         the design and its history (Japanese)
+docs/design.md         the design and the reasons for it (Japanese)
+CLAUDE.md              how to work on ponsh, for people and agents (Japanese)
 docs/man/              the manual, in Markdown
 man/                   the manual pages made of it
 ```

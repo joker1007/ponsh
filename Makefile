@@ -1,7 +1,7 @@
 # Builds, checks and measures ponsh. `make help` lists what there is.
 #
 # The build of `make pgo` runs the loops of the interpreter a quarter to two fifths faster
-# (docs/design.md, 10.7). It needs llvm-profdata: rustup component add llvm-tools
+# (docs/design.md, 12). It needs llvm-profdata: rustup component add llvm-tools
 
 PREFIX ?= $(HOME)/.local
 # The name the results of a benchmark are kept under, in bench/results/.
