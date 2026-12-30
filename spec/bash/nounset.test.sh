@@ -131,3 +131,36 @@ done | uniq -c | sed 's/^ *//'
 127
 1
 ## END
+
+#### the attributes of an array without an element 0
+set -u
+declare -A m=([k]=v); a=([3]=1); declare -n r=m
+echo "${m@a} ${a@a} ${r@a}"
+[[ ${m@a} == *A* ]] && echo associative
+for x in 'a=(); echo ${a@a}' 'declare -A m=(); echo ${m@a}'; do ( eval "$x" ) 2> /dev/null; echo $?; done
+## STDOUT:
+A a A
+associative
+1
+1
+## END
+
+#### the length of an element that the arrays of the shell do not have
+set -u
+true; echo "${#PIPESTATUS[5]}"
+f() { echo "${#FUNCNAME[5]}"; }; f
+## STDOUT:
+0
+0
+## END
+
+#### export and readonly refuse an element, and do not evaluate its subscript
+set -u
+export "a[x]=1"; echo $?
+readonly a[1]=2 b=3; echo $?
+echo "${a-unset} $b"
+## STDOUT:
+1
+1
+unset 3
+## END
