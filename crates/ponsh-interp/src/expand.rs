@@ -774,7 +774,7 @@ impl Shell {
             || is_name(name.as_bytes())
             || !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit());
         if !valid {
-            return self.fail(format_args!("{text}: invalid variable name"));
+            return self.fail_indirect(format_args!("{text}: invalid variable name"));
         }
         match subscript {
             None => self.base_value(cx, name, None),
@@ -785,6 +785,18 @@ impl Shell {
                 Err(error) => self.fail_for(&error),
             },
         }
+    }
+
+    /// Reports that `${!name}` leads to no parameter. Unlike for other mistakes in
+    /// expansions, `set -e` then ends the shell, even where the status is tested.
+    fn fail_indirect<T>(&mut self, message: std::fmt::Arguments<'_>) -> Exec<T> {
+        self.report(message);
+        self.status = 1;
+        Err(if self.options.errexit {
+            Flow::Exit
+        } else {
+            Flow::Abort
+        })
     }
 
     fn param_value(&mut self, cx: Cx, param: &Param, name: &str) -> Exec<Val> {
@@ -817,7 +829,7 @@ impl Shell {
                     }
                     _ => name.to_owned(),
                 };
-                self.fail(format_args!("{subject}: invalid indirect expansion"))
+                self.fail_indirect(format_args!("{subject}: invalid indirect expansion"))
             }
             _ => Ok(Val::Scalar(None)),
         }

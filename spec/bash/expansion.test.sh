@@ -345,3 +345,18 @@ $'a\tb' $'b' a$  '$' '$'a'$'
 'q' A \' A '$'\x41''
 $'\x41' $'\x41' $'\x41'
 ## END
+
+#### a failed indirect expansion ends the shell under set -e
+trap 'echo "trap $?"' EXIT
+set -e
+echo ${!nope} || echo or
+echo no
+## status: 1
+## stdout: trap 1
+
+#### a name that is none ends the shell under set -e too
+x=1a; set -e
+if echo ${!x}; then :; fi
+echo no
+## status: 1
+## stdout:
