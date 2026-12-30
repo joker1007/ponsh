@@ -17,7 +17,7 @@ JOBS ?= 1
 spec = target/release/ponsh-spec
 
 .PHONY: help release release-mit pgo install install-pgo \
-	install-man man man-check check fmt lint test spec spec-bash spec-completion spec-tools doc lean fuzz fuzz-diff \
+	install-man man man-check check fmt lint test spec spec-bash spec-completion spec-tools doc lean fuzz fuzz-diff fuzz-keys \
 	bench bench-scripts bench-syscalls bench-interactive bench-summary \
 	bench-compare fail-calls
 
@@ -125,6 +125,11 @@ fuzz: ## feeds the parser made-up scripts for FUZZ_TIME seconds in JOBS processe
 fuzz-diff: release ## runs made-up scripts in bash and in ponsh for FUZZ_TIME seconds, JOBS at a time
 	cargo run --quiet --release --package ponsh-testkit --bin ponsh-differ -- \
 		--shell $(CURDIR)/target/release/ponsh --known spec/differ/known.txt \
+		--seconds $(FUZZ_TIME) --jobs $(JOBS) $(if $(SEED),--seed $(SEED))
+
+fuzz-keys: release ## types made-up sessions at ponsh in terminals for FUZZ_TIME seconds, JOBS at a time
+	cargo run --quiet --release --package ponsh-testkit --bin ponsh-typist -- \
+		--shell "$(CURDIR)/target/release/ponsh --norc -i" \
 		--seconds $(FUZZ_TIME) --jobs $(JOBS) $(if $(SEED),--seed $(SEED))
 
 # Set BENCH_SHELLS=all to measure zsh, bash and dash as well.

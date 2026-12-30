@@ -30,13 +30,13 @@ impl Random {
     }
 
     /// A number below `end`, which must not be zero.
-    fn below(&mut self, end: usize) -> usize {
+    pub(crate) fn below(&mut self, end: usize) -> usize {
         let end = u64::try_from(end).expect("a length fits in 64 bits");
         usize::try_from(self.next() % end).expect("it is below a length")
     }
 
-    fn pick(&mut self, texts: &[&'static str]) -> &'static str {
-        texts[self.below(texts.len())]
+    pub(crate) fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len())]
     }
 }
 

@@ -12,7 +12,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
 use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
-use rustix::termios::{Winsize, tcsetwinsize};
+use rustix::termios::{Termios, Winsize, tcgetattr, tcgetpgrp, tcsetwinsize};
 
 /// The terminal size given to the program.
 const WINDOW: Winsize = Winsize {
@@ -107,6 +107,45 @@ impl PtySession {
     #[must_use]
     pub fn last_output_at(&self) -> Option<Instant> {
         self.last_output_at
+    }
+
+    /// The process that was started, which leads its session and its first process group.
+    #[must_use]
+    pub fn pid(&self) -> Pid {
+        Pid::from_child(&self.child)
+    }
+
+    /// The process group that has the terminal.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no group has it, as after the program has exited.
+    pub fn foreground(&self) -> io::Result<Pid> {
+        Ok(tcgetpgrp(&self.master)?)
+    }
+
+    /// The modes of the terminal, as the program has set them.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the terminal is gone.
+    pub fn modes(&self) -> io::Result<Termios> {
+        // Asked on this side, Linux tells of the side of the program.
+        Ok(tcgetattr(&self.master)?)
+    }
+
+    /// Changes the size of the terminal, of which the program is told by a signal.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the terminal is gone.
+    pub fn resize(&self, rows: u16, columns: u16) -> io::Result<()> {
+        let window = Winsize {
+            ws_row: rows,
+            ws_col: columns,
+            ..WINDOW
+        };
+        Ok(tcsetwinsize(&self.master, window)?)
     }
 
     /// Sends `bytes` to the program as if they were typed.
