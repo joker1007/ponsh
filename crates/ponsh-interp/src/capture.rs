@@ -16,7 +16,7 @@ use ponsh_syntax::ast::{
 use ponsh_sys::{Fd, Strings};
 
 use crate::builtins;
-use crate::exec::read_to_end;
+use crate::exec::{read_stored_to_end, read_to_end};
 use crate::jobs::Launch;
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Chunk, Exec, Flow, Function, Shell};
@@ -222,6 +222,8 @@ impl Shell {
             kept,
             identity: Capturing {
                 file,
+                own: self.own_capturing().map_or(kept, |outer| outer.own),
+                process: ponsh_sys::pid(),
                 device,
                 inode,
             },
@@ -239,11 +241,34 @@ impl Shell {
         }
         let file = self.own_fds.now(capture.file);
         let output = match ponsh_sys::rewind(file) {
-            Ok(()) => read_to_end(file),
+            Ok(()) => read_stored_to_end(file),
             Err(_) => Bytes::new(),
         };
         self.own_fds.close(capture.file);
+        // The output was not read then, and no command is to run without it.
+        self.end_if_told();
         output
+    }
+
+    /// Makes standard output what it was before the substitutions that run in the shell
+    /// itself, for a shell that ends within them.
+    pub(crate) fn leave_captures(&mut self) {
+        self.captured.replace(None);
+        if let Some(capturing) = self.own_capturing() {
+            self.capturing = None;
+            match capturing.own {
+                Some(own) => {
+                    let _ = ponsh_sys::dup2(self.own_fds.now(own), ponsh_sys::STDOUT);
+                }
+                None => ponsh_sys::close(ponsh_sys::STDOUT),
+            }
+        }
+    }
+
+    /// What standard output is in the place of, if this very process made it so.
+    fn own_capturing(&self) -> Option<Capturing> {
+        self.capturing
+            .filter(|capturing| capturing.process == ponsh_sys::pid())
     }
 
     /// A descriptor for the file that a function writes to in the place of standard
@@ -427,6 +452,7 @@ impl Shell {
         let output = match started {
             Ok(Started::Program) => {
                 let output = read_to_end(read);
+                self.end_if_told();
                 let statuses = self.wait_launch(launch, String::new);
                 statuses.map(|statuses| {
                     self.status = statuses.last().copied().unwrap_or(0);
@@ -461,6 +487,12 @@ struct Capture {
 pub(crate) struct Capturing {
     /// The name the shell keeps the file under.
     file: Fd,
+    /// The name it keeps its own standard output under, if that was open: the one from before
+    /// the outermost of the functions that run this way.
+    own: Option<Fd>,
+    /// The process that runs the function. A subshell of it is a process of its own, and
+    /// writes to the file as its standard output until it ends.
+    process: ponsh_sys::Pid,
     device: u64,
     inode: u64,
 }

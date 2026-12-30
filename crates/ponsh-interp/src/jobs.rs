@@ -489,8 +489,12 @@ impl Shell {
         Ok(pid)
     }
 
-    /// Makes a fresh copy of an interactive shell take signals the way a program does.
+    /// Makes a fresh copy of the shell take signals the way a program does.
     fn forked(&mut self, group: Group) {
+        // The `EXIT` trap is not for a copy, which dies of what came before it got here.
+        if let Some(signal) = self.release_ending_signals() {
+            ponsh_sys::die_of(signal);
+        }
         if !self.interactive {
             return;
         }
@@ -682,10 +686,45 @@ impl Shell {
         command: impl FnOnce() -> String,
     ) -> Exec<Vec<i32>> {
         if launch.group().is_none() {
-            let pids = launch.pids.into_iter();
-            return Ok(pids.map(wait_for).collect());
+            return Ok(self.wait_foreground(launch.pids));
         }
         self.foreground(Job::new(launch.group(), &launch.pids, command()))
+    }
+
+    /// Waits for `pids`, which run in the foreground in the group of the shell, and returns the
+    /// exit status of each.
+    pub(crate) fn wait_foreground(&mut self, pids: impl IntoIterator<Item = Pid>) -> Vec<i32> {
+        let mut interrupted = false;
+        let statuses = pids
+            .into_iter()
+            .map(|pid| {
+                let status = self.wait_process(pid);
+                interrupted |= status == WaitStatus::Signaled(ponsh_sys::SIGINT);
+                status.code()
+            })
+            .collect();
+        // As in bash the interrupt key is for the programs that run: one that made something
+        // else of it and went on keeps the shell from dying of it too.
+        if self.ending_armed && !interrupted && ponsh_sys::is_ending(ponsh_sys::SIGINT) {
+            ponsh_sys::forget_pending(ponsh_sys::SIGINT);
+        }
+        self.end_if_told();
+        statuses
+    }
+
+    /// Waits for the child `pid` to end. A signal that ends the shell does so at once, but for
+    /// the interrupt key, which is looked at when the child has ended.
+    pub(crate) fn wait_process(&mut self, pid: Pid) -> WaitStatus {
+        if !self.ending_armed {
+            return ponsh_sys::wait(pid).unwrap_or(WaitStatus::Exited(127));
+        }
+        loop {
+            match ponsh_sys::wait_unless_ending(pid, Some(ponsh_sys::SIGINT)) {
+                Ok(status) => return status,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => self.end_if_told(),
+                Err(_) => return WaitStatus::Exited(127),
+            }
+        }
     }
 
     /// Gives `job` the terminal and waits until it has ended or stopped. A stopped job goes
@@ -713,7 +752,7 @@ impl Shell {
                 match ponsh_sys::wait_change(Some(process.pid), Wait::Block) {
                     Ok(Some((_, status))) => process.status = settled(status),
                     Ok(None) => {}
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => self.end_if_told(),
                     Err(_) => process.status = Some(WaitStatus::Exited(127)),
                 }
             }

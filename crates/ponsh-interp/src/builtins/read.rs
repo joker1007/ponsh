@@ -114,7 +114,12 @@ impl Input {
                 return Err(ErrorKind::TimedOut.into());
             }
         }
-        let count = ponsh_sys::read_once(self.fd, &mut self.chunk[..self.step])?;
+        let chunk = &mut self.chunk[..self.step];
+        let count = if self.step == AHEAD {
+            ponsh_sys::read_stored(self.fd, chunk)?
+        } else {
+            ponsh_sys::read_once(self.fd, chunk)?
+        };
         self.ahead = 0..count;
         Ok(())
     }
@@ -389,6 +394,10 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 if let Some(typing) = &mut typing {
                     typing.release();
                 }
+                if shell.is_told_to_end() {
+                    // Nothing comes after this that would put the terminal back.
+                    typing = None;
+                }
                 shell.run_pending_traps()?;
                 if let Some(typing) = &mut typing {
                     typing.hold();
@@ -540,6 +549,7 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 
     if limit == usize::MAX && callback.is_none() {
         let input = read_to_end(fd);
+        shell.end_if_told();
         let lines = input.split_inclusive(|&byte| byte == delimiter).skip(skip);
         if origin.is_none() {
             shell.set_array(&name, lines.map(trimmed));

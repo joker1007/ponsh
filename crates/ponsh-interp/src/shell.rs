@@ -327,6 +327,8 @@ pub struct Shell {
     pub(crate) call_stack: Vec<Rc<Function>>,
     /// Whether a trap for a signal is set, so that arrived signals have to be looked for.
     pub(crate) traps_armed: bool,
+    /// Whether signals that would end the shell are caught, for the `EXIT` trap to run first.
+    pub(crate) ending_armed: bool,
     /// Where `getopts` stopped: the value of `OPTIND` and the offset in that word.
     pub(crate) getopts_state: (usize, usize),
     pub(crate) loop_depth: u32,
@@ -463,6 +465,7 @@ impl Shell {
             no_errexit: 0,
             call_stack: Vec::new(),
             traps_armed: false,
+            ending_armed: false,
             getopts_state: (1, 0),
             loop_depth: 0,
             source_depth: 0,
@@ -581,6 +584,10 @@ impl Shell {
 
     /// Writes a message to standard error, prefixed with the shell's name.
     pub(crate) fn report(&self, message: fmt::Arguments<'_>) {
+        // What a signal made fail that is about to end the shell is no error.
+        if self.is_told_to_end() {
+            return;
+        }
         let text = match &self.position {
             Some(_) => format!(
                 "{}: line {}: {message}\n",

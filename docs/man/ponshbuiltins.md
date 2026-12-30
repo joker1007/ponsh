@@ -693,6 +693,7 @@ trap -l
 
 Runs *action* when a signal comes. An empty one ignores the signal, and a dash or none
 restores what it did. Besides signals there are `EXIT`, `ERR`, `DEBUG` and `RETURN`.
+The action for `EXIT` also runs when a signal without an action ends a script.
 `-p` prints the traps and `-l` the signals.
 
 ## `true`

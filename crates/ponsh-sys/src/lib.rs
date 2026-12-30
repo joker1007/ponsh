@@ -87,14 +87,20 @@ fn check(result: c_int) -> io::Result<c_int> {
     }
 }
 
-/// Calls `call` again for as long as a signal interrupts it.
+/// Calls `call` again for as long as a signal interrupts it, unless the signal is one that
+/// is to end the process.
 fn retry(mut call: impl FnMut() -> io::Result<c_int>) -> io::Result<c_int> {
     loop {
         match call() {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if is_idly_interrupted(&error) => {}
             result => return result,
         }
     }
+}
+
+/// Whether `error` only says that a signal came for which nothing has to be given up.
+fn is_idly_interrupted(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Interrupted && ending_signal().is_none()
 }
 
 /// Creates a copy of the calling process.
@@ -563,17 +569,13 @@ pub fn open(path: &CStr, mode: OpenMode) -> io::Result<Fd> {
 ///
 /// # Errors
 ///
-/// Returns the system's error.
+/// Returns the system's error, of the kind [`io::ErrorKind::Interrupted`] only for a signal
+/// that is caught by [`catch_ending`].
 pub fn read(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
     loop {
-        // SAFETY: `buffer` is valid for writes of its whole length.
-        let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-        if let Ok(count) = usize::try_from(count) {
-            return Ok(count);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
+        match read_once(fd, buffer) {
+            Err(error) if is_idly_interrupted(&error) => {}
+            result => return result,
         }
     }
 }
@@ -582,7 +584,8 @@ pub fn read(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
 ///
 /// # Errors
 ///
-/// Returns the system's error, such as `EPIPE`.
+/// Returns the system's error, such as `EPIPE`; one of the kind
+/// [`io::ErrorKind::Interrupted`] only for a signal that is caught by [`catch_ending`].
 pub fn write_all(fd: Fd, mut bytes: &[u8]) -> io::Result<()> {
     while !bytes.is_empty() {
         // SAFETY: `bytes` is valid for reads of its whole length.
@@ -592,7 +595,7 @@ pub fn write_all(fd: Fd, mut bytes: &[u8]) -> io::Result<()> {
             continue;
         }
         let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
+        if !is_idly_interrupted(&error) {
             return Err(error);
         }
     }
@@ -1051,6 +1054,7 @@ pub fn catch_signal(signal: i32) -> io::Result<()> {
             .and_then(|index| PENDING.get(index))
         {
             flag.store(true, Ordering::Relaxed);
+            ARRIVED.store(true, Ordering::Relaxed);
         }
     }
     let handler: extern "C" fn(c_int) = record;
@@ -1065,6 +1069,84 @@ pub fn catch_signal(signal: i32) -> io::Result<()> {
         libc::sigaction(signal, &raw const action, std::ptr::null_mut())
     };
     check(installed).map(|_| ())
+}
+
+/// The signals that end a process and that [`catch_ending`] is for. Those that a fault of
+/// the process itself raises are not among them: the fault would come again and again.
+pub const ENDING_SIGNALS: [i32; 10] = [
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+    libc::SIGPIPE,
+    libc::SIGALRM,
+    libc::SIGTERM,
+    libc::SIGXCPU,
+    libc::SIGXFSZ,
+    libc::SIGVTALRM,
+];
+
+/// Whether each signal is caught by [`catch_ending`].
+static ENDING: [AtomicBool; 65] = [const { AtomicBool::new(false) }; 65];
+
+fn ending_flag(signal: i32) -> Option<&'static AtomicBool> {
+    ENDING.get(usize::try_from(signal).ok()?)
+}
+
+/// Catches `signal`, one of [`ENDING_SIGNALS`], for a process that has something to do
+/// before it dies of it: [`ending_signal`] tells that it came, and calls that wait give up
+/// with an error of the kind [`io::ErrorKind::Interrupted`].
+///
+/// # Errors
+///
+/// Returns the system's error, such as `EINVAL` for a signal that cannot be caught.
+pub fn catch_ending(signal: i32) -> io::Result<()> {
+    if let Some(flag) = ending_flag(signal) {
+        flag.store(true, Ordering::Relaxed);
+    }
+    catch_signal(signal)
+}
+
+/// Whether `signal` is caught by [`catch_ending`].
+#[must_use]
+pub fn is_ending(signal: i32) -> bool {
+    ending_flag(signal).is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Whether any signal is caught by [`catch_ending`].
+fn catches_ending() -> bool {
+    ENDING_SIGNALS.into_iter().any(is_ending)
+}
+
+/// Takes back that `signal` was caught by [`catch_ending`]. What the signal does is left as
+/// it is. Returns whether it has come.
+#[must_use]
+pub fn release_ending(signal: i32) -> bool {
+    let caught = ending_flag(signal).is_some_and(|flag| flag.swap(false, Ordering::Relaxed));
+    caught && is_pending(signal)
+}
+
+/// The signal that is caught by [`catch_ending`] and has come, if there is one.
+#[must_use]
+pub fn ending_signal() -> Option<i32> {
+    ending_signal_except(None)
+}
+
+fn ending_signal_except(skipped: Option<i32>) -> Option<i32> {
+    if !ARRIVED.load(Ordering::Relaxed) {
+        return None;
+    }
+    ENDING_SIGNALS
+        .into_iter()
+        .find(|&signal| Some(signal) != skipped && is_ending(signal) && is_pending(signal))
+}
+
+/// Ends the process by `signal`, as if it had never been caught.
+pub fn die_of(signal: i32) -> ! {
+    let _ = set_disposition(signal, Disposition::Default);
+    let _ = kill(pid(), signal);
+    // Only a signal that ends no process gets here.
+    exit(128 + signal)
 }
 
 /// The signals a thread has blocked.
@@ -1236,6 +1318,10 @@ pub fn restore_signals(mask: &SignalMask) {
 /// One flag for each signal number that [`catch_signal`] can record.
 static PENDING: [AtomicBool; 65] = [const { AtomicBool::new(false) }; 65];
 
+/// Whether any flag of [`PENDING`] was ever set. Most shells never get a signal, and this
+/// spares them looking through all of the flags after every command.
+static ARRIVED: AtomicBool = AtomicBool::new(false);
+
 /// The lowest caught signal other than `signal` that has arrived and has not been taken
 /// yet.
 #[must_use]
@@ -1334,12 +1420,18 @@ pub fn signal_description(signal: i32) -> String {
     text.to_string_lossy().into_owned()
 }
 
-/// The caught signals that arrived since the last call, in numeric order.
+/// The caught signals that arrived since the last call, in numeric order, but for those
+/// caught by [`catch_ending`].
 pub fn take_pending_signals() -> impl Iterator<Item = i32> {
-    let taken = PENDING.iter().enumerate();
+    let flags: &[AtomicBool] = if ARRIVED.load(Ordering::Relaxed) {
+        &PENDING
+    } else {
+        &[]
+    };
+    let taken = flags.iter().enumerate();
     taken.filter_map(|(signal, flag)| {
         let signal = i32::try_from(signal).ok()?;
-        flag.swap(false, Ordering::Relaxed).then_some(signal)
+        (!is_ending(signal) && flag.swap(false, Ordering::Relaxed)).then_some(signal)
     })
 }
 
@@ -1465,6 +1557,33 @@ pub fn wait_change(pid: Option<Pid>, wait: Wait) -> io::Result<Option<(Pid, Wait
 ///
 /// Returns the system's error: `ECHILD` when there is no child.
 pub fn wait_change_or_signal() -> io::Result<Option<(Pid, WaitStatus)>> {
+    sleep_until(|| match wait_change(None, Wait::Poll) {
+        // The signal for a child is no reason to stop waiting. Nor is it one when a trap is
+        // set for it: the trap runs, the wait goes on.
+        Ok(None) => pending_signal_except(libc::SIGCHLD).map(|_| Ok(None)),
+        found => Some(found),
+    })
+}
+
+/// Waits for the child `pid` to exit or be killed, or until a signal has come that is caught
+/// by [`catch_ending`] and is not `skipped`. No such signal goes unseen.
+///
+/// # Errors
+///
+/// Returns the system's error, and one of the kind [`io::ErrorKind::Interrupted`] for the
+/// signal.
+pub fn wait_unless_ending(pid: Pid, skipped: Option<i32>) -> io::Result<WaitStatus> {
+    sleep_until(|| match wait_with(pid, libc::WNOHANG) {
+        Ok(None) => ending_signal_except(skipped).map(|_| Err(io::ErrorKind::Interrupted.into())),
+        Ok(Some((_, status))) => Some(Ok(status)),
+        Err(error) => Some(Err(error)),
+    })
+}
+
+/// Sleeps until `look` finds something, which is looked for again whenever a child changes
+/// state or a signal comes. None of these goes unseen: signals are held back while it looks,
+/// and let in only while the process sleeps.
+fn sleep_until<T>(mut look: impl FnMut() -> Option<T>) -> T {
     extern "C" fn wake(_signal: c_int) {}
     let handler: extern "C" fn(c_int) = wake;
     let mask = block_signals();
@@ -1491,15 +1610,8 @@ pub fn wait_change_or_signal() -> io::Result<Option<(Pid, WaitStatus)>> {
     // a child changes state.
     unsafe { libc::sigdelset(&raw mut sleeping, libc::SIGCHLD) };
     let found = loop {
-        // A child is looked for first: the signal for it is no reason to stop waiting.
-        match wait_change(None, Wait::Poll) {
-            Ok(None) => {}
-            found => break found,
-        }
-        // Nor is that signal one when a trap is set for it: the trap runs, the wait
-        // goes on.
-        if pending_signal_except(libc::SIGCHLD).is_some() {
-            break Ok(None);
+        if let Some(found) = look() {
+            break found;
         }
         // SAFETY: the set is valid. The signals that were held back since they were
         // blocked arrive now, and end the sleep at once.
@@ -1522,9 +1634,94 @@ pub fn wait_change_or_signal() -> io::Result<Option<(Pid, WaitStatus)>> {
 /// Returns the system's error; its kind is [`io::ErrorKind::Interrupted`] when a signal was
 /// caught before any byte arrived.
 pub fn read_once(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
+    if catches_ending()
+        && let Some(result) = read_unless_ending(fd, buffer)
+    {
+        return result;
+    }
+    read_now(fd, buffer)
+}
+
+/// Reads from `fd` like [`read_once`], for a file that is stored: reading that never waits, so
+/// it is enough to look for a signal caught by [`catch_ending`] first.
+///
+/// # Errors
+///
+/// Returns the system's error, or one of the kind [`io::ErrorKind::Interrupted`] for such a
+/// signal.
+pub fn read_stored(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
+    if ending_signal().is_some() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    read_now(fd, buffer)
+}
+
+fn read_now(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
     // SAFETY: the pointer and the length describe `buffer`, which is valid for writes.
     let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
     usize::try_from(count).map_err(|_| io::Error::last_os_error())
+}
+
+/// Reads what `fd` has, or waits until it has something. A signal that is caught by
+/// [`catch_ending`] never goes unseen, also if it comes just before the wait. `None` if there
+/// is something now that a plain read gets, or if only a plain read will do.
+fn read_unless_ending(fd: Fd, buffer: &mut [u8]) -> Option<io::Result<usize>> {
+    if ending_signal().is_some() {
+        return Some(Err(io::ErrorKind::Interrupted.into()));
+    }
+    let part = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast(),
+        iov_len: buffer.len(),
+    };
+    // Asked for without waiting first: input that is there takes no more than this one call.
+    // SAFETY: `part` describes `buffer`, which is valid for writes, and is the only one. The
+    // offset -1 stands for the position of the file.
+    let count = unsafe { libc::preadv2(fd, &raw const part, 1, -1, libc::RWF_NOWAIT) };
+    if let Ok(count) = usize::try_from(count) {
+        return Some(Ok(count));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EBADF) {
+        return Some(Err(error));
+    }
+    // Only reading from a terminal stops a process in the background, waiting does not.
+    if is_terminal(fd) {
+        return None;
+    }
+    let mut polled = [libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    poll_unless_ending(&mut polled, None).err().map(Err)
+}
+
+/// Waits like poll, but fails with an error of the kind [`io::ErrorKind::Interrupted`] also for
+/// a signal caught by [`catch_ending`] that came before the wait: signals are held back while
+/// it is looked for, and let in only during the wait.
+fn poll_unless_ending(
+    polled: &mut [libc::pollfd],
+    timeout: Option<std::time::Duration>,
+) -> io::Result<()> {
+    let timeout = timeout.map(|timeout| libc::timespec {
+        tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
+        tv_nsec: timeout.subsec_nanos().into(),
+    });
+    let timeout = timeout
+        .as_ref()
+        .map_or(std::ptr::null(), std::ptr::from_ref);
+    let count = libc::nfds_t::try_from(polled.len()).expect("a handful of descriptors");
+    let mask = block_signals();
+    let result = if ending_signal().is_some() {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        // SAFETY: the pointer and the count describe `polled`, which ppoll fills in place; the
+        // time is null or valid for the call, and so is the set.
+        check(unsafe { libc::ppoll(polled.as_mut_ptr(), count, timeout, &raw const mask.0) })
+            .map(drop)
+    };
+    restore_signals(&mask);
+    result
 }
 
 /// How a terminal treats what is typed and what is written.
@@ -1632,6 +1829,10 @@ pub fn wait_readable(fds: &[Fd], timeout: Option<std::time::Duration>) -> io::Re
             revents: 0,
         })
         .collect();
+    if catches_ending() {
+        poll_unless_ending(&mut polled, timeout)?;
+        return Ok(polled.iter().map(|entry| entry.revents != 0).collect());
+    }
     // Rounded up: a wait that ends before its time is asked for again, in a tight loop.
     let wait = timeout.map_or(-1, |timeout| {
         c_int::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(c_int::MAX)

@@ -22,7 +22,7 @@ use ponsh_sys::{Fd, Fork, Strings, Who};
 
 use crate::builtins;
 use crate::capture::Started;
-use crate::jobs::{Ground, Launch, wait_for};
+use crate::jobs::{Ground, Launch};
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Chunk, Exec, Flow, Function, Position, Ran, Shell, TrapStatus};
 use crate::util::{Bytes, c_string, describe, lossy, parse_int};
@@ -251,7 +251,13 @@ impl Shell {
     }
 
     /// Runs the `EXIT` trap, if one is set, and returns the status the shell exits with.
+    ///
+    /// Does not return if a signal has come that ends the shell and was held off for the trap:
+    /// the shell dies of it then.
     pub fn finish(&mut self) -> i32 {
+        let signal = self.release_ending_signals();
+        // The trap writes to where the shell does, and not into a substitution it comes in.
+        self.leave_captures();
         if let Some(command) = self.traps.remove("EXIT")
             && !self.options.noexec
         {
@@ -261,7 +267,72 @@ impl Shell {
                 self.status = status;
             }
         }
+        if let Some(signal) = signal {
+            ponsh_sys::die_of(signal);
+        }
         self.status & 0xff
+    }
+
+    /// Catches the signals that would end the shell, if there is an `EXIT` trap to run before
+    /// that, and lets them go if there is none any more. One that has a trap of its own or is
+    /// ignored does not end the shell.
+    ///
+    /// An interactive shell is left alone: it catches or ignores some of these for itself, and
+    /// waits for keys where no command runs.
+    pub(crate) fn arm_ending_signals(&mut self) {
+        let trap = self.traps.get("EXIT");
+        let wanted = !self.interactive && trap.is_some_and(|command| !command.is_empty());
+        for signal in ponsh_sys::ENDING_SIGNALS {
+            let free =
+                ponsh_sys::signal_name(signal).is_some_and(|name| !self.traps.contains_key(name));
+            if wanted && free {
+                if ponsh_sys::has_default_action(signal) {
+                    let _ = ponsh_sys::catch_ending(signal);
+                }
+            } else if ponsh_sys::is_ending(signal) {
+                let came = ponsh_sys::release_ending(signal);
+                if free && came {
+                    ponsh_sys::die_of(signal);
+                } else if free {
+                    let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Default);
+                }
+            }
+        }
+        self.ending_armed = wanted;
+        self.traps_armed |= wanted;
+    }
+
+    /// Lets the signals go that [`Shell::arm_ending_signals`] caught. Returns one that has
+    /// come.
+    pub(crate) fn release_ending_signals(&mut self) -> Option<i32> {
+        if !std::mem::take(&mut self.ending_armed) {
+            return None;
+        }
+        let mut found = None;
+        for signal in ponsh_sys::ENDING_SIGNALS {
+            if ponsh_sys::is_ending(signal) {
+                let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Default);
+                if ponsh_sys::release_ending(signal) {
+                    ponsh_sys::forget_pending(signal);
+                    found = found.or(Some(signal));
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether a signal has come that ends the shell once the `EXIT` trap has run.
+    pub(crate) fn is_told_to_end(&self) -> bool {
+        self.ending_armed && ponsh_sys::ending_signal().is_some()
+    }
+
+    /// Runs the `EXIT` trap and ends the shell if a signal has come that does that. As in bash
+    /// the trap runs right here, with the functions and redirections there are.
+    pub(crate) fn end_if_told(&mut self) {
+        if self.is_told_to_end() {
+            let status = self.finish();
+            ponsh_sys::exit(status);
+        }
     }
 
     /// Runs the command of a trap that comes in front of or after `interrupted`, which
@@ -333,6 +404,7 @@ impl Shell {
 
     /// Runs the traps of the signals that have arrived.
     pub(crate) fn run_pending_traps(&mut self) -> Exec {
+        self.end_if_told();
         for signal in ponsh_sys::take_pending_signals() {
             let command = ponsh_sys::signal_name(signal).and_then(|name| self.traps.get(name));
             let Some(command) = command.cloned() else {
@@ -397,6 +469,8 @@ impl Shell {
             self.traps.remove(&name);
             if let Some(signal) = ponsh_sys::signal_number(&name) {
                 let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Default);
+                // One that came before was for the shell, whose trap runs for it.
+                ponsh_sys::forget_pending(signal);
             }
         }
         self.traps_armed = false;
@@ -479,6 +553,7 @@ impl Shell {
         };
         self.tested(|shell| shell.run_pipeline(chunk, &list.first))?;
         for (index, (operator, pipeline)) in list.rest.iter().enumerate() {
+            self.end_if_told();
             let wanted = match operator {
                 AndOr::And => self.status == 0,
                 AndOr::Or => self.status != 0,
@@ -771,7 +846,9 @@ impl Shell {
                     .lookup("PS3")
                     .map_or_else(|| b"#? ".to_vec(), Cow::into_owned);
                 let _ = ponsh_sys::write_all(ponsh_sys::STDERR, &prompt);
-                let Some(line) = read_line(ponsh_sys::STDIN) else {
+                let line = read_line(ponsh_sys::STDIN);
+                shell.end_if_told();
+                let Some(line) = line else {
                     let _ = ponsh_sys::write_all(ponsh_sys::STDERR, b"\n");
                     ended = true;
                     return Ok(false);
@@ -918,7 +995,14 @@ impl Shell {
         self.loop_depth += 1;
         let mut status = 0;
         let result = loop {
-            match step(self) {
+            // `continue` leaves the list before it looks for signals.
+            let stepped = match step(self) {
+                Err(Flow::Continue(0 | 1)) if self.traps_armed => {
+                    self.run_pending_traps().map(|()| true)
+                }
+                stepped => stepped,
+            };
+            match stepped {
                 Ok(true) | Err(Flow::Continue(0 | 1)) => status = self.status,
                 Ok(false) => break Ok(()),
                 Err(Flow::Break(0 | 1)) => {
@@ -1832,7 +1916,8 @@ impl Shell {
                 ponsh_sys::close(write);
                 let mut output = read_to_end(read);
                 ponsh_sys::close(read);
-                let status = wait_for(pid);
+                let status = self.wait_process(pid).code();
+                self.end_if_told();
                 self.status = status;
                 self.substitution_status = Some(status);
                 finish_substitution(&mut output);
@@ -1881,12 +1966,14 @@ impl Shell {
             Ok(fd) => {
                 let mut output = read_to_end(fd);
                 ponsh_sys::close(fd);
+                self.end_if_told();
                 finish_substitution(&mut output);
                 self.status = 0;
                 self.substitution_status = Some(0);
                 Ok(Some(output))
             }
             Err(error) => {
+                self.end_if_told();
                 self.report(format_args!("{}: {}", lossy(&path), describe(&error)));
                 self.status = 1;
                 self.substitution_status = Some(1);
@@ -2286,16 +2373,44 @@ fn command_text(chunk: &Chunk, command: &Command) -> String {
     lossy(&text).into_owned()
 }
 
+/// What can be read from `fd`, up to the end or an error.
 pub(crate) fn read_to_end(fd: Fd) -> Bytes {
     let mut output = Bytes::new();
+    let _ = read_into(fd, &mut output, ponsh_sys::read);
+    output
+}
+
+/// Like [`read_to_end`], for a file that is stored, which is read without ever waiting.
+pub(crate) fn read_stored_to_end(fd: Fd) -> Bytes {
+    let mut output = Bytes::new();
+    let _ = read_into(fd, &mut output, ponsh_sys::read_stored);
+    output
+}
+
+/// The contents of the file at `path`. Unlike with [`std::fs::read`], a signal that is to end
+/// the shell ends the wait for a pipe.
+pub(crate) fn read_file(path: &[u8]) -> io::Result<Bytes> {
+    let fd = ponsh_sys::open(&c_string(path), ponsh_sys::OpenMode::Read)?;
+    let mut contents = Bytes::new();
+    let result = read_into(fd, &mut contents, ponsh_sys::read);
+    ponsh_sys::close(fd);
+    result.map(|()| contents)
+}
+
+/// Reads `fd` to its end with `read` and appends that to `output`.
+fn read_into(
+    fd: Fd,
+    output: &mut Bytes,
+    read: fn(Fd, &mut [u8]) -> io::Result<usize>,
+) -> io::Result<()> {
     let mut buffer = [0_u8; 8192];
-    while let Ok(count) = ponsh_sys::read(fd, &mut buffer) {
+    loop {
+        let count = read(fd, &mut buffer)?;
         if count == 0 {
-            break;
+            return Ok(());
         }
         output.extend_from_slice(&buffer[..count]);
     }
-    output
 }
 
 /// Turns the output of a command into the result of a substitution: NUL bytes cannot be in
