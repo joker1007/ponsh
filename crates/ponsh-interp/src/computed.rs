@@ -38,6 +38,13 @@ impl Computed {
         ("GROUPS", Computed::Groups),
     ];
 
+    /// Whether `name` may be one of them. This is asked for every name that is not in the table,
+    /// so it looks at no more than the first letter.
+    #[inline]
+    fn may_be(name: &str) -> bool {
+        matches!(name.as_bytes().first(), Some(b'B' | b'D' | b'G'))
+    }
+
     fn named(name: &str) -> Option<Computed> {
         Some(match name {
             "BASH_ARGC" => Computed::ArgumentCount,
@@ -72,11 +79,30 @@ impl Computed {
 
 impl Shell {
     /// The computed variable that `name` stands for now, if it does.
+    #[inline]
     pub(crate) fn computed(&self, name: &str) -> Option<Computed> {
+        if Computed::may_be(name) {
+            self.find_computed(name)
+        } else {
+            None
+        }
+    }
+
+    /// Kept apart from [`Shell::computed`], whose callers are to stay as short as they are.
+    #[cold]
+    #[inline(never)]
+    fn find_computed(&self, name: &str) -> Option<Computed> {
         let computed = Computed::named(name)?;
         let there = computed != Computed::CommandText || self.command_text.is_some();
         (there && !self.forgotten.contains(&computed) && self.vars.get(name).is_none())
             .then_some(computed)
+    }
+
+    /// The value of `computed` as a string: an array stands for its element zero.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn computed_scalar(&self, computed: Computed) -> Option<Bytes> {
+        self.computed_values(computed).into_iter().next()
     }
 
     /// The names of the computed variables that start with `prefix`.
@@ -88,6 +114,7 @@ impl Shell {
     }
 
     /// The elements of `computed`, or the one value of a string.
+    #[inline(never)]
     pub(crate) fn computed_values(&self, computed: Computed) -> Vec<Bytes> {
         match computed {
             Computed::ArgumentCount => match self.first_arguments() {
@@ -116,6 +143,17 @@ impl Shell {
         }
         let arguments = || self.positional.iter().rev().cloned().collect();
         Some(self.first_arguments.get_or_init(arguments))
+    }
+
+    /// Runs `expand`, which stands for something that a subshell does: what it asks for is not
+    /// yet asked for afterwards.
+    pub(crate) fn as_subshell<T>(&mut self, expand: impl FnOnce(&mut Self) -> T) -> T {
+        let asked = self.first_arguments.get().is_some();
+        let result = expand(self);
+        if !asked {
+            self.first_arguments.take();
+        }
+        result
     }
 
     /// Carries out the assignment of `value` to `computed` or to its element `subscript`.

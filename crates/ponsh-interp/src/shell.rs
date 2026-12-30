@@ -837,8 +837,7 @@ impl Shell {
             _ => {
                 let name = self.resolve(name);
                 let Some(var) = self.vars.get(&name) else {
-                    let values = self.computed_values(self.computed(&name)?);
-                    return values.into_iter().next().map(Cow::Owned);
+                    return self.computed_scalar(self.computed(&name)?).map(Cow::Owned);
                 };
                 return var.scalar().map(Cow::Borrowed);
             }

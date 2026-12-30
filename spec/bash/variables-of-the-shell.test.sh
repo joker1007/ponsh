@@ -185,3 +185,60 @@ echo 'echo "${BASH_EXECUTION_STRING-unset}"' > script
 true | false
 echo "${PIPESTATUS[-1]} ${PIPESTATUS[-2]}"
 ## stdout: 1 0
+
+#### DIRSTACK in front of a command is a variable of that command
+DIRSTACK=x printenv DIRSTACK
+f() { echo "$DIRSTACK"; }; DIRSTACK=x f
+DIRSTACK=x eval 'cd /; echo "$DIRSTACK"; dirs'
+DIRSTACK=x :; echo "$DIRSTACK"
+"$BASH" -c 'BASH_EXECUTION_STRING=x printenv BASH_EXECUTION_STRING'
+## STDOUT:
+x
+x
+x
+/
+/
+x
+## END
+
+#### an assignment to the others in front of a command is without effect
+set -- a b
+groups=$GROUPS
+f() { [ "$GROUPS" = "$groups" ] && echo same; }
+GROUPS=x f
+GROUPS=x eval f
+GROUPS=x printenv GROUPS; echo $?
+echo "$BASH_ARGV" > /dev/null
+BASH_ARGV=x eval 'echo "$BASH_ARGV $BASH_ARGC"'
+BASH_ARGV=x BASH_ARGC=x printenv BASH_ARGV BASH_ARGC; echo $?
+## STDOUT:
+same
+same
+1
+b 2
+1
+## END
+
+#### a substitution that reads BASH_ARGV does not settle it for the shell
+set -- a b; x=$(echo "${BASH_ARGV[*]}"); echo "$x"; set -- c; echo "${BASH_ARGV[*]}"
+"$BASH" -c 'set -- a b; x=$(printenv "$BASH_ARGV"); set -- c; echo "${BASH_ARGV[*]}"'
+"$BASH" -c 'set -- a b; cat <<< "${BASH_ARGV[*]}"; set -- c; echo "${BASH_ARGV[*]}"'
+"$BASH" -c 'set -- a b; (echo "$BASH_ARGV"; set -- c; echo "$BASH_ARGV"); set -- d; echo "$BASH_ARGV"'
+## STDOUT:
+b a
+c
+c
+b a
+c
+b
+b
+d
+## END
+
+#### set -x does not show an assignment to GROUPS in front of a command
+{ set -x; GROUPS=1 true; DIRSTACK=1 true; } 2>&1
+## STDOUT:
++ true
++ DIRSTACK=1
++ true
+## END

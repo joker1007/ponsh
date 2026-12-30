@@ -1266,7 +1266,11 @@ impl Shell {
                     shell.run_list(chunk, &head.body)?;
                     Ok(true)
                 })?;
-                if refused { self.fail_loop(chunk) } else { Ok(()) }
+                if refused {
+                    self.fail_loop(chunk)
+                } else {
+                    Ok(())
+                }
             }
             CommandKind::ArithFor(head) => {
                 // An error in one of the expressions ends the loop, which has failed then.
@@ -1485,6 +1489,13 @@ impl Shell {
             // Through a name reference, it is the variable that this stands for.
             let name = self.resolve(assign.name).into_owned();
             let outer = self.vars.get(&name).cloned();
+            if let Some(computed) = self.computed(&name).filter(|found| found.is_array()) {
+                if !computed.can_be_local() {
+                    continue;
+                }
+                // The command gets a variable like any other in its place.
+                self.vars.entry(&name);
+            }
             if self.options.xtrace && !is_plain_value(assignment) {
                 self.trace_assignment(chunk, assignment, Some(&assign.value));
             }
@@ -2120,7 +2131,8 @@ impl Shell {
         let text = || command_text(chunk, command);
         if spawn == Spawn::Fork && self.can_spawn(chunk, command) {
             let mut saved = Vec::new();
-            let redirected = self.redirect(chunk, &command.redirects, Some(&mut saved));
+            let redirected = self
+                .as_subshell(|shell| shell.redirect(chunk, &command.redirects, Some(&mut saved)));
             let started = match redirected {
                 Ok(true) => self.spawn_in(&mut launch, &path, args, &environment),
                 Ok(false) => Ok(false),
