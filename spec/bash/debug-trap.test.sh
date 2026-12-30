@@ -250,6 +250,81 @@ say   a
 said a
 ## END
 
+#### for what an alias stands for in a pipeline and in the background
+shopt -s expand_aliases
+alias e='echo al' in='e in' two='true 1; echo' group='{ echo x; }' piped='echo a | sed s/a/b/'
+trap 'echo "[$LINENO $BASH_COMMAND]"' DEBUG
+e   y | cat
+true | in z
+two | cat
+group | cat
+piped | cat
+e b > /dev/null &
+wait
+## STDOUT:
+[4 echo al y]
+[4 cat]
+al y
+[5 true]
+[5 echo al in z]
+al in z
+[6 true 1]
+[6 echo]
+[6 cat]
+
+[7 cat]
+x
+[8 echo a]
+[8 sed s/a/b/]
+[8 cat]
+b
+[9 echo al b > /dev/null]
+[10 wait]
+## END
+
+#### within the group that an alias stands for with functrace
+shopt -s expand_aliases
+alias group='{ echo x; }' e='echo al'
+set -T
+trap 'echo "$BASH_SUBSHELL $BASH_COMMAND" >&2' DEBUG
+{ group | cat; e | cat; } 2>&1 | sort
+## STDOUT:
+1 cat
+1 cat
+1 echo al
+2 echo x
+al
+x
+## END
+
+#### a pipeline in the background that is timed runs it in its own process
+TIMEFORMAT=
+trap 'n=$((n+1))' DEBUG
+time true | true &
+wait
+echo $n
+time true &
+wait
+echo $n
+! true | true &
+wait
+echo $n
+set -T
+trap 'echo "$BASH_SUBSHELL $BASH_COMMAND" >> out' DEBUG
+time true | : &
+wait
+trap - DEBUG
+sort out
+## STDOUT:
+2
+4
+8
+0 trap - DEBUG
+0 wait
+1 :
+1 true
+## END
+
 #### within the traps for ERR and RETURN, but not within itself
 trap 'echo "D $BASH_COMMAND"' DEBUG
 trap 'echo "E $BASH_COMMAND"; :' ERR

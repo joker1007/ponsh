@@ -535,7 +535,9 @@ impl Shell {
     }
 
     fn run_background(&mut self, chunk: &Chunk, list: &AndOrList) -> Exec {
-        if self.debug_armed && list.rest.is_empty() {
+        // As in bash, one that is timed runs the trap only in the process that is made for it.
+        let announced = self.debug_armed && list.rest.is_empty() && list.first.timed.is_none();
+        if announced {
             self.debug_parts(chunk, parts(&list.first))?;
         }
         let mut launch = self.launch(Ground::Back);
@@ -543,7 +545,7 @@ impl Shell {
             Fork::Child => {
                 self.enter_subshell();
                 self.debug_ran = self.debug_armed
-                    && list.rest.is_empty()
+                    && announced
                     && (!list.first.rest.is_empty()
                         || matches!(list.first.first.kind, CommandKind::Simple(_)));
                 // A background command does not take the input of the script or the terminal
@@ -1541,14 +1543,65 @@ impl Shell {
         commands: impl Iterator<Item = &'a Command>,
     ) -> Exec {
         for command in commands {
-            if matches!(command.kind, CommandKind::Simple(_)) {
-                self.locate(command);
-                if let Some(flow) = self.run_debug_trap(self.interrupted(Some(chunk)))? {
-                    return Err(flow);
-                }
+            let CommandKind::Simple(simple) = &command.kind else {
+                continue;
+            };
+            self.locate(command);
+            if self.expands_aliases()
+                && let Some(expansion) = self.aliased(chunk, command, simple)
+            {
+                self.debug_alias(expansion)?;
+            } else if let Some(flow) = self.run_debug_trap(self.interrupted(Some(chunk)))? {
+                return Err(flow);
             }
         }
         Ok(())
+    }
+
+    /// Runs the `DEBUG` trap for the simple commands that `expansion` consists of, in front of
+    /// the process that runs them.
+    fn debug_alias(&mut self, expansion: AliasExpansion) -> Exec {
+        // An error in the text is reported where it runs.
+        let Ok(mut script) = ponsh_syntax::parse_with(&expansion.text, self.parse_options()) else {
+            return Ok(());
+        };
+        let chunk = Chunk {
+            source: Rc::from(expansion.text.as_slice()),
+            heredocs: Rc::from(std::mem::take(&mut script.heredocs)),
+            lines_before: self.line_number() - 1,
+        };
+        let outer = self.position.replace(Position {
+            source: Rc::clone(&chunk.source),
+            offset: 0,
+            end: 0,
+            lines_before: chunk.lines_before,
+            counted: Cell::new((0, 0)),
+        });
+        self.expanding.push(expansion);
+        let result = script.items.iter().try_for_each(|item| {
+            let rest = item.list.rest.iter().map(|(_, pipeline)| pipeline);
+            std::iter::once(&item.list.first)
+                .chain(rest)
+                .try_for_each(|pipeline| self.debug_parts(&chunk, parts(pipeline)))
+        });
+        self.expanding.pop();
+        self.position = outer;
+        result
+    }
+
+    /// Whether `source`, what an alias stands for, starts with a simple command.
+    #[cold]
+    fn starts_simple(&self, source: &[u8]) -> bool {
+        ponsh_syntax::parse_with(source, self.parse_options()).is_ok_and(|script| {
+            let first = script.items.first();
+            first.is_some_and(|item| matches!(item.list.first.first.kind, CommandKind::Simple(_)))
+        })
+    }
+
+    /// Whether there are aliases to look for.
+    #[inline]
+    fn expands_aliases(&self) -> bool {
+        self.shopts.expand_aliases && !self.aliases.is_empty()
     }
 
     fn run_simple(&mut self, chunk: &Chunk, command: &Command, simple: &SimpleCommand) -> Exec {
@@ -1559,10 +1612,13 @@ impl Shell {
         } else {
             Spawn::Fork
         };
-        if self.shopts.expand_aliases
-            && !self.aliases.is_empty()
+        if self.expands_aliases()
             && let Some(expansion) = self.aliased(chunk, command, simple)
         {
+            // The trap ran for the simple commands of the alias, not for those within others.
+            if self.debug_ran {
+                self.debug_ran = self.starts_simple(&expansion.text);
+            }
             // The commands of an alias are read in its place, on the line it is on.
             let lines_before = self.line_number() - 1;
             let source = expansion.text.clone();
