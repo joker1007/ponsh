@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use ponsh_expand::arith::{self, ArithError};
 use ponsh_pattern::Pattern;
 use ponsh_syntax::ast::{
-    AndOr, AndOrList, Arg, AssignValue, Assignment, CaseTerminator, Command, CommandKind, Coproc,
-    ForCommand, ListItem, Pipe, Pipeline, ProcessDirection, Redirect, RedirectFd, RedirectOp,
-    RedirectTarget, SimpleCommand, TimeFormat, Word, WordPart, WordPartKind,
+    AndOr, AndOrList, Arg, ArrayElement, AssignValue, Assignment, CaseTerminator, Command,
+    CommandKind, Coproc, ForCommand, ListItem, Pipe, Pipeline, ProcessDirection, Redirect,
+    RedirectFd, RedirectOp, RedirectTarget, SimpleCommand, TimeFormat, Word, WordPart,
+    WordPartKind,
 };
 use ponsh_syntax::{ParseOptions, Script, Span};
 use ponsh_sys::{Fd, Fork, Strings, Who};
@@ -35,6 +36,45 @@ const MAX_CALL_DEPTH: usize = 5000;
 /// How much here-document text is written straight into a pipe. A pipe holds at least this
 /// much, so the write cannot block.
 const PIPE_CAPACITY: usize = 4096;
+
+/// The assignment of an array as the one word that a program gets of it, as in bash: the
+/// elements between parentheses, with a blank between them.
+fn array_as_word(chunk: &Chunk, assignment: &Assignment, elements: &[ArrayElement]) -> Word {
+    let literal = |start: u32, end: u32| WordPart {
+        span: Span { start, end },
+        kind: WordPartKind::Literal,
+    };
+    let Span { start, end } = assignment.span;
+    let text = assignment.span.bytes(&chunk.source);
+    let open = text.iter().take_while(|&&byte| byte != b'(').count();
+    let open = u32::try_from(open).map_or(end, |open| start + open + 1);
+    let blank = chunk.source.iter().position(|&byte| byte == b' ');
+    let blank = blank.and_then(|blank| u32::try_from(blank).ok());
+    let mut parts = vec![literal(start, open)];
+    for (index, element) in elements.iter().enumerate() {
+        let value = &element.value;
+        let first = element
+            .key
+            .as_ref()
+            .map_or(value.span.start, |key| key.span.start - 1);
+        if index > 0 {
+            // Any blank of the source will do. One without a space has a tab here.
+            let blank = blank.unwrap_or(first - 1);
+            parts.push(literal(blank, blank + 1));
+        }
+        if let Some(key) = &element.key {
+            parts.push(literal(first, key.span.start));
+            parts.extend(key.parts.iter().cloned());
+            parts.push(literal(key.span.end, value.span.start));
+        }
+        parts.extend(value.parts.iter().cloned());
+    }
+    parts.push(literal(end - 1, end));
+    Word {
+        span: assignment.span,
+        parts,
+    }
+}
 
 /// An assignment with its value expanded.
 #[derive(Debug)]
@@ -1735,16 +1775,24 @@ impl Shell {
         assignment: &Assignment,
         args: &mut Vec<Bytes>,
     ) -> Exec {
-        let AssignValue::Scalar(value) = &assignment.value else {
-            // As in bash, of an array only the name is left.
-            args.push(assignment.name.bytes(&chunk.source).to_vec());
-            return Ok(());
+        let is_program = self.disabled_builtins.contains(&args[0]);
+        let value = match &assignment.value {
+            AssignValue::Scalar(value) => value,
+            AssignValue::Array(elements) if is_program => {
+                let word = array_as_word(chunk, assignment, elements);
+                return self.expand_word_into(chunk, &word, args);
+            }
+            AssignValue::Array(_) => {
+                // As in bash, a function gets only the name of an array.
+                args.push(assignment.name.bytes(&chunk.source).to_vec());
+                return Ok(());
+            }
         };
         let target = Span {
             start: assignment.span.start,
             end: value.span.start,
         };
-        if !self.disabled_builtins.contains(&args[0]) {
+        if !is_program {
             // The value is not split for a function that hides the builtin.
             let mut word = target.bytes(&chunk.source).to_vec();
             word.extend(self.expand_assignment(chunk, value)?);

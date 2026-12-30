@@ -194,6 +194,33 @@ enable -n export
 enable -n true
 ## END
 
+#### a program that takes the place of a builtin gets arrays as text
+mkdir bin
+printf '#!/bin/sh\nprintf "<%%s>" "$@"; echo\n' > bin/export
+chmod +x bin/export
+PATH=$PWD/bin:$PATH
+x='p q'
+# bash reads an array there only while the builtin is on.
+f() {
+  export a=(1 2) b c[1]=x d=() e+=(3)
+  export a=($x "$x") b=("") c=(1 {2,3})
+  export a=([k]=v [2]="$x" [$((1+2))]+=w)
+  export a=( # a comment
+    1   2
+    3
+  ) b
+  export a=(1 2) | cat
+}
+enable -n export
+f
+## STDOUT:
+<a=(1 2)><b><c[1]=x><d=()><e+=(3)>
+<a=(p><q p q)><b=()><c=(1 2)><c=(1 3)>
+<a=([k]=v [2]=p q [3]+=w)>
+<a=(1 2 3)><b>
+<a=(1 2)>
+## END
+
 #### builtin does not run what enable -n turned off
 enable -n cd eval
 builtin cd / 2>/dev/null; echo $?
