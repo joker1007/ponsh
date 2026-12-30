@@ -576,8 +576,14 @@ impl Shell {
                 Some(Value::Assoc(elements)) => !elements.is_empty(),
                 _ => false,
             }),
-            Action::Binding | Action::Disabled => Vec::new(),
-            Action::Builtin | Action::Enabled | Action::HelpTopic => owned(builtins::NAMES),
+            Action::Binding => Vec::new(),
+            Action::Builtin | Action::HelpTopic => owned(builtins::NAMES),
+            Action::Enabled | Action::Disabled => {
+                let mut names = owned(builtins::NAMES);
+                let disabled = matches!(action, Action::Disabled);
+                names.retain(|name| self.disabled_builtins.contains(name) == disabled);
+                names
+            }
             Action::Command => self.every_command_name(),
             Action::Directory | Action::File => self.file_names(word, Some(action)),
             Action::Export => variables(self, |var| var.exported),

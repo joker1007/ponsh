@@ -17,8 +17,8 @@ not have; they change nothing for a script that was written for bash. The second
 those of bash, with the options that work here. Unless something else is said, the
 status is 0 for success, 1 for a failure and 2 for wrong usage.
 
-A line of usage for each is shown by `help`. For the builtins of bash it is the line
-that bash shows, with options that are not there; this page has those that are.
+`help` shows the text of this page, below a line of usage. For the builtins of bash it is
+the line that bash shows, with options that are not there; this page has those that are.
 
 # BUILTINS OF PONSH
 
@@ -236,13 +236,15 @@ Continues stopped jobs in the background.
 bind key:function
 bind -x key:command
 bind -r key
+bind -X
 ```
 
 Binds a key sequence, in the notation of readline, to the widget that does what a
 function of readline does, or with `-x` to a command, which sees and changes the line in
-`READLINE_LINE` and `READLINE_POINT`. `-r` removes a binding. The options that list or
-name keymaps and files are taken and change nothing, and so do settings of readline
-variables. New configurations are better off with `bindkey`.
+`READLINE_LINE` and `READLINE_POINT`. `-r` removes a binding. `-X` lists the keys that
+`-x` bound to commands, in a form that `-x` takes too. The other options that list
+something, or name keymaps and files, are taken and change nothing, and so do settings of
+readline variables. New configurations are better off with `bindkey`.
 
 ## `break`
 
@@ -272,12 +274,13 @@ the name of the function too, *n* calls further out.
 ## `cd`
 
 ```
-cd [-L | -P] [dir]
+cd [-L | -P [-e]] [dir]
 ```
 
 Changes the working directory, to `HOME` without an argument and to the one before with
 `-` as the argument. A relative name is also looked for in `CDPATH`. `-P` follows
-symbolic links and `-L`, the default, keeps their names. With a directory stack, `cd -N`
+symbolic links and `-L`, the default, keeps their names. With `-e` the status of `cd -P`
+is 1 if the new directory has no name any more. With a directory stack, `cd -N`
 and `cd +N` go to an entry of it: `+` counts from the newest entry, as `dirs -v` numbers
 them, and `-` from the oldest, or the other way around with `setopt pushdminus`.
 
@@ -417,7 +420,11 @@ interactive or the option `execfail` is on.
 exit [n]
 ```
 
-Ends the shell with the status *n*, or that of the last command.
+Ends the shell with the status *n*, or that of the last command. An interactive shell
+with stopped jobs first only says that there are some, as for control-D on an empty line,
+and ends when it is told again right after that or after `jobs`. What runs around the
+lines that are typed, such as `PROMPT_COMMAND` and hooks, changes nothing about that, and
+`exit` in it or in a trap ends the shell at once.
 
 ## `export`
 
@@ -482,10 +489,12 @@ prints what is remembered and `-p` says where a name is.
 ## `help`
 
 ```
-help [pattern ...]
+help [-dms] [pattern ...]
 ```
 
-Prints a line of usage for the builtins whose name is *pattern*, or starts with it.
+Prints how the builtins are called whose name is *pattern*, or starts with it, or else
+matches it, and what this page says of them. It fails if there is none for any *pattern*. `-s` prints the usage alone, `-d` one sentence, and `-m` what
+looks like a page of a manual. Without a pattern the usage of all is printed.
 
 ## `history`
 

@@ -1,5 +1,6 @@
 //! The manual in `docs/man/` names every builtin and option, none that are not there, and
-//! the widgets that keys are bound to. What it says of them is not checked.
+//! the widgets that keys are bound to. What it says of them is not checked, but `help` says
+//! the same.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -77,6 +78,48 @@ fn every_builtin_is_in_the_manual() {
     let mut documented = names(section(&page, "BUILTINS OF PONSH"), "## ");
     documented.extend(names(section(&page, "BUILTINS OF BASH"), "## "));
     assert_same(&documented, &words("compgen -b"));
+}
+
+#[test]
+fn help_says_what_the_manual_says() {
+    /// The words of `text` without what marks code, emphasis and links in the manual.
+    fn plain(text: &str) -> Vec<String> {
+        let words = text.split_whitespace().filter(|word| *word != "```sh");
+        let words = words.map(|word| {
+            let word = word.split("](").next().unwrap_or(word);
+            word.replace(['`', '*', '[', ']', ',', '.'], "")
+        });
+        words.filter(|word| !word.is_empty()).collect()
+    }
+    let page = page("ponshbuiltins.md");
+    let entries = page.split("\n## ").skip(1);
+    let mut checked = 0;
+    for entry in entries {
+        let (heading, body) = entry.split_once('\n').expect("an entry has a text");
+        let body = body.split("\n# ").next().unwrap_or(body);
+        // The usage comes first, between two marks for code.
+        let text = body.splitn(3, "```\n").nth(2).expect("there is a usage");
+        for name in names([format!("## {heading}").as_str()].into_iter(), "## ") {
+            let output = Command::new(env!("CARGO_BIN_EXE_ponsh"))
+                .args(["-c", "help -- \"$1\"", "ponsh", &name])
+                .env_clear()
+                .output()
+                .expect("ponsh starts");
+            let output = String::from_utf8(output.stdout).expect("the output is text");
+            let (usage, description) = output.split_once('\n').expect("there is a usage");
+            assert!(usage.starts_with(&format!("{name}: {name}")), "{usage:?}");
+            assert_eq!(plain(description), plain(text), "the description of {name}");
+            assert!(!plain(text).is_empty(), "{name} has no description");
+            assert!(
+                description
+                    .lines()
+                    .all(|line| line.is_empty() || line.starts_with("    ")),
+                "{description:?}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, words("compgen -b").len());
 }
 
 #[test]

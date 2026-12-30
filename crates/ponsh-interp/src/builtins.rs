@@ -311,13 +311,19 @@ pub(crate) fn is_declaration(name: &[u8]) -> bool {
     )
 }
 
+/// Whether `name` is a builtin whose arguments may be assignments, and `enable -n` did not
+/// turn it off.
+pub(crate) fn declares(shell: &Shell, name: &[u8]) -> bool {
+    is_declaration(name) && !shell.disabled_builtins.contains(name)
+}
+
 /// How many words come before the name of a declaration builtin in `args`: `command` and
 /// `builtin` with their options, or none. `None` if `args` is another command.
 pub(crate) fn words_before_declaration(shell: &Shell, args: &[Bytes]) -> Option<usize> {
     let mut before = 0;
     loop {
         let name = args.get(before)?.as_slice();
-        if is_declaration(name) {
+        if declares(shell, name) {
             return Some(before);
         }
         let is_command = name == b"command";
@@ -419,59 +425,66 @@ fn echo(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     Ok(print(shell, &line))
 }
 
-/// The number a builtin was given as its optional argument.
-fn count_operand(shell: &Shell, args: &[Bytes], default: i64) -> Result<i64, i32> {
-    match operands(args).first() {
-        None => Ok(default),
-        Some(text) => parse_int(text).ok_or_else(|| {
-            shell.report(format_args!(
-                "{}: {}: numeric argument required",
-                lossy(&args[0]),
-                lossy(text)
-            ));
-            2
-        }),
+/// The number a builtin was given as its optional argument, or `None` after a report if it
+/// is not a number. As in bash, a second argument abandons the command line.
+fn count_operand(shell: &mut Shell, args: &[Bytes], default: i64) -> Exec<Option<i64>> {
+    let Some((text, more)) = operands(args).split_first() else {
+        return Ok(Some(default));
+    };
+    let Some(number) = parse_int(text) else {
+        shell.report(format_args!(
+            "{}: {}: numeric argument required",
+            lossy(&args[0]),
+            lossy(text)
+        ));
+        return Ok(None);
+    };
+    if more.is_empty() {
+        return Ok(Some(number));
     }
+    shell.report(format_args!("{}: too many arguments", lossy(&args[0])));
+    // All of the string given to `-c` counts as one command line, but for the end of the
+    // shell a trap keeps its status.
+    let ending = matches!(shell.trap_status, TrapStatus::Ending(_));
+    Err(if shell.command_string && !ending {
+        shell.status = 1;
+        Flow::Exit
+    } else {
+        shell.status = 2;
+        Flow::AbortAll
+    })
 }
 
 fn exit(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    if shell.interactive && shell.is_typed() && !shell.may_end() {
+        return Ok(1);
+    }
     let last = match shell.trap_status {
         TrapStatus::None => shell.status,
         TrapStatus::Passing(status) | TrapStatus::Ending(status) => status,
     };
-    let status = match count_operand(shell, args, i64::from(last)) {
-        Ok(status) => (status & 0xff) as i32,
-        Err(status) => status,
+    let Some(status) = count_operand(shell, args, i64::from(last))? else {
+        return Ok(2);
     };
-    shell.status = status;
+    shell.status = (status & 0xff) as i32;
     Err(Flow::Exit)
 }
 
 fn return_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let status = count_operand(shell, args, i64::from(shell.status))?;
     if shell.call_stack.is_empty() && shell.source_depth == 0 {
         shell.report(format_args!(
             "return: can only return from a function or sourced script"
         ));
         return Ok(2);
     }
-    let status = match count_operand(shell, args, i64::from(shell.status)) {
-        Ok(status) => (status & 0xff) as i32,
-        Err(status) => status,
-    };
+    let status = status.map_or(2, |status| (status & 0xff) as i32);
     shell.status_before_return = shell.status;
     shell.status = status;
     Err(Flow::Return)
 }
 
 fn break_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
-    let levels = match count_operand(shell, args, 1) {
-        Ok(levels) if levels >= 1 => u32::try_from(levels).unwrap_or(u32::MAX),
-        Ok(_) => {
-            shell.report(format_args!("{}: loop count out of range", lossy(&args[0])));
-            return Ok(1);
-        }
-        Err(status) => return Ok(status),
-    };
     if shell.loop_depth == 0 {
         shell.report(format_args!(
             "{}: only meaningful in a loop",
@@ -479,6 +492,32 @@ fn break_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         ));
         return Ok(0);
     }
+    let levels = match count_operand(shell, args, 1)? {
+        Some(levels) if levels >= 1 => u32::try_from(levels).unwrap_or(u32::MAX),
+        // As in bash, this leaves all the loops.
+        Some(levels) => {
+            shell.report(format_args!(
+                "{}: {levels}: loop count out of range",
+                lossy(&args[0])
+            ));
+            shell.status = 1;
+            // It is a failure still, but the loops are left before anything looks at that.
+            let fatal = shell.options.errexit && shell.no_errexit == 0;
+            return Err(if fatal {
+                Flow::Exit
+            } else {
+                Flow::Break(shell.loop_depth)
+            });
+        }
+        None => {
+            shell.status = 2;
+            return Err(if shell.interactive {
+                Flow::AbortAll
+            } else {
+                Flow::Exit
+            });
+        }
+    };
     let levels = levels.min(shell.loop_depth);
     shell.status = 0;
     Err(if args[0] == b"break" {
@@ -489,9 +528,8 @@ fn break_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 }
 
 fn shift(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
-    let count = match count_operand(shell, args, 1) {
-        Ok(count) => count,
-        Err(status) => return Ok(status),
+    let Some(count) = count_operand(shell, args, 1)? else {
+        return Ok(2);
     };
     match usize::try_from(count) {
         Ok(count) if count <= shell.positional.len() => {
@@ -1401,7 +1439,7 @@ fn every_kind(shell: &Shell, name: &[u8]) -> Vec<Kind> {
     if shell.functions.contains_key(name) {
         kinds.push(Kind::Function);
     }
-    if enabled(shell, name).is_some() || is_declaration(name) {
+    if enabled(shell, name).is_some() || declares(shell, name) {
         kinds.push(Kind::Builtin);
     }
     kinds.extend(shell.programs_named(name).into_iter().map(Kind::File));
@@ -1429,7 +1467,7 @@ fn classify_without_files(shell: &Shell, name: &[u8]) -> Option<Kind> {
     if shell.functions.contains_key(name) {
         return Some(Kind::Function);
     }
-    if enabled(shell, name).is_some() || is_declaration(name) {
+    if enabled(shell, name).is_some() || declares(shell, name) {
         return Some(Kind::Builtin);
     }
     None
@@ -1661,10 +1699,10 @@ fn builtin(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let Some(name) = words.first() else {
         return Ok(0);
     };
-    if is_declaration(name) {
+    if declares(shell, name) {
         return declare(shell, words, Vec::new(), &mut Hidden::new());
     }
-    if let Some(builtin) = find(name) {
+    if let Some(builtin) = enabled(shell, name) {
         builtin(shell, words)
     } else {
         shell.report(format_args!(
@@ -2627,7 +2665,7 @@ impl Shell {
     /// Runs the command `args` without looking for a function of that name: a builtin, or a
     /// program.
     pub(crate) fn run_argv(&mut self, args: &[Bytes]) -> Exec {
-        if is_declaration(&args[0]) {
+        if declares(self, &args[0]) {
             self.status = declare(self, args, Vec::new(), &mut Hidden::new())?;
             return Ok(());
         }

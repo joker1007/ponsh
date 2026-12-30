@@ -472,6 +472,43 @@ coproc < in a until b
 coproc s < t case y
 coproc x y < in
 =====
+time; time -p & time !
+!; ! !; if ! !; then time; fi; a && !
+--- tree
+(pipeline time (simple))
+(background (pipeline time-p (simple)))
+(pipeline time ! (simple))
+(pipeline ! (simple))
+(simple)
+(if (list (simple)) (list (pipeline time (simple))))
+(and-or (simple (w "a")) && (pipeline ! (simple)))
+--- printed
+time
+time -p &
+time !
+!
+! !
+if ! !; then
+  time
+fi
+a && !
+=====
+time -- a; time -p -- -p b; time ! -- c; time -- -- d; time ! ! -- e; time --
+--- tree
+(pipeline time-p (simple (w "a")))
+(pipeline time-p (simple (w "-p") (w "b")))
+(pipeline time ! (simple (w "--") (w "c")))
+(pipeline time-p (simple (w "--") (w "d")))
+(pipeline time (simple (w "--") (w "e")))
+(pipeline time-p (simple))
+--- printed
+time -p a
+time -p -p b
+time ! -- c
+time -p ! ! -- d
+time ! ! -- e
+time -p
+=====
 time >f -p x; time ! ! -p y
 --- tree
 (pipeline time (redirected (simple (w "-p") (w "x")) (redirect > (w "f"))))

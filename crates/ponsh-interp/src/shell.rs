@@ -35,9 +35,21 @@ pub(crate) enum Flow {
     /// The interrupt key, which abandons all of the text that the shell was given, whatever
     /// it was running.
     Interrupt,
-    /// Too many calls within each other. It abandons the command line as `Abort` does, but
-    /// from within `eval` too: each level that went on would call as deep again.
-    TooDeep,
+    /// Abandons the command line as `Abort` does, but from within `eval` and `source` too:
+    /// there are too many calls within each other, and each level that went on would call as
+    /// deep again, or a builtin was given more arguments than it takes.
+    AbortAll,
+}
+
+/// Whether the person at the terminal knows of the stopped jobs, and may leave them behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobsTold {
+    /// They were not told of, or another line ran since.
+    No,
+    /// The line that runs, or that ran last, listed them or did not end the shell for them.
+    ByThisLine,
+    /// The line before the one that runs did.
+    ByLastLine,
 }
 
 /// The status that a trap being run found, which is what `exit` without a status gives there.
@@ -345,6 +357,11 @@ pub struct Shell {
     pub(crate) status: i32,
     /// What the trap being run found.
     pub(crate) trap_status: TrapStatus,
+    /// Whether the stopped jobs were told of, so that the shell may end.
+    pub(crate) jobs_told: JobsTold,
+    /// Whether what runs is a line that was typed, and not what the shell runs of itself,
+    /// such as `PROMPT_COMMAND`, a hook or a widget.
+    pub(crate) typed_line: bool,
     /// Whether the commands that run were given input of their own, by a redirection or a
     /// pipe, that those in the background may read.
     pub(crate) input_given: bool,
@@ -504,6 +521,8 @@ impl Shell {
             name,
             status: 0,
             trap_status: TrapStatus::None,
+            jobs_told: JobsTold::No,
+            typed_line: false,
             input_given: false,
             last_background: None,
             pid,

@@ -603,7 +603,7 @@ mod tests {
             codes("path=(~/bin(N-/) $path)\n"),
             [(1, "zsh-path"), (1, "syntax"), (1, "zsh-qualifier")]
         );
-        assert_eq!(codes("sleep 100 &!\n"), [(1, "zsh-disown"), (1, "syntax")]);
+        assert_eq!(codes("sleep 100 &!\n"), [(1, "zsh-disown")]);
         assert_eq!(
             codes("print -r -- hello\nautoload -Uz zmv; zstyle x y z\n"),
             [(1, "zsh-command"), (2, "zsh-command"), (2, "zsh-command")]

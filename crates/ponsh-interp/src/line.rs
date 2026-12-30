@@ -259,6 +259,7 @@ impl Shell {
             return Ok(0);
         };
         let status = self.status;
+        let typed = std::mem::take(&mut self.typed_line);
         self.line.running.push(hook);
         let mut worst = Ok(0);
         for function in functions {
@@ -272,6 +273,7 @@ impl Shell {
             }
         }
         self.line.running.retain(|running| *running != hook);
+        self.typed_line = typed;
         self.status = status;
         worst
     }
@@ -291,7 +293,7 @@ impl Shell {
         self.line.deferred.extend(again);
         let status = self.status;
         for command in self.elements("PROMPT_COMMAND") {
-            self.run_line(&command)?;
+            self.run_untyped(&command)?;
             self.status = status;
         }
         self.hooks_from_outside(Hook::Precmd, &[])?;

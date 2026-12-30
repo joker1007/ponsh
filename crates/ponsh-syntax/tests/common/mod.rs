@@ -298,6 +298,21 @@ pub fn script() -> impl Strategy<Value = String> {
         ][..],
     )
     .prop_map(str::to_owned);
-    prop::collection::vec(prop_oneof![4 => command(), 1 => heredoc], 0..5)
+    let bare = select(
+        &[
+            "time",
+            "time -p; a",
+            "time -- a",
+            "! & b",
+            "! !",
+            "time ! !",
+            "a && time ! & b || !",
+            "{ time; ! !; }",
+            "if ! !; then !; fi",
+            "f() { time & }",
+        ][..],
+    )
+    .prop_map(str::to_owned);
+    prop::collection::vec(prop_oneof![8 => command(), 2 => heredoc, 1 => bare], 0..5)
         .prop_map(|statements| statements.join("\n"))
 }

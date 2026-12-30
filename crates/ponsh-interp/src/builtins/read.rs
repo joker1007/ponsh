@@ -270,6 +270,17 @@ impl Line {
     }
 }
 
+/// Reports that `value`, given to the builtin `args[0]` with `-u`, is no descriptor that can
+/// be read, and returns the status for that.
+fn refuse_descriptor(shell: &Shell, args: &[Bytes], value: &[u8]) -> i32 {
+    shell.report(format_args!(
+        "{}: {}: invalid file descriptor",
+        lossy(&args[0]),
+        lossy(value)
+    ));
+    1
+}
+
 /// The options of `read`.
 struct ReadOptions {
     raw: bool,
@@ -332,7 +343,7 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 },
                 b'u' => match number().and_then(|fd| Fd::try_from(fd).ok()) {
                     Some(fd) => options.fd = fd,
-                    None => return usage(shell, args, "invalid file descriptor"),
+                    None => return Ok(refuse_descriptor(shell, args, &value)),
                 },
                 b't' => {
                     let Some(timeout) = parse_seconds(&value) else {
@@ -409,9 +420,11 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 break;
             }
             Ok(None) => break,
+            // Without any input the variables keep their values.
             Err(error) => {
+                drop(typing);
                 shell.report(format_args!("read: {}: {}", options.fd, describe(&error)));
-                break;
+                return Ok(1);
             }
         };
         if backslash {
@@ -540,11 +553,14 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                     ));
                     return Ok(1);
                 }
-                (b'n' | b'O' | b's' | b'u', None) => return usage(shell, args, "invalid number"),
+                (b'n' | b'O' | b's', None) => return usage(shell, args, "invalid number"),
                 (b'n', Some(number)) => limit = if number == 0 { usize::MAX } else { number },
                 (b'O', Some(_)) => origin = number,
                 (b's', Some(number)) => skip = number,
-                (b'u', Some(number)) => fd = Fd::try_from(number).unwrap_or(ponsh_sys::STDIN),
+                (b'u', _) => match number.and_then(|number| Fd::try_from(number).ok()) {
+                    Some(number) if ponsh_sys::is_open(number) => fd = number,
+                    _ => return Ok(refuse_descriptor(shell, args, &value)),
+                },
                 _ => return usage(shell, args, "invalid option"),
             }
             break;

@@ -89,6 +89,16 @@ pub struct Command {
     pub redirects: Vec<Redirect>,
 }
 
+impl Command {
+    /// Whether there is nothing of a command, as where `time` or `!` stand alone.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        matches!(&self.kind, CommandKind::Simple(simple)
+            if simple.args.is_empty() && simple.assignments.is_empty())
+            && self.redirects.is_empty()
+    }
+}
+
 /// The kinds of command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandKind {
@@ -122,7 +132,8 @@ pub enum CommandKind {
     Coproc(Coproc),
 }
 
-/// A simple command.
+/// A simple command. Without a word, an assignment or a redirection it is what `time` or
+/// `!` stands in front of when nothing follows them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SimpleCommand {
     /// The assignments before the command name.

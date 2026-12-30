@@ -70,7 +70,7 @@ impl Typing<'_> {
         let status = self.shell.status();
         let _ = self
             .shell
-            .run_line(format!("${{VISUAL:-${{EDITOR:-vi}}}} '{quoted}'").as_bytes());
+            .run_untyped(format!("${{VISUAL:-${{EDITOR:-vi}}}} '{quoted}'").as_bytes());
         self.shell.set_status(status);
         if let Ok(text) = std::fs::read_to_string(&path) {
             buffer.set(text.trim_end_matches('\n'));
@@ -374,7 +374,6 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
     let mut completer = Completer::default();
     let mut files = Files::default();
     let mut colors = Colors::default();
-    let mut warned_of_jobs = false;
     // A shell that has read what its user wants kept of the history tidies the file.
     let mut tidies = startup == Startup::File;
     loop {
@@ -425,9 +424,7 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
                 continue;
             }
             Ok(Outcome::Eof) => {
-                if shell.has_stopped_jobs() && !warned_of_jobs {
-                    eprintln!("ponsh: there are stopped jobs");
-                    warned_of_jobs = true;
+                if !shell.may_end() {
                     continue;
                 }
                 eprintln!("exit");
@@ -438,7 +435,6 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
                 return;
             }
         };
-        warned_of_jobs = false;
         if line.trim().is_empty() {
             continue;
         }

@@ -94,6 +94,10 @@ const INVALID: &[(&str, &str)] = &[
     ("a | | b", "syntax error at byte 4, expected a command"),
     ("a | ! b", "syntax error at byte 4, expected a command"),
     ("! }", "syntax error at byte 2, expected a command"),
+    ("(time)", "syntax error at byte 5, expected a command"),
+    ("time | a", "syntax error at byte 5, expected a command"),
+    ("! && a", "syntax error at byte 2, expected a command"),
+    ("time;;", "syntax error at byte 4, expected a command"),
     ("a | fi", "syntax error at byte 4, expected a command"),
     ("a && done", "syntax error at byte 5, expected a command"),
     (
