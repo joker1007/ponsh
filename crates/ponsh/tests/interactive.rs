@@ -454,6 +454,22 @@ fn a_program_run_through_command_is_a_job_of_its_own() {
 }
 
 #[test]
+fn the_interrupt_key_leaves_a_select() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("select x in a b; do echo \"<$x>\"; done; echo not reached\r");
+    terminal.expect("#? ");
+    terminal.send("2\r");
+    terminal.expect("<b>\r\n#? ");
+    // The shell waits for the answer when the key comes.
+    std::thread::sleep(Duration::from_millis(100));
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    terminal.run("echo status:$?", "status:130");
+    assert!(!terminal.unseen().contains("not reached"));
+}
+
+#[test]
 fn a_background_job_that_reads_the_terminal_is_stopped() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

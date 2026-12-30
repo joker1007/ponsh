@@ -952,10 +952,11 @@ impl Shell {
                     .lookup("PS3")
                     .map_or_else(|| b"#? ".to_vec(), Cow::into_owned);
                 let _ = ponsh_sys::write_all(ponsh_sys::STDERR, &prompt);
-                let line = read_line(ponsh_sys::STDIN);
+                let line = builtins::read::line_of_input(shell)?;
                 shell.end_if_told();
                 let Some(line) = line else {
-                    let _ = ponsh_sys::write_all(ponsh_sys::STDERR, b"\n");
+                    // Not where the prompt is, but that is what bash does.
+                    let _ = ponsh_sys::write_all(ponsh_sys::STDOUT, b"\n");
                     ended = true;
                     return Ok(false);
                 };
@@ -2652,20 +2653,6 @@ const MAX_INTERPRETER_LINE: u64 = 256;
 
 /// Where the descriptors of the pipes to coprocesses start.
 const COPROC_FDS_FROM: Fd = 60;
-
-/// Reads a line from `fd`, a byte at a time so that nothing after it is taken. `None` at
-/// the end of the input when nothing was read.
-fn read_line(fd: Fd) -> Option<Bytes> {
-    let mut line = Bytes::new();
-    let mut byte = [0_u8];
-    loop {
-        match ponsh_sys::read(fd, &mut byte) {
-            Ok(1) if byte[0] == b'\n' => return Some(line),
-            Ok(1) => line.push(byte[0]),
-            _ => return (!line.is_empty()).then_some(line),
-        }
-    }
-}
 
 /// The menu of `select` for `items` on a terminal `columns` wide: numbered, and in columns
 /// that read downward when it does not fit on as many lines as there are items.

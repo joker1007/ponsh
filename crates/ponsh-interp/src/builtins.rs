@@ -26,7 +26,7 @@ mod history;
 mod jobs;
 mod line;
 mod printf;
-mod read;
+pub(crate) mod read;
 mod ulimit;
 
 /// A builtin command. The first argument is the name it was called by. The result is the

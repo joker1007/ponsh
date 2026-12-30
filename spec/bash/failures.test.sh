@@ -53,3 +53,15 @@ told
 1
 told
 ## END
+
+#### select says that it cannot read the answer
+select x in a; do echo no; done </ 2>/dev/null; echo $?
+select x in a; do echo no; done </ 2>&1 >/dev/null | grep -c 'Is a directory'
+echo "[$(select x in a; do echo no; done </dev/null 2>/dev/null; echo .)]"
+## STDOUT:
+
+1
+1
+[
+.]
+## END
