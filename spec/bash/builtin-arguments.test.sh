@@ -87,6 +87,42 @@ break 2
 continue 2
 ## END
 
+#### a loop count below one leaves all the loops with a failure
+f() {
+  while :; do
+    for i in 1 2; do "$@"; echo no; done
+    echo no
+  done
+  echo "$*: $?"
+}
+for count in 0 -1 '-- -3'; do
+  f break $count; f continue $count
+done
+for i in 1 2; do eval 'break 0'; echo no; done; echo "eval $?"
+for i in 1 2; do break 0 || echo no; done; echo "or $?"
+f() { while :; do break 0; done; echo "function $?"; }; f
+for i in 1 2; do f; done
+while break 0; do echo no; done; echo "condition $?"
+trap 'echo ERR' ERR; for i in 1 2; do break 0; done; trap - ERR
+(set -e; for i in 1 2; do break 0; done; echo no); echo "errexit $?"
+(set -e; for i in 1 2; do break 0 || :; done; echo "guarded $?")
+## STDOUT:
+break 0: 1
+continue 0: 1
+break -1: 1
+continue -1: 1
+break -- -3: 1
+continue -- -3: 1
+eval 1
+or 1
+function 1
+function 1
+function 1
+condition 0
+errexit 1
+guarded 1
+## END
+
 #### enable -n turns off the builtins that declare variables too
 x='1 2'
 enable -n export declare local typeset readonly

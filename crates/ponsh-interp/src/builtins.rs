@@ -494,9 +494,20 @@ fn break_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     }
     let levels = match count_operand(shell, args, 1)? {
         Some(levels) if levels >= 1 => u32::try_from(levels).unwrap_or(u32::MAX),
-        Some(_) => {
-            shell.report(format_args!("{}: loop count out of range", lossy(&args[0])));
-            return Ok(1);
+        // As in bash, this leaves all the loops.
+        Some(levels) => {
+            shell.report(format_args!(
+                "{}: {levels}: loop count out of range",
+                lossy(&args[0])
+            ));
+            shell.status = 1;
+            // It is a failure still, but the loops are left before anything looks at that.
+            let fatal = shell.options.errexit && shell.no_errexit == 0;
+            return Err(if fatal {
+                Flow::Exit
+            } else {
+                Flow::Break(shell.loop_depth)
+            });
         }
         None => {
             shell.status = 2;
