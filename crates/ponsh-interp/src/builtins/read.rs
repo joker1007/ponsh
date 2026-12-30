@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::usage;
 use crate::escape;
-use crate::exec::read_until_error;
+use crate::exec::read_into;
 use crate::shell::{Exec, Shell};
 use crate::util::{Bytes, char_width, describe, lossy, parse_int};
 
@@ -480,6 +480,27 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     Ok(status)
 }
 
+/// The next line of the input without its end, for `select`. `None` at the end of the input
+/// when nothing was read, and after an error, which is reported. The interrupt key of an
+/// interactive shell ends the wait for it.
+pub(crate) fn line_of_input(shell: &mut Shell) -> Exec<Option<Bytes>> {
+    let mut input = Input::of(ponsh_sys::STDIN, None);
+    let line = next_line(shell, &mut input, b'\n')?;
+    input.give_back();
+    match line {
+        Ok(Some(mut line)) => {
+            line.pop_if(|last| *last == b'\n');
+            Ok(Some(line))
+        }
+        Ok(None) => Ok(None),
+        Err(error) => {
+            let fd = ponsh_sys::STDIN;
+            shell.report(format_args!("select: {fd}: {}", describe(&error)));
+            Ok(None)
+        }
+    }
+}
+
 /// The next line of `input` with the delimiter that ends it, or `None` at the end. The
 /// inner error is that of reading.
 fn next_line(
@@ -580,11 +601,13 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let first = origin.unwrap_or(0);
 
     if limit == usize::MAX && callback.is_none() {
-        let (input, result) = read_until_error(fd);
-        shell.end_if_told();
-        let status = match result {
+        let mut input = Bytes::new();
+        let status = match read_into(fd, &mut input, ponsh_sys::read_or_give_up) {
             Ok(()) => 0,
-            Err(error) => unreadable(shell, fd, &error),
+            Err(error) => {
+                shell.end_if_given_up(&error)?;
+                unreadable(shell, fd, &error)
+            }
         };
         let lines = input.split_inclusive(|&byte| byte == delimiter).skip(skip);
         if origin.is_none() {

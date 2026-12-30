@@ -766,6 +766,13 @@ impl Editor {
     fn unbound(&mut self) -> Option<Input> {
         let first = *self.pending.first()?;
         match first {
+            // No sequence goes on with an escape: one starts another key, such as a paste,
+            // and what came before it is dropped alone.
+            ESCAPE if self.pending.len() > 1 && self.pending.ends_with(&[ESCAPE]) => {
+                self.pending.clear();
+                self.pushed.push_front(ESCAPE);
+                None
+            }
             ESCAPE => {
                 // A sequence for a key that is not bound is read to its end and dropped.
                 let whole = match self.pending.get(1) {

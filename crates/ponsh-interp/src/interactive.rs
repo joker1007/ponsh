@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ponsh_history::{Duplicates, Entry, History, Keeping, Stage};
 use ponsh_syntax::ast::{Arg, CommandKind};
+use ponsh_sys::Interrupts;
 
 use crate::exec::Extent;
 use crate::shell::{BASH_VERSION, Flow, JobsTold, Shell, TrapStatus};
@@ -134,6 +135,33 @@ impl Shell {
     /// the others: they are not about what runs next.
     pub fn settle_signals(&mut self) {
         let _ = self.run_pending_traps();
+    }
+
+    /// Has `run` run commands. In an interactive shell the interrupt key ends them, and until
+    /// `run` is done also what the shell itself waits for.
+    ///
+    /// Everything that runs commands while none run goes through here: at the prompt the
+    /// editor takes note of the key itself.
+    pub(crate) fn interruptible<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        if !self.interactive || self.line_runs {
+            return run(self);
+        }
+        self.line_runs = true;
+        self.heed_interrupts();
+        let result = run(self);
+        self.line_runs = false;
+        self.heed_interrupts();
+        result
+    }
+
+    /// Makes the interrupt key end what the shell itself waits for, such as the other end of a
+    /// pipe with a name, if it ends the commands that run. With a trap it does not.
+    pub(crate) fn heed_interrupts(&self) {
+        ponsh_sys::set_interrupts(if self.line_runs && !self.traps.contains_key("INT") {
+            Interrupts::EndWaits
+        } else {
+            Interrupts::AreNoted
+        });
     }
 
     /// Runs one command line that was typed. Returns whether the shell goes on.
@@ -328,7 +356,7 @@ impl Shell {
         }
         source.push(b'"');
         let status = self.status;
-        let expanded = self.expand_argument(&source);
+        let expanded = self.interruptible(|shell| shell.expand_argument(&source));
         self.status = status;
         expanded.unwrap_or(decoded)
     }

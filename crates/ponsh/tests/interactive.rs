@@ -426,6 +426,153 @@ fn arguments_that_exit_cannot_use_do_not_end_an_interactive_shell() {
     assert!(!String::from_utf8_lossy(terminal.session.output()).contains("\nnot reached"));
 }
 
+/// A program that says when it runs, and then goes on until it is ended.
+fn hold(tools: &Path) {
+    script(
+        tools,
+        "hold",
+        "#!/bin/sh\nprintf '[up]' > /dev/tty\nexec sleep 30\n",
+    );
+}
+
+#[test]
+fn a_program_run_through_command_is_a_job_of_its_own() {
+    let (home, tools) = (home(), home());
+    hold(tools.path());
+    let mut terminal = completing(home.path(), tools.path());
+    terminal.send("command hold\r");
+    terminal.expect("[up]");
+    terminal.send(CTRL_Z);
+    terminal.expect("[1]+  Stopped                    command hold");
+    terminal.expect(PROMPT);
+    terminal.run("echo status:$?", "status:148");
+    terminal.send("fg\r");
+    terminal.expect("command hold\r\n");
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    terminal.run("echo status:$?", "status:130");
+    // It is shown as it was typed, like one that is called without `command`.
+    terminal.send("command hold 'a  b' \"$HOME\" > /dev/null\r");
+    terminal.expect("[up]");
+    terminal.send(CTRL_Z);
+    terminal.expect("Stopped                    command hold 'a  b' \"$HOME\" > /dev/null\r\n");
+    terminal.expect(PROMPT);
+}
+
+#[test]
+fn the_interrupt_key_leaves_a_select() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("select x in a b; do echo \"<$x>\"; done; echo not reached\r");
+    terminal.expect("#? ");
+    terminal.send("2\r");
+    terminal.expect("<b>\r\n#? ");
+    // The shell waits for the answer when the key comes.
+    std::thread::sleep(Duration::from_millis(100));
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    terminal.run("echo status:$?", "status:130");
+    assert!(!terminal.unseen().contains("not reached"));
+}
+
+#[test]
+fn the_interrupt_key_ends_what_the_shell_itself_waits_for() {
+    let home = home();
+    unopened_pipe(home.path());
+    let mut terminal = Terminal::start(home.path());
+    for waiting in [
+        ": < pipe",
+        "cat < pipe",
+        "echo a > pipe",
+        ". ./pipe",
+        "x=$(< pipe)",
+        ". /dev/tty",
+        "x=$(< /dev/tty)",
+        "mapfile x",
+        "mapfile -n 1 x",
+        "read x",
+        "read -s x",
+    ] {
+        // The key comes at any moment: before the shell waits, and while it does.
+        for pause in [0, 100, 20_000] {
+            terminal.send(&format!("printf '<%s>' up; {waiting}; echo not reached\r"));
+            terminal.expect("<up>");
+            std::thread::sleep(Duration::from_micros(pause));
+            terminal.send(CTRL_C);
+            terminal.expect(PROMPT);
+            terminal.run("echo status:$?", "status:130");
+        }
+    }
+    assert!(!String::from_utf8_lossy(terminal.session.output()).contains("\r\nnot reached"));
+}
+
+/// Makes a pipe with the name `pipe` in `home`, which nobody opens the other end of.
+fn unopened_pipe(home: &Path) {
+    let made = Command::new("mkfifo").arg(home.join("pipe")).status();
+    assert!(made.expect("mkfifo runs").success());
+}
+
+#[test]
+fn the_interrupt_key_ends_a_wait_of_the_functions_the_shell_calls() {
+    let home = home();
+    unopened_pipe(home.path());
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("stuck() { printf '<%s>' up; : < ~/pipe; echo not reached; }\r");
+    terminal.expect(PROMPT);
+    let interrupt = |terminal: &mut Terminal| {
+        terminal.expect("<up>");
+        std::thread::sleep(Duration::from_millis(50));
+        terminal.send(CTRL_C);
+    };
+    // A widget: the line that is edited stays.
+    terminal.send("zle -N stuck; bindkey '^Xw' stuck\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo ab\x18w");
+    interrupt(&mut terminal);
+    terminal.run("c", "abc");
+    // A completion: only that is given up.
+    terminal.send("complete -F stuck tool; tool() { echo \"got $1\"; }\r");
+    terminal.expect(PROMPT);
+    terminal.send("tool x\t");
+    interrupt(&mut terminal);
+    terminal.run("y", "got xy");
+    // What runs before the prompt.
+    terminal.send("hook add precmd stuck\r");
+    interrupt(&mut terminal);
+    terminal.expect(PROMPT);
+    terminal.send("hook remove precmd stuck; echo alive\r");
+    terminal.expect("\r\nalive\r\n");
+    terminal.expect(PROMPT);
+    let output = String::from_utf8_lossy(terminal.session.output()).into_owned();
+    assert!(!output.contains("not reached\r\n"), "{output:?}");
+}
+
+#[test]
+fn the_interrupt_key_ends_a_wait_of_a_startup_file_and_of_a_command_string() {
+    let home = home();
+    unopened_pipe(home.path());
+    let stuck = "printf '<%s>' up; : < ~/pipe; echo not reached";
+    let mut terminal = Terminal::start_script(
+        home.path(),
+        &format!("ponsh --norc -i -c \"{stuck}\"; echo status:$?"),
+    );
+    terminal.expect("<up>");
+    std::thread::sleep(Duration::from_millis(50));
+    terminal.send(CTRL_C);
+    terminal.expect("status:130\r\n");
+    std::fs::write(home.path().join(".ponshrc"), stuck).expect("the scratch directory is ours");
+    let mut terminal = Terminal::spawn(home.path(), &[], {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ponsh"));
+        command.arg("-i");
+        command
+    });
+    terminal.expect("<up>");
+    std::thread::sleep(Duration::from_millis(50));
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    terminal.run("echo alive", "alive");
+}
+
 #[test]
 fn a_background_job_that_reads_the_terminal_is_stopped() {
     let home = home();
@@ -2204,6 +2351,26 @@ fn a_terminal_that_can_only_print_lists_what_a_word_can_become() {
     terminal.expect(PROMPT);
     terminal.send("echo \"${COMP_LINE-none} ${COMP_CWORD-none} ${COMPREPLY-none}\"\r");
     terminal.expect("\r\nnone none none\r\n");
+    terminal.expect(PROMPT);
+}
+
+#[test]
+fn an_escape_right_before_the_sequence_of_a_key_does_not_break_that() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    // What is pasted would run at its first line if its start were not seen.
+    terminal.send("\x1b\x1b[200~echo p:$((1))\recho p:$((2))\x1b[201~");
+    terminal.run("", "p:1\r\np:2");
+    // The start of the sequence of another key, which goes no further, is no better.
+    for start in ["\x1b[", "\x1bO", "\x1b[1;"] {
+        terminal.send(&format!(
+            "{start}\x1b[200~echo p:$((1))\recho p:$((2))\x1b[201~"
+        ));
+        terminal.run("", "p:1\r\np:2");
+    }
+    // The same for an arrow: it is the key, and not the text `[D`.
+    terminal.send("echo ac\x1b\x1b[Db\r");
+    terminal.expect("\r\nabc\r\n");
     terminal.expect(PROMPT);
 }
 

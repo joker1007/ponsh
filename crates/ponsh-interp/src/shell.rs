@@ -122,7 +122,7 @@ pub(crate) enum Interrupted {
 impl Interrupted {
     /// The text of the command as `BASH_COMMAND` has it: the whole of a simple command, and
     /// of a loop or a `case` only what comes before its body.
-    fn text(&self, options: ParseOptions) -> Bytes {
+    pub(crate) fn text(&self, options: ParseOptions) -> Bytes {
         let (source, heredocs, range) = match self {
             Interrupted::Text(text) => return text.clone(),
             Interrupted::Source {
@@ -418,6 +418,9 @@ pub struct Shell {
     pub(crate) traps_armed: bool,
     /// Whether signals that would end the shell are caught, for the `EXIT` trap to run first.
     pub(crate) ending_armed: bool,
+    /// Whether this is an interactive shell that runs commands, which the interrupt key ends.
+    /// [`Shell::interruptible`] says so.
+    pub(crate) line_runs: bool,
     /// Where `getopts` stopped: the value of `OPTIND` and the offset in that word.
     pub(crate) getopts_state: (usize, usize),
     pub(crate) loop_depth: u32,
@@ -552,6 +555,7 @@ impl Shell {
             call_stack: Vec::new(),
             traps_armed: false,
             ending_armed: false,
+            line_runs: false,
             getopts_state: (1, 0),
             loop_depth: 0,
             source_depth: 0,

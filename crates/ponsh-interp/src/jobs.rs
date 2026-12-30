@@ -507,6 +507,8 @@ impl Shell {
         }
         self.interactive = false;
         self.terminal = None;
+        self.line_runs = false;
+        self.heed_interrupts();
     }
 
     /// Whether the interrupt key was hit and has not ended the command line yet. Never if

@@ -10,6 +10,7 @@ use ponsh_expand::arith::{self, ArithError};
 use crate::escape::{self, Dialect};
 use crate::exec::{Assign, Rhs};
 use crate::interactive::CommandSearch;
+use crate::jobs::Ground;
 use crate::shell::{Exec, Flow, Shell, TrapStatus};
 use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int};
 use crate::vars::{Hidden, Value, Var};
@@ -25,7 +26,7 @@ mod history;
 mod jobs;
 mod line;
 mod printf;
-mod read;
+pub(crate) mod read;
 mod ulimit;
 
 /// A builtin command. The first argument is the name it was called by. The result is the
@@ -1102,10 +1103,10 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         candidates.chain([name.clone()]).find(is_file)
     };
     let text = path.as_ref().map(|path| crate::exec::read_file(path));
-    shell.end_if_told();
     let text = match text {
         Some(Ok(text)) => text,
         Some(Err(error)) => {
+            shell.end_if_given_up(&error)?;
             shell.report(format_args!("{}: {}", lossy(name), describe(&error)));
             return Ok(1);
         }
@@ -1268,6 +1269,7 @@ fn trap(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     }
     shell.debug_armed = shell.traps.contains_key("DEBUG");
     shell.arm_ending_signals();
+    shell.heed_interrupts();
     Ok(status)
 }
 
@@ -2663,7 +2665,7 @@ fn declare_variable(
 
 impl Shell {
     /// Runs the command `args` without looking for a function of that name: a builtin, or a
-    /// program.
+    /// program, which is a job of its own like one that is called without `command`.
     pub(crate) fn run_argv(&mut self, args: &[Bytes]) -> Exec {
         if declares(self, &args[0]) {
             self.status = declare(self, args, Vec::new(), &mut Hidden::new())?;
@@ -2678,15 +2680,17 @@ impl Shell {
             self.status = 127;
             return Ok(());
         };
-        match self.fork()? {
-            ponsh_sys::Fork::Child => {
-                let status = self.exec_program(&path, args);
-                ponsh_sys::exit(status)
-            }
-            ponsh_sys::Fork::Parent(pid) => {
-                self.status = self.wait_foreground([pid])[0];
-                Ok(())
-            }
+        let environment = self.environment();
+        let mut launch = self.launch(Ground::Fore);
+        if self.spawn_in(&mut launch, &path, args, &environment)? {
+            // Only a job has a text.
+            let text = launch.group().map(|_| {
+                let text = self.interrupted(None).text(self.parse_options());
+                lossy(&text).into_owned()
+            });
+            let statuses = self.wait_launch(launch, || text.unwrap_or_default())?;
+            self.status = statuses.last().copied().unwrap_or(0);
         }
+        Ok(())
     }
 }

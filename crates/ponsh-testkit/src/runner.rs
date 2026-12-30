@@ -55,6 +55,13 @@ impl Shell {
         self
     }
 
+    /// The command that starts the shell with its arguments and nothing else.
+    pub(crate) fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(&self.args);
+        command
+    }
+
     /// Splits a command line such as `bash --norc` on whitespace.
     ///
     /// Returns `None` when the line holds no program. Quoting is not interpreted.

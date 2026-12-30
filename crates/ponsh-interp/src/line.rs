@@ -203,7 +203,7 @@ impl Shell {
             self.report(format_args!("{}: no such function", lossy(name)));
             return Ok(127);
         };
-        self.call_function(&function, args)?;
+        self.interruptible(|shell| shell.call_function(&function, args))?;
         Ok(self.status)
     }
 
