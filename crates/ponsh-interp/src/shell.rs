@@ -1120,6 +1120,7 @@ impl Shell {
         let var = self.vars.entry(&name);
         var.exported |= allexport;
         var.bare = false;
+        var.temporary = false;
         // Without a subscript, an array is assigned at its element zero.
         let key = key.unwrap_or_else(|| match var.value {
             Some(Value::Assoc(_)) => Key::Text(b"0".to_vec()),

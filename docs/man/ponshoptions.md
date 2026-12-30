@@ -129,7 +129,8 @@ These options of bash are taken and listed, so that scripts go on, but change no
 - `notify`: The end of a job is told before the next prompt.
 - `onecmd`: The shell goes on after one command.
 - `physical`: Use `cd -P`.
-- `posix`: The rules are always those of bash.
+- `posix`: The rules are always those of bash, but an assignment in front of a special
+  builtin, such as `:`, `eval` or `export`, stays after it, as POSIX asks.
 - `privileged`: It changes nothing.
 - `vi`: There is no vi mode.
 

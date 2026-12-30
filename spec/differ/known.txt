@@ -117,7 +117,3 @@ readonly x ... declare
 # #24
 # A `local` of the name of a readonly variable hides it.
 readonly x ... local x
-
-# #22
-# An assignment in front of `let` hides what `let` assigns.
-x=a let

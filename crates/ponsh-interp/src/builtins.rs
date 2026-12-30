@@ -319,6 +319,38 @@ pub(crate) fn declares(shell: &Shell, name: &[u8]) -> bool {
     is_declaration(name) && !shell.disabled_builtins.contains(name)
 }
 
+/// Returns whether `name` is a builtin that POSIX calls special: an assignment in front of it
+/// stays in the POSIX mode.
+pub(crate) fn is_special(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b":" | b"."
+            | b"source"
+            | b"break"
+            | b"continue"
+            | b"eval"
+            | b"exec"
+            | b"exit"
+            | b"export"
+            | b"readonly"
+            | b"return"
+            | b"set"
+            | b"shift"
+            | b"times"
+            | b"trap"
+            | b"unset"
+    )
+}
+
+/// Returns whether what the command `args` assigns goes to the variables behind those of the
+/// assignments in front of it. In bash, that is so for builtins that are given the name of a
+/// variable as an option or in an expression, and not for `read` and `mapfile`.
+pub(crate) fn writes_through(args: &[Bytes]) -> bool {
+    let mut words = args.iter().map(Vec::as_slice);
+    let through = words.find(|word| !matches!(*word, b"command" | b"builtin" | b"-p" | b"--"));
+    matches!(through, Some(b"let" | b"printf" | b"getopts" | b"wait"))
+}
+
 /// How many words come before the name of a declaration builtin in `args`: `command` and
 /// `builtin` with their options, or none. `None` if `args` is another command.
 pub(crate) fn words_before_declaration(shell: &Shell, args: &[Bytes]) -> Option<usize> {

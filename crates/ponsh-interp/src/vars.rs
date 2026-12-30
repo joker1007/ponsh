@@ -34,6 +34,9 @@ pub(crate) struct Var {
     /// Declared as an associative array and not given a value since. `declare -p` tells it
     /// from one that was assigned an empty list.
     pub(crate) bare: bool,
+    /// Has the value of an assignment in front of the command that runs, and nothing has
+    /// assigned to it since.
+    pub(crate) temporary: bool,
 }
 
 impl Var {
@@ -278,6 +281,16 @@ impl Vars {
         self.watched_changes += u64::from(is_watched(name));
         self.export_changes += 1;
         true
+    }
+
+    /// Puts `other` in the place of the variable `name`, and that into `other`.
+    pub(crate) fn exchange(&mut self, name: &str, other: &mut Option<Var>) {
+        let shown = self.table.remove(name);
+        if let Some(var) = std::mem::replace(other, shown) {
+            self.table.insert(name.to_owned(), var);
+        }
+        self.watched_changes += u64::from(is_watched(name));
+        self.export_changes += 1;
     }
 
     /// Every variable, in no particular order.

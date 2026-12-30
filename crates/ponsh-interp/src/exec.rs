@@ -1465,7 +1465,10 @@ impl Shell {
                 self.trace_temporary(chunk, assignment, &name);
             }
             match applied {
-                Ok(()) => self.vars.set_exported(&name, true),
+                Ok(()) => {
+                    self.vars.set_exported(&name, true);
+                    self.vars.entry(&name).temporary = true;
+                }
                 // The command runs without it.
                 Err(error) => {
                     self.report(format_args!("{error}"));
@@ -1492,6 +1495,60 @@ impl Shell {
                     self.vars.remove(&name);
                 }
             }
+        }
+    }
+
+    /// Makes the redirections of a command with `assignments` in front of it, which have
+    /// hidden what is in `hidden`. As in bash, what the redirections expand and assign is what
+    /// was there before.
+    fn redirect_behind(
+        &mut self,
+        chunk: &Chunk,
+        redirects: &[Redirect],
+        hidden: &mut Hidden,
+        make: impl FnOnce(&mut Self, &Chunk, &[Redirect]) -> Exec<bool>,
+    ) -> Exec<bool> {
+        if hidden.is_empty() || redirects.is_empty() {
+            return make(self, chunk, redirects);
+        }
+        for (name, var) in hidden.iter_mut().rev() {
+            if let Some(var) = var {
+                // An assignment takes the mark away.
+                var.temporary = true;
+            }
+            self.vars.exchange(name, var);
+        }
+        let result = make(self, chunk, redirects);
+        for (name, var) in hidden.iter_mut() {
+            self.vars.exchange(name, var);
+            // What a redirection has assigned is also what the command sees.
+            if let Some(written) = var.as_ref().filter(|var| !var.temporary) {
+                self.vars.entry(name).value.clone_from(&written.value);
+            }
+        }
+        result
+    }
+
+    /// Has what a builtin assigned to the variables of the assignments in front of it stay
+    /// in the variables that these have hidden.
+    fn keep_written(&self, hidden: &mut Hidden) {
+        for (name, outer) in hidden {
+            match self.vars.get(name) {
+                Some(var) if var.temporary => {}
+                Some(var) => outer.get_or_insert_default().value.clone_from(&var.value),
+                None => *outer = None,
+            }
+        }
+    }
+
+    /// Ends the assignments in front of the command `name`. In the POSIX mode, those in front
+    /// of some builtins stay.
+    fn end_temporary(&mut self, name: &[u8], hidden: Hidden) {
+        let stay = !hidden.is_empty()
+            && builtins::is_special(name)
+            && self.other_options.get("posix") == Some(&true);
+        if !stay {
+            self.pop_temporary(hidden);
         }
     }
 
@@ -1881,7 +1938,7 @@ impl Shell {
             return self.run_assignments(chunk, command, simple);
         }
         // The assignments are the shell's to expand, also for a program: what that changes stays.
-        let hidden = if simple.assignments.is_empty() {
+        let mut hidden = if simple.assignments.is_empty() {
             Hidden::new()
         } else {
             self.push_temporary(chunk, &simple.assignments)?
@@ -1891,7 +1948,13 @@ impl Shell {
         }
         if let Some(function) = self.functions.get(&args[0]).map(Rc::clone) {
             let mut saved = Vec::new();
-            let result = match self.redirect(chunk, &command.redirects, Some(&mut saved)) {
+            let redirected = self.redirect_behind(
+                chunk,
+                &command.redirects,
+                &mut hidden,
+                |shell, chunk, all| shell.redirect(chunk, all, Some(&mut saved)),
+            );
+            let result = match redirected {
                 Ok(true) => {
                     args.remove(0);
                     self.call_function(&function, args)
@@ -1908,26 +1971,38 @@ impl Shell {
                 // Behind `command` or `builtin`, an assignment is a word as any other.
                 declared.clear();
             }
-            let mut hidden = hidden;
             let mut saved = Vec::new();
-            let result = match self.redirect(chunk, &command.redirects, Some(&mut saved)) {
+            let redirected = self.redirect_behind(
+                chunk,
+                &command.redirects,
+                &mut hidden,
+                |shell, chunk, all| shell.redirect(chunk, all, Some(&mut saved)),
+            );
+            let result = match redirected {
                 Ok(true) => builtins::declare(self, &args[before..], declared, &mut hidden)
                     .map(|status| self.status = status),
                 Ok(false) => Ok(()),
                 Err(flow) => Err(flow),
             };
             self.restore(saved);
-            self.pop_temporary(hidden);
+            self.end_temporary(&args[0], hidden);
             return result;
         }
         if let Some(builtin) = builtins::enabled(self, &args[0]) {
             let mut saved = Vec::new();
             let is_exec = builtins::is_exec(&args);
-            let redirected = if is_exec {
-                self.redirect_for_exec(chunk, &command.redirects, &mut saved)
-            } else {
-                self.redirect(chunk, &command.redirects, Some(&mut saved))
-            };
+            let redirected = self.redirect_behind(
+                chunk,
+                &command.redirects,
+                &mut hidden,
+                |shell, chunk, all| {
+                    if is_exec {
+                        shell.redirect_for_exec(chunk, all, &mut saved)
+                    } else {
+                        shell.redirect(chunk, all, Some(&mut saved))
+                    }
+                },
+            );
             // Those of exec without a command stay in effect, if all of them could be made.
             let stay = is_exec && redirected == Ok(true);
             let result = match redirected {
@@ -1940,7 +2015,10 @@ impl Shell {
             } else {
                 self.restore(saved);
             }
-            self.pop_temporary(hidden);
+            if !hidden.is_empty() && builtins::writes_through(&args) {
+                self.keep_written(&mut hidden);
+            }
+            self.end_temporary(&args[0], hidden);
             return result;
         }
         self.run_external(chunk, command, simple, &args, hidden, spawn)
