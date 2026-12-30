@@ -433,6 +433,7 @@ impl Shell {
                 // may read that, and job control stops what reads the terminal.
                 if !launch.is_job()
                     && !self.input_given
+                    && !asks_for_input(list)
                     && let Ok(null) = ponsh_sys::open(c"/dev/null", ponsh_sys::OpenMode::Read)
                     && null != ponsh_sys::STDIN
                 {
@@ -2061,8 +2062,19 @@ fn sorted(environment: &Strings) -> Vec<&[u8]> {
     strings
 }
 
+/// Whether `list`, run in the background, is to have the input of the shell. As in bash, that is
+/// a pipeline, or one command with a redirection of its input, as `<&0` is one of the input
+/// that the shell has.
+fn asks_for_input(list: &AndOrList) -> bool {
+    let pipeline = &list.first;
+    list.rest.is_empty()
+        && (!pipeline.rest.is_empty()
+            || pipeline.timed.is_none() && gives_input(&pipeline.first.redirects))
+}
+
 /// Whether `redirects` give a command input to read. As in bash, one that opens a file for
-/// reading does whatever its descriptor is, and a copy only if it is the standard input.
+/// reading does whatever its descriptor is, and a copy only if it is the standard input. Bash
+/// leaves out those that move a descriptor, as `<&3-`.
 fn gives_input(redirects: &[Redirect]) -> bool {
     redirects.iter().any(|redirect| match redirect.op {
         RedirectOp::Input
