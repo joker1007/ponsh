@@ -10,6 +10,7 @@ use ponsh_expand::arith::{self, ArithError};
 use crate::escape::{self, Dialect};
 use crate::exec::{Assign, Rhs};
 use crate::interactive::CommandSearch;
+use crate::jobs::Ground;
 use crate::shell::{Exec, Flow, Shell, TrapStatus};
 use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int};
 use crate::vars::{Hidden, Value, Var};
@@ -2663,7 +2664,7 @@ fn declare_variable(
 
 impl Shell {
     /// Runs the command `args` without looking for a function of that name: a builtin, or a
-    /// program.
+    /// program, which is a job of its own like one that is called without `command`.
     pub(crate) fn run_argv(&mut self, args: &[Bytes]) -> Exec {
         if declares(self, &args[0]) {
             self.status = declare(self, args, Vec::new(), &mut Hidden::new())?;
@@ -2678,15 +2679,18 @@ impl Shell {
             self.status = 127;
             return Ok(());
         };
-        match self.fork()? {
-            ponsh_sys::Fork::Child => {
-                let status = self.exec_program(&path, args);
-                ponsh_sys::exit(status)
-            }
-            ponsh_sys::Fork::Parent(pid) => {
-                self.status = self.wait_foreground([pid])[0];
-                Ok(())
-            }
+        let environment = self.environment();
+        let mut launch = self.launch(Ground::Fore);
+        if self.spawn_in(&mut launch, &path, args, &environment)? {
+            let text = || {
+                let words = [b"command".to_vec()]
+                    .into_iter()
+                    .chain(args.iter().cloned());
+                lossy(&words.collect::<Vec<_>>().join(&b' ')).into_owned()
+            };
+            let statuses = self.wait_launch(launch, text)?;
+            self.status = statuses.last().copied().unwrap_or(0);
         }
+        Ok(())
     }
 }

@@ -426,6 +426,33 @@ fn arguments_that_exit_cannot_use_do_not_end_an_interactive_shell() {
     assert!(!String::from_utf8_lossy(terminal.session.output()).contains("\nnot reached"));
 }
 
+/// A program that says when it runs, and then goes on until it is ended.
+fn hold(tools: &Path) {
+    script(
+        tools,
+        "hold",
+        "#!/bin/sh\nprintf '[up]' > /dev/tty\nexec sleep 30\n",
+    );
+}
+
+#[test]
+fn a_program_run_through_command_is_a_job_of_its_own() {
+    let (home, tools) = (home(), home());
+    hold(tools.path());
+    let mut terminal = completing(home.path(), tools.path());
+    terminal.send("command hold\r");
+    terminal.expect("[up]");
+    terminal.send(CTRL_Z);
+    terminal.expect("[1]+  Stopped                    command hold");
+    terminal.expect(PROMPT);
+    terminal.run("echo status:$?", "status:148");
+    terminal.send("fg\r");
+    terminal.expect("command hold\r\n");
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    terminal.run("echo status:$?", "status:130");
+}
+
 #[test]
 fn a_background_job_that_reads_the_terminal_is_stopped() {
     let home = home();
