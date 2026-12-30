@@ -130,10 +130,15 @@ fn time_format(escape: char, rest: &mut Peekable<Chars<'_>>) -> Option<String> {
 }
 
 impl Shell {
+    /// Runs the traps of the signals that arrived while no command line ran, and forgets
+    /// the others: they are not about what runs next.
+    pub fn settle_signals(&mut self) {
+        let _ = self.run_pending_traps();
+    }
+
     /// Runs one command line that was typed. Returns whether the shell goes on.
     pub fn run_line(&mut self, source: &[u8]) -> ControlFlow<()> {
-        // A signal that arrived while the line was typed is not about this command.
-        let _ = self.run_pending_traps();
+        self.settle_signals();
         // Nor is what `fc` ran for a line that was kept out of the history.
         self.line.reran.clear();
         match self.run_lines(source, Extent::TopLevel) {

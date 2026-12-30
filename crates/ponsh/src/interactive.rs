@@ -416,6 +416,8 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
         };
         let unfinished = typing.pending.take();
         prompter.keep(unfinished);
+        // Before anything runs a program, which would take such a signal for its own.
+        shell.settle_signals();
         let line = match read {
             Ok(Outcome::Line(line)) => line,
             Ok(Outcome::Interrupted) => {
