@@ -109,8 +109,12 @@ letter: `set -e` and `set +e`. `set -o` alone lists all of them.
 - `nounset`: `-u`: a parameter that is not set is an error.
 - `pipefail`: The status of a pipeline is that of the last command in it that failed.
 - `verbose`: `-v`: input is written to the standard error as it is read.
-- `xtrace`: `-x`: each command is written before it runs, after the value of `PS4`,
-  which is not expanded.
+- `xtrace`: `-x`: each command is written to the standard error before it runs, with what
+  its words expand to. So are assignments, the tests of `[[ ]]`, expressions, and the first
+  line of `for`, `case` and `select`. In front stands the value of `PS4`, which is expanded
+  as a prompt is. Its first character is there once more for each command substitution,
+  `eval`, `.` or trap that the command is in. The `EXIT` trap of the shell itself does not
+  count, only that of a subshell.
 
 ## Without effect
 

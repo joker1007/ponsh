@@ -119,28 +119,15 @@ set -u ... GROUPS
 # `read` empties its variable also when the input is closed.
 read ... <&-
 
-# #16
-# The DEBUG trap runs less often than in bash, as for the conditions of loops.
-stdout: DEBUG
-
 # #23
 # {v}>&- without a number in v is no error.
 {v}>&-
 
-# #17, #21
-# Text with control characters: `trap` quotes it with $'...' and `declare -p` does not.
-trap ' ... \n ... trap
+# #21
+# Text with control characters: `declare -p` does not quote it with $'...'.
 stdout: $( ... declare -p x
 stdout: \tb' ... declare -p x
 stdout: \tb' ... declare -p a
-
-# #17
-# `trap` in a trap does not list that one.
-trap 'trap
-
-# #17
-# `trap` lists the signals after DEBUG and the like.
-USR1 ... DEBUG\ntrap
 
 # #24
 # `read` into a readonly variable gives up the line, and `getopts` writes to it.

@@ -1,21 +1,21 @@
-//! The text of commands and functions as the shell shows them: `declare -f`, `type` and
-//! `jobs`.
+//! The text of commands and functions as the shell shows them: `declare -f`, `type`, `jobs`,
+//! `BASH_COMMAND` and `set -x`.
 //!
 //! With the feature `bash-format` they are laid out as bash lays them out. Without it a
-//! function is written in the layout of ponsh, and a job as its source has it.
+//! function is written in the layout of ponsh, and a command as its source has it.
 
 #[cfg(feature = "bash-format")]
 pub(crate) use ponsh_bashfmt::{
     and_or_as_bash as and_or, command_as_bash as command, function_as_bash as function,
-    pipeline_as_bash as pipeline,
+    head_as_bash as head, pipeline_as_bash as pipeline,
 };
 
 #[cfg(not(feature = "bash-format"))]
-pub(crate) use as_written::{and_or, command, function, pipeline};
+pub(crate) use as_written::{and_or, command, function, head, pipeline};
 
 #[cfg(not(feature = "bash-format"))]
 mod as_written {
-    use ponsh_syntax::ast::{AndOrList, Command, HereDoc, Pipeline};
+    use ponsh_syntax::ast::{AndOrList, Command, CommandKind, HereDoc, Pipeline};
 
     pub(crate) use ponsh_syntax::print_function as function;
 
@@ -36,6 +36,23 @@ mod as_written {
     /// The source of `command`.
     pub(crate) fn command(command: &Command, _heredocs: &[HereDoc], source: &[u8]) -> Vec<u8> {
         between(command, command, source)
+    }
+
+    /// The source of `command`, of a `for`, a `select` and a `case` only up to the body.
+    pub(crate) fn head(command: &Command, heredocs: &[HereDoc], source: &[u8]) -> Vec<u8> {
+        let (end, rest): (_, &[u8]) = match &command.kind {
+            CommandKind::For(head) | CommandKind::Select(head) => {
+                match head.words.as_ref().map(|words| words.last()) {
+                    Some(Some(word)) => (word.span.end, b""),
+                    Some(None) => (head.variable.end, b" in "),
+                    None => (head.variable.end, b" in \"$@\""),
+                }
+            }
+            CommandKind::Case(head) => (head.subject.span.end, b" in "),
+            _ => return self::command(command, heredocs, source),
+        };
+        let range = command.span.start as usize..end as usize;
+        [source.get(range).unwrap_or_default(), rest].concat()
     }
 
     /// The last command of `pipeline`.

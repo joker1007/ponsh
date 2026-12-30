@@ -57,9 +57,11 @@ def quoteAnsiC (t : List Nat) : List Nat := 36 :: 39 :: (t.flatMap ansiByte ++ [
 /-- How a byte is written between `'` and `'`: a quote ends the string and starts another. -/
 def singleByte (b : Nat) : List Nat := if b = 39 then [39, 92, 39, 39] else [b]
 
-/-- `quote_single` -/
+/-- `quote_single`. A quote alone gets a backslash. -/
 def quoteSingle (t : List Nat) : List Nat :=
-  if t.any isControl then quoteAnsiC t else 39 :: (t.flatMap singleByte ++ [39])
+  if t.any isControl then quoteAnsiC t
+  else if t = [39] then [92, 39]
+  else 39 :: (t.flatMap singleByte ++ [39])
 
 def backslashFrom (prev : Option Nat) : List Nat → List Nat
   | [] => []
@@ -334,7 +336,11 @@ theorem readRest_quoteSingle {prev : Option Nat} {t rest : List Nat} (h0 : 0 ∉
   unfold quoteSingle
   split
   · exact readRest_ansiC h0 hr
-  · simpa using readRest_singles t.length t prev rest (Nat.le_refl _) hr
+  · split
+    · next h =>
+      subst h
+      simp [readRest_escaped (b := 39) (t := rest) (by decide) (by decide), readRest_ends hr]
+    · simpa using readRest_singles t.length t prev rest (Nat.le_refl _) hr
 
 theorem readRest_plain {prev : Option Nat} {b : Nat} {t : List Nat} (hm : isMeta b = false)
     (ha : isActive prev b = false) :
@@ -408,7 +414,9 @@ theorem quoteSingle_starts (t : List Nat) : Starts (quoteSingle t) := by
   unfold quoteSingle
   split
   · exact ⟨36, _, rfl, by decide⟩
-  · exact ⟨39, _, rfl, by decide⟩
+  · split
+    · exact ⟨92, _, rfl, by decide⟩
+    · exact ⟨39, _, rfl, by decide⟩
 
 theorem quoteBackslash_starts (t : List Nat) : Starts (quoteBackslash t) := by
   unfold quoteBackslash

@@ -4,14 +4,15 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::rc::Rc;
 use std::time::Instant;
 
 use ponsh_expand::arith::{self, ArithError, Expr};
 use ponsh_expand::split::Ifs;
-use ponsh_syntax::Span;
-use ponsh_syntax::ast::{Command, HereDoc};
+use ponsh_syntax::ast::{Command, HereDoc, RedirectTarget};
+use ponsh_syntax::{ParseOptions, Span};
 use ponsh_sys::Pid;
 
 use crate::jobs::Jobs;
@@ -89,6 +90,64 @@ pub(crate) struct Position {
     /// How many lines come before the first one of the text: the text of `eval`, of an alias
     /// or of a trap is numbered from the line where it runs.
     pub(crate) lines_before: i64,
+}
+
+/// A command that a trap comes in front of or after. How it is shown is worked out only when
+/// `BASH_COMMAND` asks for it.
+#[derive(Debug, Clone)]
+pub(crate) enum Interrupted {
+    /// The command at `range` of `source`.
+    Source {
+        source: Rc<[u8]>,
+        /// The here-documents of the source, if they are known.
+        heredocs: Option<Rc<[HereDoc]>>,
+        range: Range<usize>,
+    },
+    /// A part of a command, as it is shown.
+    Text(Bytes),
+}
+
+impl Interrupted {
+    /// The text of the command as `BASH_COMMAND` has it: the whole of a simple command, and
+    /// of a loop or a `case` only what comes before its body.
+    fn text(&self, options: ParseOptions) -> Bytes {
+        let (source, heredocs, range) = match self {
+            Interrupted::Text(text) => return text.clone(),
+            Interrupted::Source {
+                source,
+                heredocs,
+                range,
+            } => (source, heredocs.as_deref().unwrap_or_default(), range),
+        };
+        let written = source.get(range.clone()).unwrap_or_default();
+        // The texts of the here-documents come after the line that the command is on.
+        let mut text = written.to_vec();
+        let mut documents = 0;
+        for document in heredocs {
+            let body = document.body.span.start as usize..document.terminator.end as usize;
+            if range.contains(&(document.delimiter.span.start as usize)) && body.start >= range.end
+            {
+                text.push(b'\n');
+                text.extend_from_slice(source.get(body).unwrap_or_default());
+                documents += 1;
+            }
+        }
+        let shown = ponsh_syntax::parse_with(&text, options)
+            .ok()
+            .and_then(|script| {
+                let [item] = script.items.as_slice() else {
+                    return None;
+                };
+                let command = &item.list.first.first;
+                let wanted = command
+                    .redirects
+                    .iter()
+                    .filter(|redirect| matches!(redirect.target, RedirectTarget::HereDoc(_)));
+                (wanted.count() <= documents)
+                    .then(|| crate::shown::head(command, &script.heredocs, &text))
+            });
+        shown.unwrap_or_else(|| written.to_vec())
+    }
 }
 
 impl Position {
@@ -297,6 +356,8 @@ pub struct Shell {
     pub(crate) shopts: Shopts,
     /// The commands of `trap`, by condition: `EXIT`, `ERR` or a signal name.
     pub(crate) traps: BTreeMap<String, Bytes>,
+    /// Whether the `EXIT` trap that is set has begun to run. It is still listed then.
+    pub(crate) exit_trap_ran: bool,
     /// The descriptors the shell keeps where a script does not see them.
     pub(crate) own_fds: crate::redirect::OwnFds,
     /// The options that `setopt` turned on, by their names in zsh.
@@ -315,10 +376,17 @@ pub struct Shell {
     /// The traps of the shell a subshell came from, which `trap` lists until the subshell
     /// sets one of its own.
     pub(crate) parent_traps: Option<BTreeMap<String, Bytes>>,
-    /// Whether a `DEBUG` trap is set, which runs before every simple command.
+    /// Whether a `DEBUG` trap is set, which runs before every simple command and at the head
+    /// of most compound ones.
     pub(crate) debug_armed: bool,
+    /// Whether the `DEBUG` trap has run for the next simple command or pipeline already: the
+    /// shell that made this process ran it.
+    pub(crate) debug_ran: bool,
     /// The command a trap interrupted, for `BASH_COMMAND` while the trap runs.
-    pub(crate) trap_command: Option<Bytes>,
+    pub(crate) trap_command: Option<Interrupted>,
+    /// How deep the commands that run are within others, for `set -x` to show; see
+    /// [`Shell::nested`].
+    pub(crate) trace_depth: u32,
     /// The lines the running functions were called from, innermost last.
     pub(crate) call_lines: Vec<i64>,
     /// How many subshells deep this process is.
@@ -409,7 +477,9 @@ pub struct Shell {
     ifs_stamp: u64,
     started: Instant,
     random: Cell<u32>,
-    pub(crate) trap_running: bool,
+    /// The traps for `DEBUG`, `ERR` and `RETURN` that run, innermost last. None of them runs
+    /// within itself.
+    pub(crate) running_traps: Vec<&'static str>,
 }
 
 /// The version of bash whose language and builtins this shell follows.
@@ -420,21 +490,7 @@ impl Shell {
     /// start as the environment of the process.
     #[must_use]
     pub fn new(name: Vec<u8>, args: Vec<Vec<u8>>) -> Self {
-        let mut vars = Vars::default();
-        let mut functions = Vec::new();
-        for (key, value) in std::env::vars_os() {
-            let key = key.into_vec();
-            // The way bash hands a function on to the shells it starts.
-            let function = key.strip_prefix(b"BASH_FUNC_");
-            if let Some(name) = function.and_then(|name| name.strip_suffix(b"%%")) {
-                functions.push((name.to_vec(), value.into_vec()));
-            } else if is_name(&key) {
-                let var = vars.entry(&String::from_utf8_lossy(&key));
-                var.value = Some(Value::Scalar(value.into_vec()));
-                var.exported = true;
-                vars.exports_changed();
-            }
-        }
+        let (vars, functions) = Self::read_environment();
         let pid = ponsh_sys::pid();
         let mut shell = Shell {
             vars,
@@ -466,6 +522,9 @@ impl Shell {
             exported_functions: std::collections::BTreeSet::new(),
             parent_traps: None,
             debug_armed: false,
+            exit_trap_ran: false,
+            debug_ran: false,
+            trace_depth: 0,
             trap_command: None,
             call_lines: Vec::new(),
             subshell_depth: 0,
@@ -512,13 +571,33 @@ impl Shell {
             ifs_stamp: u64::MAX,
             started: Instant::now(),
             random: Cell::new(pid.unsigned_abs() ^ 0x9e37_79b9),
-            trap_running: false,
+            running_traps: Vec::new(),
         };
         shell.init_vars();
         for (name, definition) in functions {
             shell.import_function(&name, &definition);
         }
         shell
+    }
+
+    /// The variables of the environment, and the names and definitions of the functions in it.
+    fn read_environment() -> (Vars, Vec<(Bytes, Bytes)>) {
+        let mut vars = Vars::default();
+        let mut functions = Vec::new();
+        for (key, value) in std::env::vars_os() {
+            let key = key.into_vec();
+            // The way bash hands a function on to the shells it starts.
+            let function = key.strip_prefix(b"BASH_FUNC_");
+            if let Some(name) = function.and_then(|name| name.strip_suffix(b"%%")) {
+                functions.push((name.to_vec(), value.into_vec()));
+            } else if is_name(&key) {
+                let var = vars.entry(&String::from_utf8_lossy(&key));
+                var.value = Some(Value::Scalar(value.into_vec()));
+                var.exported = true;
+                vars.exports_changed();
+            }
+        }
+        (vars, functions)
     }
 
     fn init_vars(&mut self) {
@@ -694,7 +773,10 @@ impl Shell {
             "SHELLOPTS" => return Some(Cow::Owned(self.shell_options().into_bytes())),
             "BASHOPTS" => return Some(Cow::Owned(self.shopt_options().into_bytes())),
             "BASH_SUBSHELL" => i64::from(self.subshell_depth),
-            "BASH_COMMAND" => return Some(Cow::Owned(self.current_command())),
+            "BASH_COMMAND" => {
+                let text = self.interrupted(None).text(self.parse_options());
+                return Some(Cow::Owned(text));
+            }
             "EPOCHREALTIME" => {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
                 let now = now.unwrap_or_default();
@@ -726,17 +808,21 @@ impl Shell {
         i64::try_from(self.started.elapsed().as_secs()).unwrap_or(i64::MAX)
     }
 
-    /// The text of the simple command being run, or of the one a trap interrupted.
-    pub(crate) fn current_command(&self) -> Bytes {
+    /// The command being run, or the one a trap interrupted. Its here-documents are looked
+    /// for in `chunk`, if that is what it is in.
+    pub(crate) fn interrupted(&self, chunk: Option<&Chunk>) -> Interrupted {
         if let Some(command) = &self.trap_command {
             return command.clone();
         }
         let Some(position) = &self.position else {
-            return Bytes::new();
+            return Interrupted::Text(Bytes::new());
         };
-        let command = position.offset as usize..position.end as usize;
-        let text = position.source.get(command);
-        text.unwrap_or_default().to_vec()
+        let chunk = chunk.filter(|chunk| Rc::ptr_eq(&chunk.source, &position.source));
+        Interrupted::Source {
+            source: Rc::clone(&position.source),
+            heredocs: chunk.map(|chunk| Rc::clone(&chunk.heredocs)),
+            range: position.offset as usize..position.end as usize,
+        }
     }
 
     pub(crate) fn line_number(&self) -> i64 {

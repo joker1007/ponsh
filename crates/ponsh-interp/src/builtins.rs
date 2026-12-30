@@ -1087,7 +1087,7 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         .then(|| shell.traps.remove("DEBUG"))
         .flatten();
     shell.debug_armed = shell.traps.contains_key("DEBUG");
-    let ran = shell.run_builtin_lines(&text, 0);
+    let ran = shell.nested(|shell| shell.run_builtin_lines(&text, 0));
     if let Some(command) = debug_trap {
         shell.traps.entry("DEBUG".to_owned()).or_insert(command);
     }
@@ -1130,6 +1130,17 @@ fn condition_name(text: &[u8]) -> Option<String> {
     number.and_then(ponsh_sys::signal_name).map(str::to_owned)
 }
 
+/// Where `trap` lists the condition `name`: `EXIT`, the signals by their number, and then the
+/// others by their name.
+fn listing_place(name: &str) -> (i32, String) {
+    let number = if name == "EXIT" {
+        0
+    } else {
+        ponsh_sys::signal_number(name).unwrap_or(i32::MAX)
+    };
+    (number, name.to_owned())
+}
+
 fn trap(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut operands = operands(args);
     if operands.first().is_some_and(|first| first == b"-l") {
@@ -1152,13 +1163,18 @@ fn trap(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             };
             wanted.push(name);
         }
+        let traps = shell.parent_traps.as_ref().unwrap_or(&shell.traps);
+        if operands.len() <= 1 {
+            wanted.extend(traps.keys().cloned());
+            wanted.sort_by_key(|name| listing_place(name));
+        }
         let mut text = Bytes::new();
-        for (name, command) in shell.parent_traps.as_ref().unwrap_or(&shell.traps) {
-            if !wanted.is_empty() && !wanted.contains(name) {
+        for name in &wanted {
+            let Some(command) = traps.get(name) else {
                 continue;
-            }
+            };
             text.extend_from_slice(b"trap -- ");
-            text.extend_from_slice(&escape::quote_single(command));
+            text.extend_from_slice(&escape::quote_literal(command));
             let prefix = if ponsh_sys::signal_number(name).is_some() {
                 " SIG"
             } else {
@@ -1188,6 +1204,9 @@ fn trap(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             status = 1;
             continue;
         };
+        if name == "EXIT" {
+            shell.exit_trap_ran = false;
+        }
         let signal = ponsh_sys::signal_number(&name);
         match &action {
             None => {

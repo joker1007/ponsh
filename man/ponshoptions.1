@@ -168,8 +168,16 @@ in it that failed.
 \f[B]verbose\f[R]: \f[B]\-v\f[R]: input is written to the standard error
 as it is read.
 .IP \(bu 2
-\f[B]xtrace\f[R]: \f[B]\-x\f[R]: each command is written before it runs,
-after the value of \f[B]PS4\f[R], which is not expanded.
+\f[B]xtrace\f[R]: \f[B]\-x\f[R]: each command is written to the standard
+error before it runs, with what its words expand to.
+So are assignments, the tests of \f[B][[ ]]\f[R], expressions, and the
+first line of \f[B]for\f[R], \f[B]case\f[R] and \f[B]select\f[R].
+In front stands the value of \f[B]PS4\f[R], which is expanded as a
+prompt is.
+Its first character is there once more for each command substitution,
+\f[B]eval\f[R], \f[B].\f[R] or trap that the command is in.
+The \f[B]EXIT\f[R] trap of the shell itself does not count, only that of
+a subshell.
 .SS Without effect
 These options of bash are taken and listed, so that scripts go on, but
 change nothing:

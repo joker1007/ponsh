@@ -566,15 +566,14 @@ impl Shell {
         Ok(self.string_field(chunk, word, true, false)?.text)
     }
 
-    /// Expands `word` to an extended regular expression: what was quoted matches only
-    /// itself.
-    pub(crate) fn expand_regex(&mut self, chunk: &Chunk, word: &Word) -> Exec<Bytes> {
-        Ok(self.string_field(chunk, word, false, false)?.regex())
+    /// Expands `word` to one string that keeps which of its characters were quoted.
+    pub(crate) fn expand_field(&mut self, chunk: &Chunk, word: &Word) -> Exec<Field> {
+        self.string_field(chunk, word, false, false)
     }
 
     /// Expands `word` to a pattern: what was quoted matches only itself.
     pub(crate) fn expand_pattern(&mut self, chunk: &Chunk, word: &Word) -> Exec<Bytes> {
-        Ok(self.string_field(chunk, word, false, false)?.pattern())
+        Ok(self.expand_field(chunk, word)?.pattern())
     }
 
     /// The text of a here-document.

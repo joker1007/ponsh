@@ -118,6 +118,15 @@ pub(crate) fn quote_single(text: &[u8]) -> Bytes {
     if text.iter().any(|&byte| byte < 0x20 || byte == 0x7f) {
         return quote_ansi_c(text);
     }
+    quote_literal(text)
+}
+
+/// Quotes `text` with single quotes, in which control characters stand as they are.
+/// A single quote alone gets a backslash, as in bash.
+pub(crate) fn quote_literal(text: &[u8]) -> Bytes {
+    if text == b"'" {
+        return b"\\'".to_vec();
+    }
     let mut out = Bytes::with_capacity(text.len() + 2);
     out.push(b'\'');
     for &byte in text {
@@ -129,6 +138,54 @@ pub(crate) fn quote_single(text: &[u8]) -> Bytes {
     }
     out.push(b'\'');
     out
+}
+
+/// Whether `character` is a control character, or ends a line as one does.
+fn is_hidden(character: char) -> bool {
+    character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+}
+
+/// Quotes `text` the way `set -x` does: only if the shell would read it as something else, or
+/// if it has characters that cannot be shown.
+pub(crate) fn quote_traced(text: &[u8]) -> Bytes {
+    if std::str::from_utf8(text).map_or(true, |text| text.contains(is_hidden)) {
+        let mut out = Bytes::new();
+        let octal = |out: &mut Bytes, bytes: &[u8]| {
+            for byte in bytes {
+                out.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+            }
+        };
+        for chunk in text.utf8_chunks() {
+            for piece in chunk.valid().split_inclusive(is_hidden) {
+                let last = piece.chars().next_back().filter(|last| !last.is_ascii());
+                let hidden = last
+                    .filter(|&last| is_hidden(last))
+                    .map_or(0, char::len_utf8);
+                let (shown, hidden) = piece.as_bytes().split_at(piece.len() - hidden);
+                let quoted = quote_ansi_c(shown);
+                out.extend_from_slice(&quoted[2..quoted.len() - 1]);
+                octal(&mut out, hidden);
+            }
+            octal(&mut out, chunk.invalid());
+        }
+        return [b"$'", out.as_slice(), b"'"].concat();
+    }
+    let mut previous = None;
+    let plain = text.iter().all(|&byte| {
+        let previous = previous.replace(byte);
+        match byte {
+            // Here it can stand for a home directory.
+            b'~' => !matches!(previous, None | Some(b':' | b'=')),
+            // Here it starts a comment.
+            b'#' => previous.is_some(),
+            _ => byte == b',' || is_plain(byte),
+        }
+    });
+    if plain && !text.is_empty() {
+        text.to_vec()
+    } else {
+        quote_literal(text)
+    }
 }
 
 fn quote_ansi_c(text: &[u8]) -> Bytes {
