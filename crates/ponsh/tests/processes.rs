@@ -193,6 +193,59 @@ fn a_function_that_changes_the_shell_is_called_in_a_copy_of_it() {
 }
 
 #[test]
+fn the_output_of_a_builtin_that_only_tells_is_taken_without_a_process() {
+    let home = home();
+    let script = "f() { :; }; n=sh; for i in 1 2; do a=$(pwd) b=$(pwd -P) c=$(command -v sh) \
+                  d=$(command -V f) e=$(type -t \"$n\") g=$(type -p sh) h=$(type -a sh) \
+                  j=$(type cd) k=$(command -p -v -- \"$n\") l=$(type -P sh); done; \
+                  x=$(command -v nothing) || [ \"$a $e $?\" = \"$HOME file 1\" ]";
+    let Some(made) = processes(home.path(), script) else {
+        return;
+    };
+    assert!(made.is_empty(), "{made:#?}");
+}
+
+#[test]
+fn a_builtin_that_may_do_more_than_tell_takes_a_subshell() {
+    let home = home();
+    for command in [
+        "command echo x",
+        "command $v x",
+        "command -- echo x",
+        "type \"${n:=x}\" 2>/dev/null",
+        "pwd $((n = 1))",
+        "command -v \"$((n = 1))\"",
+    ] {
+        let script = format!("v=-v; x=$({command}); [ -z \"$n\" ]");
+        let Some(made) = processes(home.path(), &script) else {
+            return;
+        };
+        assert_eq!(made.len(), 1, "{command}: {made:#?}");
+    }
+}
+
+#[test]
+fn a_trap_for_the_end_of_children_makes_a_builtin_take_a_subshell() {
+    let home = home();
+    for (command, traps, count) in [
+        ("pwd", "trap : CHLD", 1),
+        ("type cd", "trap : CHLD", 1),
+        ("command -v cd", "trap : CHLD", 1),
+        ("echo a", "trap : CHLD", 1),
+        ("printf a", "trap : CHLD", 1),
+        // These tell of nothing that the shell would do otherwise.
+        ("echo a", "trap '' CHLD", 0),
+        ("pwd", "trap : EXIT INT TERM USR1 ERR", 0),
+    ] {
+        let script = format!("{traps}; x=$({command}); [ -n \"$x\" ]");
+        let Some(made) = processes(home.path(), &script) else {
+            return;
+        };
+        assert_eq!(made.len(), count, "{traps}; {command}: {made:#?}");
+    }
+}
+
+#[test]
 fn a_substitution_makes_no_pipe_that_it_does_not_use() {
     let home = home();
     for (command, pipes) in [

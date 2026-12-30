@@ -343,3 +343,20 @@ or
 on
 1
 ## END
+
+#### the line that a lookup in a command substitution reports
+{
+x=$(command -v cd) y=$(command -V nothing)
+x=$(
+  command -V nothing)
+x=$(
+
+type nothing); echo "$LINENO"
+} 2>err
+while read -r line; do echo "${line#*: }"; done <err
+## STDOUT:
+7
+line 2: command: nothing: not found
+line 4: command: nothing: not found
+line 7: type: nothing: not found
+## END

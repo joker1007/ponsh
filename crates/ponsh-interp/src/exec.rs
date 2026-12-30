@@ -1641,7 +1641,7 @@ impl Shell {
     }
 
     /// Makes `command` the one that `LINENO` and `BASH_COMMAND` are about.
-    fn locate(&mut self, command: &Command) {
+    pub(crate) fn locate(&mut self, command: &Command) {
         if let Some(position) = &mut self.position {
             position.offset = command.span.start;
             position.end = command.span.end;
