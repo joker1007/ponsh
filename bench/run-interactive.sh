@@ -2,7 +2,7 @@
 # Measures interactive latency through a pseudoterminal with ponsh-ptybench.
 #
 # usage: bench/run-interactive.sh LABEL [RUNS]
-# Results go to bench/results/LABEL/interactive/*.json.
+# Results go to LABEL/ in bench/results or $BENCH_RESULTS: interactive/*.json.
 #
 # zsh runs with the user's real configuration. Set ZSH_PROMPT_MARKER to the text that ends
 # its prompt (default: the last line of the starship prompt in ~/dotfiles).

@@ -4,8 +4,10 @@
 # (docs/design.md, 12). It needs llvm-profdata: rustup component add llvm-tools
 
 PREFIX ?= $(HOME)/.local
-# The name the results of a benchmark are kept under, in bench/results/.
+# The name the results of a benchmark are kept under, in bench/results/, and the name of
+# those to compare them with.
 LABEL ?= $(shell date +%Y-%m-%d)
+BASE ?=
 # How often the interactive benchmark does each thing.
 RUNS ?= 20
 # How many seconds to fuzz, and with how many processes.
@@ -16,7 +18,8 @@ spec = target/release/ponsh-spec
 
 .PHONY: help release release-mit pgo install install-pgo \
 	install-man man man-check check fmt lint test spec spec-bash spec-completion spec-tools doc lean fuzz fuzz-diff \
-	bench bench-scripts bench-syscalls bench-interactive bench-summary
+	bench bench-scripts bench-syscalls bench-interactive bench-summary \
+	bench-compare
 
 help: ## this list
 	@awk -F ':.*## ' '/^[a-z-]+:.*## / { printf "  make %-18s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -136,6 +139,9 @@ bench-interactive: release ## times prompts, keys and completion through a pty
 
 bench-summary: ## prints the results kept as LABEL
 	bench/summarize.sh $(LABEL)
+
+bench-compare: ## shows what became slower from the results kept as BASE to those kept as LABEL
+	bench/compare.sh "$(BASE)" "$(LABEL)"
 
 .PHONY: FORCE
 FORCE:

@@ -214,7 +214,7 @@ commit both.
 | | |
 |---|---|
 | `make check` | Everything a change has to pass: `fmt`, `lint`, `test`, `doc` and `spec`. |
-| `make test` | `cargo test --workspace`: unit tests, property tests (proptest), scenarios driven through a pseudoterminal, and the process counts. |
+| `make test` | `cargo test --workspace`: unit tests, property tests (proptest), scenarios driven through a pseudoterminal, and the process counts. Needs jq and column (util-linux) for the test of `make bench-compare`. |
 | `make spec` | The cases of `spec/` (`#### name`, a script, the expected output) run by ponsh. |
 | `make spec-bash` | The same cases run by bash, which is what they describe. |
 | `make spec-completion` | The test suite of the [bash-completion](https://github.com/scop/bash-completion) package, run in bash and in ponsh. A test that bash passes on this machine and ponsh does not has to be listed in `spec/bash-completion/known-failures.txt`, so the completions that work keep working. The package (GPL) is fetched into `target/`, and its tests need [uv](https://docs.astral.sh/uv/). Not part of `make check`. |
@@ -226,6 +226,7 @@ commit both.
 | `make bench-syscalls` | Counts the system calls and processes of start-up. |
 | `make bench-interactive` | Times prompts, keys and completion through a pseudoterminal, on a copy of your history. |
 | `make bench-summary LABEL=name` | Prints kept results as tables. |
+| `make bench-compare BASE=old LABEL=new` | Compares two kept results of one machine, and marks the times that changed by a tenth or more and beyond the spread of the runs. Set `BENCH_RESULTS` to keep or read results in another directory. |
 
 What is left to do, and what has been proposed, is in the
 [issues](https://github.com/joker1007/ponsh/issues).

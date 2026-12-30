@@ -3,7 +3,7 @@
 # the way wall-clock time does.
 #
 # usage: bench/run-syscalls.sh LABEL
-# Results go to bench/results/LABEL/syscalls/*.txt (strace -c tables) and summary.tsv.
+# Results go to LABEL/ in bench/results or $BENCH_RESULTS: syscalls/*.txt (strace -c tables) and summary.tsv.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
