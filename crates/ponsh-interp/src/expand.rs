@@ -62,7 +62,7 @@ fn is_name_byte(byte: u8) -> bool {
 }
 
 /// The name in `part` if it is a variable written without braces, as in `$name`.
-fn bare_name<'c>(chunk: &'c Chunk, part: &WordPart) -> Option<&'c str> {
+pub(crate) fn bare_name<'c>(chunk: &'c Chunk, part: &WordPart) -> Option<&'c str> {
     let WordPartKind::Param(param) = &part.kind else {
         return None;
     };

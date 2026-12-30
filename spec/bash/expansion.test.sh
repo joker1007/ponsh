@@ -472,3 +472,19 @@ $'b' $'b'
 A
 A
 ## END
+
+#### a name that braces complete is that of the subshell in a substitution
+here=$BASHPID
+v=$(echo $BASH{PID,x}); [ "${v%% *}" = "$here" ] && echo same || echo other
+v=$(echo {$BASH,x}PID); [ "${v%% *}" = "$here" ] && echo same || echo other
+v=$(printf '%s ' $BASH{PID,x}); [ "${v%% *}" = "$here" ] && echo same || echo other
+echo $(echo $BASH_SUB{SHELL,x})
+f() { echo $BASH{PID,x}; }
+v=$(f); [ "${v%% *}" = "$here" ] && echo same || echo other
+## STDOUT:
+other
+other
+other
+1
+other
+## END

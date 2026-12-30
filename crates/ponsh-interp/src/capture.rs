@@ -17,6 +17,7 @@ use ponsh_sys::{Fd, Strings};
 
 use crate::builtins;
 use crate::exec::{read_stored_until_error, read_to_end};
+use crate::expand::bare_name;
 use crate::jobs::Launch;
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Chunk, Exec, Flow, Function, Shell};
@@ -1063,7 +1064,18 @@ impl Purity<'_> {
     }
 
     fn word(self, word: &Word) -> bool {
-        word.parts.iter().all(|part| self.part(part))
+        // Braces can make another name of one that is written without them: `$BASH{PID,x}`.
+        let source: &[u8] = &self.chunk.source;
+        let completed = matches!(word.parts.as_slice(), [_, _, ..])
+            && word.parts.iter().any(|part| {
+                matches!(part.kind, WordPartKind::Literal)
+                    && part.span.bytes(source).contains(&b'{')
+            })
+            && word
+                .parts
+                .iter()
+                .any(|part| bare_name(self.chunk, part).is_some());
+        !completed && word.parts.iter().all(|part| self.part(part))
     }
 
     fn part(self, part: &WordPart) -> bool {
