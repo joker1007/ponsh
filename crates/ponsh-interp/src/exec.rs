@@ -1641,7 +1641,7 @@ impl Shell {
     }
 
     /// Makes `command` the one that `LINENO` and `BASH_COMMAND` are about.
-    fn locate(&mut self, command: &Command) {
+    pub(crate) fn locate(&mut self, command: &Command) {
         if let Some(position) = &mut self.position {
             position.offset = command.span.start;
             position.end = command.span.end;
@@ -3115,4 +3115,8 @@ fn finish_substitution(output: &mut Bytes) {
         .rposition(|&byte| byte != b'\n')
         .map_or(0, |last| last + 1);
     output.truncate(end);
+    // It may be kept for long. A few bytes more are not worth the call.
+    if output.capacity() - end > 4096 {
+        output.shrink_to_fit();
+    }
 }

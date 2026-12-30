@@ -491,6 +491,8 @@ impl Shell {
 
     /// Makes a fresh copy of the shell take signals the way a program does.
     fn forked(&mut self, group: Group) {
+        // What the shell collects for a substitution of its own is not for a copy to add to.
+        self.captured.replace(None);
         // The `EXIT` trap is not for a copy, which dies of what came before it got here.
         if let Some(signal) = self.release_ending_signals() {
             ponsh_sys::die_of(signal);

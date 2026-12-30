@@ -1,6 +1,6 @@
 //! The `printf` builtin.
 
-use super::{print, usage};
+use super::{print_added, printed, usage};
 use crate::escape::{self, Dialect};
 use crate::shell::{Exec, Shell};
 use crate::util::{Bytes, char_len, lossy};
@@ -500,10 +500,15 @@ pub(super) fn printf(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let Some((format, values)) = operands.split_first() else {
         return usage(shell, args, "usage: printf [-v var] format [arguments]");
     };
+    let out = if variable.is_some() {
+        Bytes::new()
+    } else {
+        printed(shell)
+    };
     let mut formatter = Formatter {
         shell,
         args: values.iter(),
-        out: Bytes::new(),
+        out,
         failed: false,
         stopped: false,
         consumed: false,
@@ -531,7 +536,7 @@ pub(super) fn printf(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             };
             i32::from(!done)
         }
-        None => print(shell, &out),
+        None => print_added(shell, out),
     };
     Ok(status.max(i32::from(failed)))
 }

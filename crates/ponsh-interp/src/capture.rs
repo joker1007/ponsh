@@ -1,9 +1,10 @@
 //! What the shell can do itself where a subshell would otherwise do it.
 //!
-//! `$(echo ...)` and `$(printf ...)` only write. When expanding their words changes
-//! nothing in the shell either, running them here gives what a subshell would have given,
-//! without the fork. The same test tells whether the redirections of a program can be done
-//! in the shell and undone, so that the program can be started without a copy of the shell.
+//! `$(echo ...)` and `$(pwd)` only write, as a few other builtins do. When expanding their
+//! words changes nothing in the shell either, running them here gives what a subshell would
+//! have given, without the fork. The same test tells whether the redirections of a program
+//! can be done in the shell and undone, so that the program can be started without a copy of
+//! the shell.
 
 use std::rc::Rc;
 
@@ -37,29 +38,23 @@ const SUBSHELL_PARAMS: [&str; 5] = [
 const EXPANDING: &[u8] = b"~{*?[+@!";
 
 impl Shell {
-    /// What `list` writes, if it is one `echo` or `printf` that can run in the shell
-    /// itself with nothing but its output to show for it. `None` if it needs a subshell.
+    /// What `list` writes, if it is one builtin that can run in the shell itself with nothing
+    /// but its output and its status to show for it: see [`Telling`]. `None` if it needs a
+    /// subshell.
     pub(crate) fn capture_builtin(
         &mut self,
         chunk: &Chunk,
         list: &[ListItem],
     ) -> Exec<Option<Bytes>> {
-        let Some(simple) = lone_simple(list) else {
+        let Some((command, simple)) = lone_simple(list) else {
             return Ok(None);
         };
-        let source: &[u8] = &chunk.source;
         let Some(Arg::Word(first)) = simple.args.first() else {
             return Ok(None);
         };
         let name = chunk.word(first.span);
-        let writes_only = match name {
-            "echo" => true,
-            // With -v it assigns. An option can only come first.
-            "printf" => simple.args.get(1).is_some_and(|format| match format {
-                Arg::Word(format) => starts_as_operand(source, format),
-                Arg::Assignment(_) => false,
-            }),
-            _ => false,
+        let Some(telling) = Telling::of(chunk, name, &simple.args[1..]) else {
+            return Ok(None);
         };
         let [part] = first.parts.as_slice() else {
             return Ok(None);
@@ -69,14 +64,19 @@ impl Shell {
             chunk,
             substitutions: Substitutions::Pure,
         };
-        if !writes_only
-            || !matches!(part.kind, WordPartKind::Literal)
+        if !matches!(part.kind, WordPartKind::Literal)
             || !self.runs_builtin(name)
+            || self.awaits_children()
             || !simple.args.iter().all(|arg| purity.arg(arg))
         {
             return Ok(None);
         }
         let mut args = Vec::with_capacity(simple.args.len());
+        let place = self.position.as_ref().map(|at| (at.offset, at.end));
+        if telling == Telling::Finds {
+            // What it reports has the line that a subshell would give it.
+            self.locate(command);
+        }
         // The substitutions among the words are those of a subshell.
         self.subshell_depth += 1;
         let expanded = self.as_subshell(|shell| {
@@ -86,20 +86,43 @@ impl Shell {
             })
         });
         self.subshell_depth -= 1;
-        expanded?;
-        let Some(builtin) = builtins::find(name.as_bytes()) else {
-            return Ok(None);
-        };
+        let result = expanded.map(|()| self.tell(name, telling, &args));
+        if let (Some(position), Some((offset, end))) = (&mut self.position, place) {
+            (position.offset, position.end) = (offset, end);
+        }
+        let (output, status) = result?;
+        let status = status?;
+        self.status = status;
+        Ok(Some(output))
+    }
+
+    /// Runs the builtin `name` with `args`, and returns what it writes and its status.
+    fn tell(&mut self, name: &str, telling: Telling, args: &[Bytes]) -> (Bytes, Exec<i32>) {
         debug_assert!(
             name != "printf" || args.get(1).is_some_and(|format| !format.starts_with(b"-")),
             "the format of printf was taken for an operand: {args:?}"
         );
+        // Where a program is, a subshell would have found out for itself alone.
+        let unknown: Vec<&Bytes> = match telling {
+            Telling::Writes => Vec::new(),
+            Telling::Finds => {
+                self.refresh_command_paths();
+                args.iter()
+                    .filter(|&name| !self.command_paths.contains_key(name))
+                    .collect()
+            }
+        };
+        let Some(builtin) = builtins::find(name.as_bytes()) else {
+            debug_assert!(false, "{name} is no builtin");
+            return (Bytes::new(), Ok(127));
+        };
         let outer = self.captured.replace(Some(Bytes::new()));
-        let result = builtin(self, &args);
+        let status = builtin(self, args);
         let output = self.captured.replace(outer).unwrap_or_default();
-        let status = result?;
-        self.status = status;
-        Ok(Some(output))
+        for name in unknown {
+            self.command_paths.remove(name);
+        }
+        (output, status)
     }
 
     /// What `list` writes, if it is one call of a function that can run in the shell itself
@@ -110,7 +133,7 @@ impl Shell {
         chunk: &Chunk,
         list: &[ListItem],
     ) -> Exec<Option<Bytes>> {
-        let Some(simple) = lone_simple(list) else {
+        let Some((_, simple)) = lone_simple(list) else {
             return Ok(None);
         };
         let Some(Arg::Word(first)) = simple.args.first() else {
@@ -138,15 +161,18 @@ impl Shell {
             // The name is looked up as it is written, and run as what it expands to.
             || name.bytes().any(|byte| EXPANDING.contains(&byte))
             || !simple.args.iter().all(|arg| purity.arg(arg))
-            || !Confined::holds(self, &function)
         {
             return Ok(None);
         }
-        // What the function writes goes to a file in memory, which is standard output for
-        // as long as it runs. It is made before anything is expanded: there is no going
-        // back to a subshell after that.
-        let Some(capture) = self.open_capture() else {
-            return Ok(None);
+        // The file is made before anything is expanded: there is no going back to a subshell
+        // after that.
+        let capture = match Confined::writes(self, &function) {
+            None => return Ok(None),
+            Some(Writes::Builtins) => None,
+            Some(Writes::Descriptor) => match self.open_capture() {
+                None => return Ok(None),
+                made => made,
+            },
         };
         let mut args = Vec::with_capacity(simple.args.len());
         // The substitutions among the words are those of a subshell.
@@ -159,22 +185,22 @@ impl Shell {
         });
         self.subshell_depth -= 1;
         if let Err(flow) = expanded {
-            self.own_fds.close(capture.file);
-            if let Some(kept) = capture.kept {
-                self.own_fds.close(kept);
-            }
+            self.drop_capture(capture.as_ref());
             return Err(flow);
         }
-        if let Err(error) = ponsh_sys::dup2(self.own_fds.now(capture.file), ponsh_sys::STDOUT) {
-            self.own_fds.close(capture.file);
-            if let Some(kept) = capture.kept {
-                self.own_fds.close(kept);
-            }
+        if let Some(made) = &capture
+            && let Err(error) = ponsh_sys::dup2(self.own_fds.now(made.file), ponsh_sys::STDOUT)
+        {
+            self.drop_capture(capture.as_ref());
             return self.fail(format_args!("standard output: {}", describe(&error)));
         }
         // What a subshell would have had for itself alone is put back afterwards.
-        let outer = self.captured.replace(None);
-        let capturing = self.capturing.replace(capture.identity);
+        let printed = capture.is_none().then(Bytes::new);
+        let outer = self.captured.replace(printed);
+        let capturing = self.capturing;
+        if let Some(made) = &capture {
+            self.capturing = Some(made.identity);
+        }
         let pipestatus = self.pipestatus.clone();
         let was_subshell = std::mem::replace(&mut self.subshell, true);
         self.subshell_depth += 1;
@@ -183,8 +209,12 @@ impl Shell {
         self.subshell = was_subshell;
         self.pipestatus = pipestatus;
         self.capturing = capturing;
-        self.captured.replace(outer);
-        let output = self.close_capture(&capture);
+        let printed = self.captured.replace(outer);
+        let output = if let Some(made) = &capture {
+            self.close_capture(made)
+        } else {
+            printed.unwrap_or_default()
+        };
         match result {
             // The interrupt key ends the command line, as it does when a subshell dies of it.
             Err(Flow::Interrupt) => Err(Flow::Interrupt),
@@ -233,6 +263,16 @@ impl Shell {
                 inode,
             },
         })
+    }
+
+    /// Gives up what [`Shell::open_capture`] made, if anything, before it was put to use.
+    fn drop_capture(&mut self, capture: Option<&Capture>) {
+        if let Some(capture) = capture {
+            self.own_fds.close(capture.file);
+            if let Some(kept) = capture.kept {
+                self.own_fds.close(kept);
+            }
+        }
     }
 
     /// Puts standard output back, and returns what was written to the file in its place. If
@@ -300,6 +340,12 @@ impl Shell {
         self.traps
             .iter()
             .any(|(name, command)| name != "EXIT" && !command.is_empty())
+    }
+
+    /// Whether a trap is set that runs when a subshell has ended.
+    fn awaits_children(&self) -> bool {
+        let trap = self.traps.get("CHLD");
+        trap.is_some_and(|command| !command.is_empty())
     }
 
     /// Whether the word `name` runs the builtin of that name, and nothing shows or follows
@@ -408,9 +454,21 @@ impl Shell {
         launch: &mut Launch,
         streams: &[(Fd, Fd)],
     ) -> Exec<Started> {
-        let Some(program) = self.program_of(chunk, command)? else {
-            return Ok(Started::Nothing);
-        };
+        match self.program_of(chunk, command)? {
+            Some(program) => self.spawn_program(chunk, command, &program, launch, streams),
+            None => Ok(Started::Nothing),
+        }
+    }
+
+    /// Does what [`Shell::spawn_command`] does for `program`, which is what `command` runs.
+    fn spawn_program(
+        &mut self,
+        chunk: &Chunk,
+        command: &Command,
+        program: &Program,
+        launch: &mut Launch,
+        streams: &[(Fd, Fd)],
+    ) -> Exec<Started> {
         // The descriptors are set up here, for the program to start with, and put back.
         let mut saved = Vec::new();
         let diverted = streams
@@ -453,13 +511,17 @@ impl Shell {
         if !lone {
             return Ok(None);
         }
+        // Most of what comes here is no program, and has no use for a pipe.
+        let Some(program) = self.program_of(chunk, &pipeline.first)? else {
+            return Ok(None);
+        };
         let Ok((read, write)) = ponsh_sys::pipe() else {
             return Ok(None);
         };
         // The program stays in the group of the shell, as a subshell would.
         let mut launch = Launch::shared();
         let streams = [(write, ponsh_sys::STDOUT)];
-        let started = self.spawn_command(chunk, &pipeline.first, &mut launch, &streams);
+        let started = self.spawn_program(chunk, &pipeline.first, &program, &mut launch, &streams);
         ponsh_sys::close(write);
         let output = match started {
             Ok(Started::Program) => {
@@ -480,6 +542,38 @@ impl Shell {
         };
         ponsh_sys::close(read);
         output
+    }
+}
+
+/// What a builtin does that has only its output, its errors and its status to show for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Telling {
+    /// It writes what it is given, or what the shell knows.
+    Writes,
+    /// It looks for commands too, and the shell remembers where they were found.
+    Finds,
+}
+
+impl Telling {
+    /// What the builtin `name` does with the arguments `rest`. `None` if it may do more than
+    /// tell something, or is not known not to.
+    fn of(chunk: &Chunk, name: &str, rest: &[Arg]) -> Option<Self> {
+        match name {
+            "echo" | "pwd" => Some(Self::Writes),
+            "printf" => printf_writes(chunk, rest).then_some(Self::Writes),
+            "type" => Some(Self::Finds),
+            // It runs a command unless one of these options comes before that. What follows
+            // the option is only looked up, whatever it expands to.
+            "command" => {
+                let mut options = rest.iter().map(|arg| match arg {
+                    Arg::Word(word) => chunk.word(word.span),
+                    Arg::Assignment(_) => "",
+                });
+                let first = options.find(|&option| option != "-p")?;
+                matches!(first, "-v" | "-V").then_some(Self::Finds)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -531,10 +625,14 @@ const LOCAL_KINDS: &[u8] = b"aAlrux";
 /// `cd`, `eval`, a trap or a command in the background, is taken for something that only
 /// a subshell may do.
 ///
-/// So is anything that makes a process: a program, a pipeline, a subshell. The file that
-/// stands for standard output is no pipe. A program can tell, and can open it anew by
-/// the name of `/dev/stdout` and write over what is there; and what a process writes
-/// after the function has returned would be lost, where a pipe waits for it.
+/// What such a function writes comes from the builtins it runs, and is collected where they
+/// print, unless a redirection is about: then a file in memory is standard output for as long
+/// as the function runs. See [`Writes`].
+///
+/// Anything that makes a process is for a subshell too: a program, a pipeline, a subshell of
+/// its own. The file that stands for standard output is no pipe. A program can tell, and can
+/// open it anew by the name of `/dev/stdout` and write over what is there; and what a process
+/// writes after the function has returned would be lost, where a pipe waits for it.
 ///
 /// A command substitution among its words makes processes too, but they write to a pipe
 /// of their own. They can reach the file only where a redirection has made another
@@ -549,25 +647,42 @@ struct Confined<'a> {
     substitutions: Substitutions,
     /// Whether a redirection may make another descriptor a copy of standard output.
     copies: bool,
+    /// Whether there is any redirection.
+    redirected: bool,
+}
+
+/// How what a confined function writes gets out of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Writes {
+    /// Builtins print it, and nothing is done to the descriptors.
+    Builtins,
+    /// It matters which descriptor it goes to: there are redirections.
+    Descriptor,
 }
 
 /// The variables a function has made its own so far.
 type Locals = Vec<String>;
 
 impl<'a> Confined<'a> {
-    /// Whether `function` is confined.
-    fn holds(shell: &'a Shell, function: &'a Function) -> bool {
+    /// How `function` writes, or `None` if it is not confined.
+    fn writes(shell: &'a Shell, function: &'a Function) -> Option<Writes> {
         let confined = |substitutions| Confined {
             shell,
             calls: Vec::new(),
             proven: Vec::new(),
             substitutions,
             copies: false,
+            redirected: false,
         };
         let mut lenient = confined(Substitutions::Pure);
-        lenient.function(function)
+        let holds = lenient.function(function)
             // With a copy of standard output about, no word may make a process.
-            && (!lenient.copies || confined(Substitutions::Impure).function(function))
+            && (!lenient.copies || confined(Substitutions::Impure).function(function));
+        holds.then_some(if lenient.redirected {
+            Writes::Descriptor
+        } else {
+            Writes::Builtins
+        })
     }
 
     fn function(&mut self, function: &'a Function) -> bool {
@@ -603,9 +718,10 @@ impl<'a> Confined<'a> {
         }
     }
 
-    /// Whether performing `redirects` changes nothing but the descriptors. It is noted
-    /// if one of them may make another descriptor a copy of standard output.
+    /// Whether performing `redirects` changes nothing but the descriptors. It is noted if
+    /// there are any, and if one of them may make another descriptor a copy of standard output.
     fn redirects(&mut self, chunk: &'a Chunk, redirects: &[Redirect]) -> bool {
+        self.redirected |= !redirects.is_empty();
         self.copies |= redirects
             .iter()
             .any(|redirect| copies_stdout(chunk, redirect));
@@ -778,14 +894,10 @@ impl<'a> Confined<'a> {
                         Arg::Assignment(_) => false,
                     })
             }
-            // With -v it assigns. An option can only come first.
-            "printf" => {
-                rest.first().is_some_and(|format| match format {
-                    Arg::Word(format) => starts_as_operand(&chunk.source, format),
-                    Arg::Assignment(_) => false,
-                }) && pure_args()
+            "printf" => printf_writes(chunk, rest) && pure_args(),
+            "[" | "test" => {
+                pure_args() && tests_no_variable(chunk, rest) && tests_no_descriptor(chunk, rest)
             }
-            "[" | "test" => pure_args() && tests_no_variable(chunk, rest),
             _ => CONFINED_BUILTINS.contains(&name) && pure_args(),
         }
     }
@@ -893,6 +1005,64 @@ fn tests_no_variable(chunk: &Chunk, args: &[Arg]) -> bool {
             .any(|pair| pair == [Operand::Single, Operand::Single])
 }
 
+/// Whether `text`, a word as it is written, may name a file by which a descriptor can be looked
+/// at: `/dev/stdout`, `/dev/fd/1`, `/proc/self/fd/1` and the like. In a directory that has
+/// such files, a name that is not all there to see counts too.
+fn names_descriptor(text: &str) -> bool {
+    if !text.contains('/') {
+        return false;
+    }
+    // Quotes do not matter to the name, but for those with escapes in them.
+    let escapes = text.contains("$'");
+    let text: String = text
+        .chars()
+        .filter(|quote| !matches!(quote, '"' | '\'' | '\\'))
+        .collect();
+    let plain = |part: &str| {
+        !escapes
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-+,:=%".contains(&byte))
+    };
+    let mut parts = text.split('/').filter(|part| !matches!(*part, "" | "."));
+    let goes_up = parts.clone().any(|part| part == "..");
+    while let Some(directory) = parts.next() {
+        let found = match directory {
+            "dev" => parts.clone().next().is_some_and(|name| {
+                !plain(name) || matches!(name, "stdin" | "stdout" | "stderr" | "fd")
+            }),
+            "proc" => parts
+                .clone()
+                .any(|name| !plain(name) || matches!(name, "fd" | "fdinfo")),
+            _ => false,
+        };
+        if found || goes_up && matches!(directory, "dev" | "proc") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `test` with `args` is not seen to look at a descriptor by its name, which would tell
+/// that standard output is not the pipe that a subshell writes to. A name that is compared as
+/// text is no matter. One that comes out of a variable is not seen.
+fn tests_no_descriptor(chunk: &Chunk, args: &[Arg]) -> bool {
+    let compares = |arg: Option<&Arg>| match arg {
+        Some(Arg::Word(word)) => matches!(chunk.word(word.span), "=" | "==" | "!="),
+        _ => false,
+    };
+    !args.iter().enumerate().any(|(at, arg)| match arg {
+        Arg::Word(word) => {
+            names_descriptor(chunk.word(word.span))
+                && !compares(args.get(at + 1))
+                && !at
+                    .checked_sub(1)
+                    .is_some_and(|before| compares(args.get(before)))
+        }
+        Arg::Assignment(_) => false,
+    })
+}
+
 /// Where a command stands in a function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Level {
@@ -928,23 +1098,30 @@ fn value_is_pure(purity: Purity, assignment: &Assignment) -> bool {
 /// The operators of `[[` that take their operands for arithmetic, which can assign.
 const ARITHMETIC_TESTS: [&str; 6] = ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
 
-/// Whether evaluating `test` leaves the shell as it was. A match against a regular
-/// expression leaves what matched in a variable, and the index of an element that is
-/// asked for with `-v` is arithmetic.
+/// Whether evaluating `test` leaves the shell as it was, and does not look at a descriptor by
+/// its name: see [`tests_no_descriptor`]. A match against a regular expression leaves what
+/// matched in a variable, and the index of an element that is asked for with `-v` is
+/// arithmetic.
 fn condition_is_pure(purity: Purity, test: &CondExpr) -> bool {
+    let names_none = |word: &Word| !names_descriptor(purity.chunk.word(word.span));
     match test {
         CondExpr::Or(left, right) | CondExpr::And(left, right) => {
             condition_is_pure(purity, left) && condition_is_pure(purity, right)
         }
         CondExpr::Not(inner) | CondExpr::Group(inner) => condition_is_pure(purity, inner),
         CondExpr::Unary(operator, word) => {
-            purity.chunk.word(*operator) != "-v" && purity.word(word)
+            let operator = purity.chunk.word(*operator);
+            operator != "-v"
+                && (names_none(word) || matches!(operator, "-n" | "-z"))
+                && purity.word(word)
         }
         CondExpr::Word(word) => purity.word(word),
         CondExpr::Binary(left, operator, right) => {
             let operator = purity.chunk.word(*operator);
             operator != "=~"
                 && !ARITHMETIC_TESTS.contains(&operator)
+                && (names_none(left) && names_none(right)
+                    || !matches!(operator, "-ef" | "-nt" | "-ot"))
                 && purity.word(left)
                 && purity.word(right)
         }
@@ -972,7 +1149,7 @@ pub(crate) enum Started {
 
 /// The command of `list`, if it is one simple command and nothing else: no pipe, no
 /// redirection, no assignment before it.
-fn lone_simple(list: &[ListItem]) -> Option<&SimpleCommand> {
+fn lone_simple(list: &[ListItem]) -> Option<(&Command, &SimpleCommand)> {
     let [item] = list else {
         return None;
     };
@@ -985,8 +1162,19 @@ fn lone_simple(list: &[ListItem]) -> Option<&SimpleCommand> {
         && pipeline.timed.is_none()
         && command.redirects.is_empty();
     match &command.kind {
-        CommandKind::Simple(simple) if lone && simple.assignments.is_empty() => Some(simple),
+        CommandKind::Simple(simple) if lone && simple.assignments.is_empty() => {
+            Some((command, simple))
+        }
         _ => None,
+    }
+}
+
+/// Whether `printf` with the arguments `rest` is sure to write what it makes. With `-v` it
+/// assigns that, and an option can only come first.
+fn printf_writes(chunk: &Chunk, rest: &[Arg]) -> bool {
+    match rest.first() {
+        Some(Arg::Word(format)) => starts_as_operand(&chunk.source, format),
+        Some(Arg::Assignment(_)) | None => false,
     }
 }
 
@@ -1064,7 +1252,7 @@ impl Purity<'_> {
     fn arg(self, arg: &Arg) -> bool {
         match arg {
             Arg::Word(word) => self.word(word),
-            // To echo and printf, this is a word like any other, and it is not expanded.
+            // To a builtin that tells, this is a word like any other, and it is not expanded.
             Arg::Assignment(_) => false,
         }
     }
