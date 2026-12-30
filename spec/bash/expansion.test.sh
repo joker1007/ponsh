@@ -413,3 +413,49 @@ one
 ok
 two
 ## END
+
+#### a here-document that cannot be expanded does not keep the script from running
+y=foo; unset e
+{
+cat <<END; echo "status $?"
+${y/foo/it's}
+END
+cat <<END; echo "status $?"
+${y#*'} z
+END
+cat <<END; echo "status $?"
+${e:-${y%'}}
+END
+cat <<END; echo "status $?"
+"${y//'}"
+END
+cat <<END; echo "status $?"
+$(echo "${y%'}")
+END
+f() {
+  cat <<END
+${y%'}
+END
+  echo "in f $?"
+}
+f
+if false; then
+  cat <<END
+${y%'}
+END
+fi
+} 2> /dev/null
+cat <<END
+${y#*'} and ${y%'} ${y/f/'g'}
+END
+echo last
+## STDOUT:
+status 1
+status 1
+status 1
+status 1
+status 1
+in f 1
+foo goo
+last
+## END

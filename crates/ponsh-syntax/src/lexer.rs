@@ -1001,7 +1001,18 @@ impl Parser<'_> {
                         Mode::Param { quoting, .. } => quoting,
                         Mode::Normal | Mode::Regex | Mode::Arith(_) => Quoting::Open,
                     };
-                    self.dollar(quoting, quotes || in_double && !single)?
+                    let before = (self.heredocs.len(), self.pending.len(), self.last_end);
+                    match self.dollar(quoting, quotes || in_double && !single) {
+                        // What a here-document holds matters only once it is expanded.
+                        Err(error)
+                            if mode == Mode::HereDoc
+                                && error.kind != ParseErrorKind::NestingTooDeep =>
+                        {
+                            self.give_up_to(self.end, before);
+                            Some(WordPartKind::BadSubstitution)
+                        }
+                        found => found?,
+                    }
                 }
                 b'`' => {
                     let mut index = start + 1;
@@ -1136,8 +1147,7 @@ impl Parser<'_> {
                 WordPartKind::Arith(expression)
             }
             Some(b'{') => {
-                let (heredocs, pending) = (self.heredocs.len(), self.pending.len());
-                let last_end = self.last_end;
+                let before = (self.heredocs.len(), self.pending.len(), self.last_end);
                 // Like bash, find the closing brace first and read the content only up to
                 // it, so that nothing behind the brace decides how the expansion is read.
                 let close = self.closing_brace(start + 2, quoting);
@@ -1149,12 +1159,7 @@ impl Parser<'_> {
                     (Ok(param), _) => WordPartKind::Param(Box::new(param)),
                     // bash objects to the content only when it expands it.
                     (Err(error), Some(close)) if error.kind != ParseErrorKind::NestingTooDeep => {
-                        // Drop what the attempt left behind.
-                        self.heredocs.truncate(heredocs);
-                        self.pending.truncate(pending);
-                        self.peeked = None;
-                        self.last_end = last_end;
-                        self.pos = close;
+                        self.give_up_to(close, before);
                         WordPartKind::BadSubstitution
                     }
                     (Err(error), None) if matches!(error.kind, ParseErrorKind::Unexpected(_)) => {
@@ -1183,6 +1188,18 @@ impl Parser<'_> {
             }
             _ => return Ok(None),
         }))
+    }
+
+    /// Goes on at `position` after an expansion could not be read, without what the attempt
+    /// left behind. `before` is how many here-documents there were and were pending when it
+    /// began, and where the last token had ended.
+    fn give_up_to(&mut self, position: usize, before: (usize, usize, usize)) {
+        let (heredocs, pending, last_end) = before;
+        self.heredocs.truncate(heredocs);
+        self.pending.truncate(pending);
+        self.peeked = None;
+        self.last_end = last_end;
+        self.pos = position;
     }
 
     /// Finds the end of a `${...}` whose content starts at `from` without interpreting it.
