@@ -766,6 +766,12 @@ impl Editor {
     fn unbound(&mut self) -> Option<Input> {
         let first = *self.pending.first()?;
         match first {
+            // It is not a part of the sequence that a second escape starts.
+            ESCAPE if self.pending.get(1) == Some(&ESCAPE) => {
+                self.pending.remove(0);
+                self.unread_pending();
+                None
+            }
             ESCAPE => {
                 // A sequence for a key that is not bound is read to its end and dropped.
                 let whole = match self.pending.get(1) {

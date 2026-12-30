@@ -2285,6 +2285,19 @@ fn a_terminal_that_can_only_print_lists_what_a_word_can_become() {
 }
 
 #[test]
+fn an_escape_right_before_the_sequence_of_a_key_does_not_break_that() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    // What is pasted would run at its first line if its start were not seen.
+    terminal.send("\x1b\x1b[200~echo p:$((1))\recho p:$((2))\x1b[201~");
+    terminal.run("", "p:1\r\np:2");
+    // The same for an arrow: it is the key, and not the text `[D`.
+    terminal.send("echo ac\x1b\x1b[Db\r");
+    terminal.expect("\r\nabc\r\n");
+    terminal.expect(PROMPT);
+}
+
+#[test]
 fn an_unset_variable_under_nounset_does_not_end_a_shell_that_is_typed_to() {
     let home = home();
     let mut terminal = Terminal::start(home.path());
