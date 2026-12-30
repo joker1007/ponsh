@@ -359,6 +359,9 @@ pub struct Shell {
     pub(crate) trap_status: TrapStatus,
     /// Whether the stopped jobs were told of, so that the shell may end.
     pub(crate) jobs_told: JobsTold,
+    /// Whether what runs is a line that was typed, and not what the shell runs of itself,
+    /// such as `PROMPT_COMMAND`, a hook or a widget.
+    pub(crate) typed_line: bool,
     /// Whether the commands that run were given input of their own, by a redirection or a
     /// pipe, that those in the background may read.
     pub(crate) input_given: bool,
@@ -519,6 +522,7 @@ impl Shell {
             status: 0,
             trap_status: TrapStatus::None,
             jobs_told: JobsTold::No,
+            typed_line: false,
             input_given: false,
             last_background: None,
             pid,

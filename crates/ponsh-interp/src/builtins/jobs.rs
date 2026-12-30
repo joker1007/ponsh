@@ -102,7 +102,9 @@ pub(super) fn jobs(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             job.reported = true;
         }
     }
-    shell.jobs_told = JobsTold::ByThisLine;
+    if shell.is_typed() {
+        shell.jobs_told = JobsTold::ByThisLine;
+    }
     let printed = print(shell, text.as_bytes());
     Ok(if printed == 0 { status } else { printed })
 }

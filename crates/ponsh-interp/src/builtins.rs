@@ -456,7 +456,7 @@ fn count_operand(shell: &mut Shell, args: &[Bytes], default: i64) -> Exec<Option
 }
 
 fn exit(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
-    if shell.interactive && shell.trap_status == TrapStatus::None && !shell.may_end() {
+    if shell.interactive && shell.is_typed() && !shell.may_end() {
         return Ok(1);
     }
     let last = match shell.trap_status {

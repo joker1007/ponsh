@@ -70,7 +70,7 @@ impl Typing<'_> {
         let status = self.shell.status();
         let _ = self
             .shell
-            .run_line(format!("${{VISUAL:-${{EDITOR:-vi}}}} '{quoted}'").as_bytes());
+            .run_untyped(format!("${{VISUAL:-${{EDITOR:-vi}}}} '{quoted}'").as_bytes());
         self.shell.set_status(status);
         if let Ok(text) = std::fs::read_to_string(&path) {
             buffer.set(text.trim_end_matches('\n'));

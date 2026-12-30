@@ -421,7 +421,9 @@ exit [n]
 
 Ends the shell with the status *n*, or that of the last command. An interactive shell
 with stopped jobs first only says that there are some, as for control-D on an empty line,
-and ends when it is told again right after that or after `jobs`.
+and ends when it is told again right after that or after `jobs`. What runs around the
+lines that are typed, such as `PROMPT_COMMAND` and hooks, changes nothing about that, and
+`exit` in it or in a trap ends the shell at once.
 
 ## `export`
 

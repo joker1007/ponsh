@@ -260,11 +260,15 @@ fn a_program_is_stopped_and_continued() {
 /// A shell with a stopped job.
 fn terminal_with_a_stopped_job(home: &Path) -> Terminal {
     let mut terminal = Terminal::start(home);
-    // The job stops itself, so that nothing has to be waited for.
+    stop_a_job(&mut terminal);
+    terminal
+}
+
+/// Runs a job that stops itself, so that nothing has to be waited for.
+fn stop_a_job(terminal: &mut Terminal) {
     terminal.send("sh -c 'kill -STOP $$; echo went on'\r");
     terminal.expect("[1]+  Stopped");
     terminal.expect(PROMPT);
-    terminal
 }
 
 #[test]
@@ -312,6 +316,97 @@ fn the_shell_ends_at_once_after_it_told_of_the_stopped_jobs() {
         terminal.expect(PROMPT);
         terminal.send(steps[1]);
         terminal.expect("the end\r\n");
+    }
+}
+
+/// What the shell runs of itself around a line, by which a stopped job is neither told of
+/// nor forgotten.
+const AROUND_A_LINE: &[&str] = &[
+    "PROMPT_COMMAND='echo pc'",
+    "PROMPT_COMMAND=(true 'echo pc')",
+    "PROMPT_COMMAND='jobs > list'",
+    "f() { jobs > list; }; add-zsh-hook precmd f",
+    "f() { true; }; add-zsh-hook precmd f",
+    "f() { jobs > list; }; add-zsh-hook preexec f",
+    "PS1='$(jobs > list)'$PS1",
+    "trap 'jobs > list' DEBUG",
+];
+
+#[test]
+fn what_runs_around_a_line_does_not_count_for_the_stopped_jobs() {
+    const WARNING: &str = "there are stopped jobs\r\n";
+    for setup in AROUND_A_LINE {
+        for end in ["exit\r", CTRL_D] {
+            let home = home();
+            let mut terminal = terminal_with_a_stopped_job(home.path());
+            terminal.send("trap 'echo the end' EXIT\r");
+            terminal.expect(PROMPT);
+            terminal.send(setup);
+            terminal.send("\r");
+            terminal.expect(PROMPT);
+            terminal.run("echo ready:$((1))", "ready:1");
+            terminal.send(end);
+            terminal.expect(WARNING);
+            terminal.expect(PROMPT);
+            terminal.send(end);
+            terminal.expect("the end\r\n");
+        }
+    }
+}
+
+#[test]
+fn widgets_and_hooks_within_a_line_do_not_tell_of_the_stopped_jobs() {
+    const WARNING: &str = "there are stopped jobs\r\n";
+    let home = home();
+    let mut terminal = terminal_with_a_stopped_job(home.path());
+    terminal.send("w() { jobs > list; BUFFER='echo widget'; }; zle -N w; bindkey '^T' w\r");
+    terminal.expect(PROMPT);
+    terminal.send("bind -x '\"\\C-g\": jobs > list; READLINE_LINE=\"echo bound\"'\r");
+    terminal.expect(PROMPT);
+    terminal.send("c() { jobs > list; COMPREPLY=(completed); }; complete -F c true\r");
+    terminal.expect(PROMPT);
+    terminal.send("h() { jobs > list; }; add-zsh-hook chpwd h\r");
+    terminal.expect(PROMPT);
+    for (keys, shown) in [
+        ("\x14", " widget"),
+        ("\x07", " bound"),
+        ("true c\t", "ompleted"),
+    ] {
+        terminal.complete(keys, shown);
+        // The line is given up, and nothing has run since.
+        terminal.send(CTRL_C);
+        terminal.expect(PROMPT);
+        terminal.send(CTRL_D);
+        terminal.expect(WARNING);
+        terminal.expect(PROMPT);
+        terminal.run("echo between", "between");
+    }
+    terminal.send("cd /\r");
+    terminal.expect(PROMPT);
+    terminal.send("exit\r");
+    terminal.expect(WARNING);
+    terminal.expect(PROMPT);
+}
+
+#[test]
+fn exit_in_a_trap_does_not_stay_for_a_stopped_job() {
+    for (trap, line) in [
+        ("trap 'exit 5' DEBUG", "echo reached:$((1))"),
+        ("trap 'exit 5' ERR", "false; echo reached:$((1))"),
+        ("trap 'exit 5' USR1", "kill -USR1 $$; echo reached:$((1))"),
+    ] {
+        let home = home();
+        let script = format!("PS1='{PROMPT}' ponsh --norc -i; echo ended:$?");
+        let mut terminal = Terminal::start_script(home.path(), &script);
+        terminal.expect(PROMPT);
+        stop_a_job(&mut terminal);
+        terminal.send(trap);
+        terminal.send("\r");
+        terminal.expect(PROMPT);
+        terminal.send(line);
+        terminal.send("\r");
+        terminal.expect("ended:5\r\n");
+        assert!(!String::from_utf8_lossy(terminal.session.output()).contains("reached:1"));
     }
 }
 

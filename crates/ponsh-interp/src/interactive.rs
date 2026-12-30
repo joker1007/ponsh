@@ -13,7 +13,7 @@ use ponsh_history::{Duplicates, Entry, History, Keeping, Stage};
 use ponsh_syntax::ast::{Arg, CommandKind};
 
 use crate::exec::Extent;
-use crate::shell::{BASH_VERSION, Flow, JobsTold, Shell};
+use crate::shell::{BASH_VERSION, Flow, JobsTold, Shell, TrapStatus};
 use crate::util::{Bytes, lossy, os_str, parse_int};
 
 /// What a name stands for where a command is expected.
@@ -138,17 +138,26 @@ impl Shell {
 
     /// Runs one command line that was typed. Returns whether the shell goes on.
     pub fn run_line(&mut self, source: &[u8]) -> ControlFlow<()> {
-        self.settle_signals();
         if self.jobs_told == JobsTold::ByThisLine {
             self.jobs_told = JobsTold::ByLastLine;
         }
-        // Nor is what `fc` ran for a line that was kept out of the history.
-        self.line.reran.clear();
-        let result = self.run_lines(source, Extent::TopLevel);
+        self.typed_line = true;
+        let next = self.run_untyped(source);
+        self.typed_line = false;
         if self.jobs_told == JobsTold::ByLastLine {
             self.jobs_told = JobsTold::No;
         }
-        match result {
+        next
+    }
+
+    /// Does what [`Shell::run_line`] does for a line that the shell runs of itself: it says
+    /// nothing of the stopped jobs, and does not count as one that came after they were told
+    /// of.
+    pub fn run_untyped(&mut self, source: &[u8]) -> ControlFlow<()> {
+        self.settle_signals();
+        // Nor is what `fc` ran for a line that was kept out of the history.
+        self.line.reran.clear();
+        match self.run_lines(source, Extent::TopLevel) {
             Err(Flow::Exit) => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         }
@@ -244,6 +253,12 @@ impl Shell {
     #[must_use]
     pub fn pipe_statuses(&self) -> &[i32] {
         &self.pipestatus
+    }
+
+    /// Whether the command that runs was typed, itself or in a function or `eval` that was,
+    /// and is not one of a trap.
+    pub(crate) fn is_typed(&self) -> bool {
+        self.typed_line && self.trap_command.is_none() && self.trap_status == TrapStatus::None
     }
 
     /// Whether the shell may end now that it is asked to. The first time that there are
