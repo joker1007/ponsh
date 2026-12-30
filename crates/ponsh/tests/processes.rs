@@ -246,6 +246,39 @@ fn a_trap_for_the_end_of_children_makes_a_builtin_take_a_subshell() {
 }
 
 #[test]
+fn a_function_without_redirections_writes_to_no_file() {
+    let home = home();
+    let script = "inner() { printf '%s' \"$1\"; }; f() { local v; v=$(inner \"$1\"); echo \"[$v]\"; \
+                  inner b; [ -t 1 ] || pwd; }; for i in 1 2 3; do x=$(f a); done; \
+                  [ \"$x\" = \"[a]\nb$HOME\" ]";
+    let Some(log) = traced(home.path(), "memfd_create,pipe2,dup2,clone,clone3", script) else {
+        return;
+    };
+    let calls = |name: &str| log.lines().filter(|line| line.contains(name)).count();
+    let counts = ["memfd_create", "pipe2", "dup2"].map(calls);
+    assert_eq!(counts, [0, 0, 0], "{log}");
+}
+
+#[test]
+fn a_function_with_a_redirection_writes_to_a_file_in_memory() {
+    let home = home();
+    for body in [
+        "echo a >&2; echo x",
+        "echo x 2>/dev/null",
+        "local v; read -r v <<< x; echo \"$v\"",
+        "g",
+    ] {
+        let script = format!(
+            "exec 2>/dev/null; g() {{ echo x; }} 2>&1; f() {{ {body}; }}; x=$(f); [ \"$x\" = x ]"
+        );
+        let Some(log) = traced(home.path(), "memfd_create,clone,clone3", &script) else {
+            return;
+        };
+        assert_eq!(log.matches("memfd_create").count(), 1, "{body}: {log}");
+    }
+}
+
+#[test]
 fn a_substitution_makes_no_pipe_that_it_does_not_use() {
     let home = home();
     for (command, pipes) in [

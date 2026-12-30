@@ -130,3 +130,51 @@ ended
 8
 9
 ## END
+
+#### a function that writes for a command substitution, with others in it
+one() { echo "one $1"; }
+two() { local v; v=$(one "$1"); echo "two $v"; one "$v"; printf '%s;' "$(echo in)" "$(printf p)"; echo; }
+three() { local v; echo before; v=$(two x; echo sub); echo "$v"; v=$(echo a | cat); echo "$v"; echo after; }
+echo "$(two a)"; echo "--"; echo "$(three)"; echo "--"
+four() { echo "[$(cd /; pwd)][$(basename /a/b)]$( (one s) )"; one t; }
+x=$(four); echo "$x"
+five() { local v; read -r v; echo "<$v>"; echo "$(cat)"; echo end; }
+x=$(printf 'l1\nl2\nl3\n' | five); echo "$x"; x=$(five <<< here); echo "$x"
+six() { echo before; echo "${1?nothing given}"; echo not here; }
+x=$(six 2>/dev/null); echo "[$x]"
+{ x=$(six); echo "[$x]"; } 2>/dev/null
+seven() { echo first; return 3; echo last; }; x=$(seven); echo "$x $?"
+eight() { echo a; one b >&2; echo c; }; { x=$(eight); } 2>/dev/null; echo "$x"
+nine() { local i; for i in 1 2 3; do [ $i = 2 ] && continue; one $i; done; }; x=$(nine); echo "$x"
+{ ten() { printf 'a\0b\n\n\n'; }; x=$(ten); } 2>/dev/null; echo "${#x}"
+## STDOUT:
+two one a
+one one a
+in;p;
+--
+before
+two one x
+one one x
+in;p;
+sub
+a
+after
+--
+[/][b]one s
+one t
+<l1>
+l2
+l3
+end
+<here>
+
+end
+[before]
+[before]
+first 3
+a
+c
+one 1
+one 3
+2
+## END

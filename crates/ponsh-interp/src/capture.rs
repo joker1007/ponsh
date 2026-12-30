@@ -161,15 +161,18 @@ impl Shell {
             // The name is looked up as it is written, and run as what it expands to.
             || name.bytes().any(|byte| EXPANDING.contains(&byte))
             || !simple.args.iter().all(|arg| purity.arg(arg))
-            || !Confined::holds(self, &function)
         {
             return Ok(None);
         }
-        // What the function writes goes to a file in memory, which is standard output for
-        // as long as it runs. It is made before anything is expanded: there is no going
-        // back to a subshell after that.
-        let Some(capture) = self.open_capture() else {
-            return Ok(None);
+        // The file is made before anything is expanded: there is no going back to a subshell
+        // after that.
+        let capture = match Confined::writes(self, &function) {
+            None => return Ok(None),
+            Some(Writes::Builtins) => None,
+            Some(Writes::Descriptor) => match self.open_capture() {
+                None => return Ok(None),
+                made => made,
+            },
         };
         let mut args = Vec::with_capacity(simple.args.len());
         // The substitutions among the words are those of a subshell.
@@ -182,22 +185,22 @@ impl Shell {
         });
         self.subshell_depth -= 1;
         if let Err(flow) = expanded {
-            self.own_fds.close(capture.file);
-            if let Some(kept) = capture.kept {
-                self.own_fds.close(kept);
-            }
+            self.drop_capture(capture.as_ref());
             return Err(flow);
         }
-        if let Err(error) = ponsh_sys::dup2(self.own_fds.now(capture.file), ponsh_sys::STDOUT) {
-            self.own_fds.close(capture.file);
-            if let Some(kept) = capture.kept {
-                self.own_fds.close(kept);
-            }
+        if let Some(made) = &capture
+            && let Err(error) = ponsh_sys::dup2(self.own_fds.now(made.file), ponsh_sys::STDOUT)
+        {
+            self.drop_capture(capture.as_ref());
             return self.fail(format_args!("standard output: {}", describe(&error)));
         }
         // What a subshell would have had for itself alone is put back afterwards.
-        let outer = self.captured.replace(None);
-        let capturing = self.capturing.replace(capture.identity);
+        let printed = capture.is_none().then(Bytes::new);
+        let outer = self.captured.replace(printed);
+        let capturing = self.capturing;
+        if let Some(made) = &capture {
+            self.capturing = Some(made.identity);
+        }
         let pipestatus = self.pipestatus.clone();
         let was_subshell = std::mem::replace(&mut self.subshell, true);
         self.subshell_depth += 1;
@@ -206,8 +209,11 @@ impl Shell {
         self.subshell = was_subshell;
         self.pipestatus = pipestatus;
         self.capturing = capturing;
-        self.captured.replace(outer);
-        let output = self.close_capture(&capture);
+        let printed = self.captured.replace(outer);
+        let output = match &capture {
+            Some(made) => self.close_capture(made),
+            None => printed.unwrap_or_default(),
+        };
         match result {
             // The interrupt key ends the command line, as it does when a subshell dies of it.
             Err(Flow::Interrupt) => Err(Flow::Interrupt),
@@ -256,6 +262,16 @@ impl Shell {
                 inode,
             },
         })
+    }
+
+    /// Gives up what [`Shell::open_capture`] made, if anything, before it was put to use.
+    fn drop_capture(&mut self, capture: Option<&Capture>) {
+        if let Some(capture) = capture {
+            self.own_fds.close(capture.file);
+            if let Some(kept) = capture.kept {
+                self.own_fds.close(kept);
+            }
+        }
     }
 
     /// Puts standard output back, and returns what was written to the file in its place. If
@@ -608,10 +624,14 @@ const LOCAL_KINDS: &[u8] = b"aAlrux";
 /// `cd`, `eval`, a trap or a command in the background, is taken for something that only
 /// a subshell may do.
 ///
-/// So is anything that makes a process: a program, a pipeline, a subshell. The file that
-/// stands for standard output is no pipe. A program can tell, and can open it anew by
-/// the name of `/dev/stdout` and write over what is there; and what a process writes
-/// after the function has returned would be lost, where a pipe waits for it.
+/// What such a function writes comes from the builtins it runs, and is collected where they
+/// print, unless a redirection is about: then a file in memory is standard output for as long
+/// as the function runs. See [`Writes`].
+///
+/// Anything that makes a process is for a subshell too: a program, a pipeline, a subshell of
+/// its own. The file that stands for standard output is no pipe. A program can tell, and can
+/// open it anew by the name of `/dev/stdout` and write over what is there; and what a process
+/// writes after the function has returned would be lost, where a pipe waits for it.
 ///
 /// A command substitution among its words makes processes too, but they write to a pipe
 /// of their own. They can reach the file only where a redirection has made another
@@ -626,25 +646,42 @@ struct Confined<'a> {
     substitutions: Substitutions,
     /// Whether a redirection may make another descriptor a copy of standard output.
     copies: bool,
+    /// Whether there is any redirection.
+    redirected: bool,
+}
+
+/// How what a confined function writes gets out of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Writes {
+    /// Builtins print it, and nothing is done to the descriptors.
+    Builtins,
+    /// It matters which descriptor it goes to: there are redirections.
+    Descriptor,
 }
 
 /// The variables a function has made its own so far.
 type Locals = Vec<String>;
 
 impl<'a> Confined<'a> {
-    /// Whether `function` is confined.
-    fn holds(shell: &'a Shell, function: &'a Function) -> bool {
+    /// How `function` writes, or `None` if it is not confined.
+    fn writes(shell: &'a Shell, function: &'a Function) -> Option<Writes> {
         let confined = |substitutions| Confined {
             shell,
             calls: Vec::new(),
             proven: Vec::new(),
             substitutions,
             copies: false,
+            redirected: false,
         };
         let mut lenient = confined(Substitutions::Pure);
-        lenient.function(function)
+        let holds = lenient.function(function)
             // With a copy of standard output about, no word may make a process.
-            && (!lenient.copies || confined(Substitutions::Impure).function(function))
+            && (!lenient.copies || confined(Substitutions::Impure).function(function));
+        holds.then_some(if lenient.redirected {
+            Writes::Descriptor
+        } else {
+            Writes::Builtins
+        })
     }
 
     fn function(&mut self, function: &'a Function) -> bool {
@@ -680,9 +717,10 @@ impl<'a> Confined<'a> {
         }
     }
 
-    /// Whether performing `redirects` changes nothing but the descriptors. It is noted
-    /// if one of them may make another descriptor a copy of standard output.
+    /// Whether performing `redirects` changes nothing but the descriptors. It is noted if
+    /// there are any, and if one of them may make another descriptor a copy of standard output.
     fn redirects(&mut self, chunk: &'a Chunk, redirects: &[Redirect]) -> bool {
+        self.redirected |= !redirects.is_empty();
         self.copies |= redirects
             .iter()
             .any(|redirect| copies_stdout(chunk, redirect));

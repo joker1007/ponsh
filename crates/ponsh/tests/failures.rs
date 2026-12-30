@@ -37,6 +37,14 @@ const SCRIPTS: &[(&str, &str)] = &[
         "substitution of a function",
         "f() { local v=$1; echo \"$v\"; }; x=$(f a) && echo \"$x\"",
     ),
+    (
+        "substitution of a function with a redirection",
+        "f() { local v; read -r v <<<\"$1\" && echo \"$v\"; }; x=$(f a) && echo \"$x\"",
+    ),
+    (
+        "substitutions of builtins and a program in a function",
+        "f() { local v w; v=$(type -t cd) && w=$(/bin/echo a) && echo \"$v$w\"; }; x=$(f) && echo \"$x\"",
+    ),
     ("substitution of a file", "x=$(<lines) && echo \"$x\""),
     (
         "pipeline",

@@ -158,7 +158,11 @@ impl Shell {
             b'n' => !operand.is_empty(),
             b't' => parse_int(operand)
                 .and_then(|fd| i32::try_from(fd).ok())
-                .is_some_and(ponsh_sys::is_terminal),
+                .is_some_and(|fd| {
+                    // What a command substitution collects goes to no terminal.
+                    let collected = fd == ponsh_sys::STDOUT && self.captured.borrow().is_some();
+                    !collected && ponsh_sys::is_terminal(fd)
+                }),
             b'v' => self.is_set(operand),
             b'o' => self
                 .option_by_name(&lossy(operand))

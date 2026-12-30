@@ -492,6 +492,8 @@ fn the_interrupt_key_ends_what_the_shell_itself_waits_for() {
         "mapfile -n 1 x",
         "read x",
         "read -s x",
+        "asks() { local v; echo part; read -r v; }; x=$(asks)",
+        "asks() { local v; echo part; read -r v 2>/dev/null; }; x=$(asks)",
     ] {
         // The key comes at any moment: before the shell waits, and while it does.
         for pause in [0, 100, 20_000] {
@@ -504,6 +506,25 @@ fn the_interrupt_key_ends_what_the_shell_itself_waits_for() {
         }
     }
     assert!(!String::from_utf8_lossy(terminal.session.output()).contains("\r\nnot reached"));
+}
+
+#[test]
+fn what_a_command_substitution_collects_goes_to_no_terminal() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("at() { [ -t 1 ] && echo terminal || echo none; [ -t 0 ] && echo in; }\r");
+    terminal.expect(PROMPT);
+    terminal.run("at", "terminal\r\nin");
+    // Without a redirection, and with one.
+    terminal.run("echo seen: $(at)", "seen: none in");
+    terminal.send("also() { at 2>/dev/null; [[ -t 1 ]] && echo terminal; at; }\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo seen: $(also)", "seen: none in none in");
+    terminal.run(
+        "op=-t; by() { [ \"$op\" 1 ] || echo none; }; echo \"seen:$(by)\"",
+        "seen:none",
+    );
+    terminal.run("at", "terminal\r\nin");
 }
 
 /// Makes a pipe with the name `pipe` in `home`, which nobody opens the other end of.
