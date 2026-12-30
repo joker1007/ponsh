@@ -8,6 +8,7 @@ use ponsh_pattern::Pattern;
 use ponsh_syntax::ast::CondExpr;
 use ponsh_sys::{Access, Case, Regex};
 
+use crate::fields::Field;
 use crate::shell::{Chunk, Exec, Shell};
 use crate::util::{Bytes, c_string, lossy, os_str, parse_int};
 
@@ -172,6 +173,11 @@ impl Shell {
 
     /// Evaluates the expression of `[[ ]]`.
     pub(crate) fn eval_cond(&mut self, chunk: &Chunk, expression: &CondExpr) -> Exec<Verdict> {
+        self.eval_signed(chunk, expression, b"")
+    }
+
+    /// Evaluates `expression`. `set -x` shows `sign` in front of it if it is a single test.
+    fn eval_signed(&mut self, chunk: &Chunk, expression: &CondExpr, sign: &[u8]) -> Exec<Verdict> {
         let holds = match expression {
             // The part that decides gives the verdict.
             CondExpr::Or(left, right) => {
@@ -192,13 +198,26 @@ impl Shell {
                 if let CondExpr::Not(twice) = &**inner {
                     return self.eval_cond(chunk, twice);
                 }
-                self.eval_cond(chunk, inner)? != Verdict::Holds
+                let sign: &[u8] = match **inner {
+                    CondExpr::Word(_) | CondExpr::Unary(..) | CondExpr::Binary(..) => b"! ",
+                    _ => b"",
+                };
+                self.eval_signed(chunk, inner, sign)? != Verdict::Holds
             }
             CondExpr::Group(inner) => return self.eval_cond(chunk, inner),
-            CondExpr::Word(word) => !self.expand_string(chunk, word)?.is_empty(),
+            CondExpr::Word(word) => {
+                let text = self.expand_string(chunk, word)?;
+                if self.options.xtrace {
+                    self.trace_test(sign, &[b"-n", &text]);
+                }
+                !text.is_empty()
+            }
             CondExpr::Unary(operator, word) => {
                 let operator = chunk.word(*operator).as_bytes();
                 let operand = self.expand_string(chunk, word)?;
+                if self.options.xtrace {
+                    self.trace_test(sign, &[operator, &operand]);
+                }
                 match self.unary_test(operator, &operand) {
                     Some(holds) => holds,
                     None => {
@@ -210,31 +229,38 @@ impl Shell {
             CondExpr::Binary(left, operator, right) => {
                 let operator = chunk.word(*operator).as_bytes();
                 let left = self.expand_string(chunk, left)?;
+                let right = match operator {
+                    b"==" | b"=" | b"!=" | b"=~" => self.expand_field(chunk, right)?,
+                    _ => Field::plain(self.expand_string(chunk, right)?),
+                };
+                if self.options.xtrace {
+                    let right = match operator {
+                        b"==" | b"=" | b"!=" => right.escaped(b"!#%()*-.:=?[\\]^|"),
+                        b"=~" => right.escaped(b"$()*+.?[\\^{|"),
+                        _ => right.text.clone(),
+                    };
+                    self.trace_test(sign, &[&left, operator, &right]);
+                }
                 match operator {
                     b"==" | b"=" | b"!=" => {
-                        let pattern = self.expand_pattern(chunk, right)?;
+                        let pattern = right.pattern();
                         let mut options = self.match_options();
                         options.extended = true;
                         options.ignore_case = self.shopts.nocasematch;
                         Pattern::new(&pattern, options).matches(&left) != (operator == b"!=")
                     }
                     b"=~" => {
-                        let regex = self.expand_regex(chunk, right)?;
-                        return Ok(self.regex_test(&left, &regex));
+                        return Ok(self.regex_test(&left, &right.regex()));
                     }
-                    b"<" => left < self.expand_string(chunk, right)?,
-                    b">" => left > self.expand_string(chunk, right)?,
-                    b"-nt" | b"-ot" | b"-ef" => {
-                        let right = self.expand_string(chunk, right)?;
-                        compare_files(operator, &left, &right)
-                    }
+                    b"<" => left < right.text,
+                    b">" => left > right.text,
+                    b"-nt" | b"-ot" | b"-ef" => compare_files(operator, &left, &right.text),
                     _ => {
-                        let right = self.expand_string(chunk, right)?;
                         // With an error in either the comparison does not hold.
                         let Some(left) = self.try_arith(&left)? else {
                             return Ok(Verdict::Fails);
                         };
-                        let Some(right) = self.try_arith(&right)? else {
+                        let Some(right) = self.try_arith(&right.text)? else {
                             return Ok(Verdict::Fails);
                         };
                         compare_numbers(operator, left, right)

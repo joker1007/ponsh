@@ -384,6 +384,9 @@ pub struct Shell {
     pub(crate) debug_ran: bool,
     /// The command a trap interrupted, for `BASH_COMMAND` while the trap runs.
     pub(crate) trap_command: Option<Interrupted>,
+    /// How deep the commands that run are within others, for `set -x` to show; see
+    /// [`Shell::nested`].
+    pub(crate) trace_depth: u32,
     /// The lines the running functions were called from, innermost last.
     pub(crate) call_lines: Vec<i64>,
     /// How many subshells deep this process is.
@@ -535,6 +538,7 @@ impl Shell {
             debug_armed: false,
             exit_trap_ran: false,
             debug_ran: false,
+            trace_depth: 0,
             trap_command: None,
             call_lines: Vec::new(),
             subshell_depth: 0,

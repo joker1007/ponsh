@@ -15,6 +15,14 @@ pub(crate) struct Field {
 }
 
 impl Field {
+    /// A field of which it does not matter what was quoted.
+    pub(crate) fn plain(text: Bytes) -> Self {
+        Field {
+            text,
+            ..Field::default()
+        }
+    }
+
     /// Returns whether the byte at `index` of the text was quoted.
     pub(crate) fn is_quoted(&self, index: usize) -> bool {
         self.quoted
@@ -37,6 +45,19 @@ impl Field {
 }
 
 impl Field {
+    /// The field with a backslash before those of the quoted characters that are in `special`,
+    /// to show it.
+    pub(crate) fn escaped(&self, special: &[u8]) -> Bytes {
+        let mut text = Bytes::with_capacity(self.text.len() + 8);
+        for (index, &byte) in self.text.iter().enumerate() {
+            if special.contains(&byte) && self.is_quoted(index) {
+                text.push(b'\\');
+            }
+            text.push(byte);
+        }
+        text
+    }
+
     /// The field as an extended regular expression: quoted characters match themselves.
     /// Outside a bracket expression they get a backslash; inside one, where a backslash
     /// is a character like any other, they stand as they are.

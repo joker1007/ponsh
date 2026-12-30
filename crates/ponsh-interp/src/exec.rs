@@ -212,7 +212,7 @@ impl Shell {
 
     /// Runs `source` as part of what the shell is doing, as for a trap.
     pub(crate) fn run_text(&mut self, source: &[u8]) -> Exec {
-        self.run_lines(source, Extent::Nested)
+        self.nested(|shell| shell.run_lines(source, Extent::Nested))
     }
 
     /// Runs `source` as the work of a builtin, for `eval` and `.`. Its commands see the
@@ -220,7 +220,7 @@ impl Shell {
     /// lines are numbered from that of the builtin.
     pub(crate) fn run_as_builtin(&mut self, source: &[u8]) -> Exec {
         let lines_before = self.line_number() - 1;
-        if !self.run_builtin_lines(source, lines_before)? {
+        if !self.nested(|shell| shell.run_builtin_lines(source, lines_before))? {
             self.status = 0;
         }
         Ok(())
@@ -272,7 +272,13 @@ impl Shell {
         {
             let status = self.status;
             self.trap_status = TrapStatus::Ending(status);
-            if self.run_text(&command) != Err(Flow::Exit) {
+            // Only in a subshell `set -x` shows its commands as nested ones.
+            let result = if self.subshell {
+                self.run_text(&command)
+            } else {
+                self.run_lines(&command, Extent::Nested)
+            };
+            if result != Err(Flow::Exit) {
                 self.status = status;
             }
         }
@@ -361,7 +367,8 @@ impl Shell {
         let outer = self.trap_command.replace(interrupted);
         self.running_traps.push(name);
         let around = std::mem::replace(&mut self.trap_status, found);
-        let result = self.run_any_lines(command, Extent::Nested, lines_before);
+        let result =
+            self.nested(|shell| shell.run_any_lines(command, Extent::Nested, lines_before));
         self.trap_status = around;
         let result = result.map(|_| ());
         self.running_traps.pop();
@@ -1235,7 +1242,13 @@ impl Shell {
                 if self.is_watched() {
                     self.announce(chunk, command)?;
                 }
-                let value = self.try_expand_arith(chunk, expression)?;
+                let value = if self.options.xtrace {
+                    let text = self.expand_quoted(chunk, expression)?;
+                    self.trace_arith(&text);
+                    self.try_arith(&text)?
+                } else {
+                    self.try_expand_arith(chunk, expression)?
+                };
                 self.status = i32::from(value.unwrap_or(0) == 0);
                 Ok(())
             }
@@ -1337,7 +1350,14 @@ impl Shell {
             // Through a name reference, it is the variable that this stands for.
             let name = self.resolve(assign.name).into_owned();
             let outer = self.vars.get(&name).cloned();
-            match self.apply_assign(assign) {
+            if self.options.xtrace && !is_plain_value(assignment) {
+                self.trace_assignment(chunk, assignment, Some(&assign.value));
+            }
+            let applied = self.apply_assign(assign);
+            if self.options.xtrace && applied.is_ok() && is_plain_value(assignment) {
+                self.trace_temporary(chunk, assignment, &name);
+            }
+            match applied {
                 Ok(()) => self.vars.set_exported(&name, true),
                 // The command runs without it.
                 Err(error) => {
@@ -1368,28 +1388,6 @@ impl Shell {
         }
     }
 
-    fn trace(&mut self, args: &[Bytes]) {
-        let mut line = self
-            .lookup("PS4")
-            .map_or_else(|| b"+ ".to_vec(), std::borrow::Cow::into_owned);
-        for (index, arg) in args.iter().enumerate() {
-            if index > 0 {
-                line.push(b' ');
-            }
-            let plain = !arg.is_empty()
-                && arg
-                    .iter()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-./=:,+@%".contains(byte));
-            if plain {
-                line.extend_from_slice(arg);
-            } else {
-                line.extend_from_slice(&crate::escape::quote_single(arg));
-            }
-        }
-        line.push(b'\n');
-        let _ = ponsh_sys::write_all(ponsh_sys::STDERR, &line);
-    }
-
     /// Makes `command` the one that `LINENO` and `BASH_COMMAND` are about.
     fn locate(&mut self, command: &Command) {
         if let Some(position) = &mut self.position {
@@ -1401,13 +1399,26 @@ impl Shell {
     /// Whether something follows what the shell does: only then does a compound command, or
     /// a round of a loop, say that it starts.
     fn is_watched(&self) -> bool {
-        self.debug_armed
+        self.debug_armed || self.options.xtrace
     }
 
-    /// Runs the `DEBUG` trap in front of `command`, or of a round of it.
+    /// Says that `command`, a compound one, or a round of it starts: runs the `DEBUG` trap, and
+    /// shows its head under `set -x`.
     #[cold]
     fn announce(&mut self, chunk: &Chunk, command: &Command) -> Exec {
         self.locate(command);
+        if self.debug_armed {
+            self.run_debug_trap(chunk)?;
+        }
+        if self.options.xtrace {
+            self.trace_head(chunk, command);
+        }
+        Ok(())
+    }
+
+    /// Runs the `DEBUG` trap in front of the command that is located.
+    #[cold]
+    fn run_debug_trap(&mut self, chunk: &Chunk) -> Exec {
         self.run_trap("DEBUG", self.interrupted(Some(chunk)))
     }
 
@@ -1421,26 +1432,39 @@ impl Shell {
     ) -> Exec<Option<i64>> {
         self.locate(command);
         if self.is_watched() {
-            self.announce_loop_part(chunk, part)?;
+            return self.eval_watched_part(chunk, part);
         }
-        if part.parts.is_empty() {
+        if loop_part(chunk, part) == b"1" {
             return Ok(Some(1));
         }
         self.try_expand_arith(chunk, part)
     }
 
-    /// Runs the `DEBUG` trap in front of `part`, an expression of a `for (( ))`.
+    /// Evaluates `part`, an expression of a `for (( ))`, behind the `DEBUG` trap, and shows it
+    /// under `set -x`.
     #[cold]
-    fn announce_loop_part(&mut self, chunk: &Chunk, part: &Word) -> Exec {
-        let shown = match part.span.bytes(&chunk.source).trim_ascii_start() {
-            b"" => b"1",
-            shown => shown,
-        };
-        let interrupted = match &self.trap_command {
-            Some(outer) => outer.clone(),
-            None => Interrupted::Text([b"((", shown, b"))"].concat()),
-        };
-        self.run_trap("DEBUG", interrupted)
+    fn eval_watched_part(&mut self, chunk: &Chunk, part: &Word) -> Exec<Option<i64>> {
+        let written = loop_part(chunk, part);
+        if self.debug_armed {
+            let interrupted = match &self.trap_command {
+                Some(outer) => outer.clone(),
+                None => Interrupted::Text([b"((", written, b"))"].concat()),
+            };
+            self.run_trap("DEBUG", interrupted)?;
+        }
+        if self.options.xtrace {
+            let expanded = self.expand_quoted(chunk, part)?;
+            let text = match expanded.trim_ascii_start() {
+                b"" => written,
+                text => text,
+            };
+            self.trace_arith(text);
+            return self.try_arith(text);
+        }
+        if written == b"1" {
+            return Ok(Some(1));
+        }
+        self.try_expand_arith(chunk, part)
     }
 
     /// Runs the `DEBUG` trap for the commands of `pipeline` that processes are made for, if it
@@ -1466,7 +1490,8 @@ impl Shell {
     ) -> Exec {
         for command in commands {
             if matches!(command.kind, CommandKind::Simple(_)) {
-                self.announce(chunk, command)?;
+                self.locate(command);
+                self.run_debug_trap(chunk)?;
             }
         }
         Ok(())
@@ -1498,7 +1523,7 @@ impl Shell {
             return result.map(|_| ());
         }
         if self.debug_armed && !std::mem::take(&mut self.debug_ran) {
-            self.announce(chunk, command)?;
+            self.run_debug_trap(chunk)?;
         }
         self.substitution_status = None;
         let result = self.run_simple_inner(chunk, command, simple, spawn);
@@ -1608,11 +1633,12 @@ impl Shell {
         if args.is_empty() {
             return self.run_assignments(chunk, command, simple);
         }
+        // The assignments are the shell's to expand, also for a program: what that changes stays.
+        let hidden = self.push_temporary(chunk, &simple.assignments)?;
         if self.options.xtrace {
-            self.trace(&args);
+            self.trace_simple(chunk, simple, &args, &declared);
         }
         if let Some(function) = self.functions.get(&args[0]).map(Rc::clone) {
-            let hidden = self.push_temporary(chunk, &simple.assignments)?;
             let mut saved = Vec::new();
             let result = match self.redirect(chunk, &command.redirects, Some(&mut saved)) {
                 Ok(true) => {
@@ -1631,7 +1657,7 @@ impl Shell {
                 // Behind `command` or `builtin`, an assignment is a word as any other.
                 declared.clear();
             }
-            let mut hidden = self.push_temporary(chunk, &simple.assignments)?;
+            let mut hidden = hidden;
             let mut saved = Vec::new();
             let result = match self.redirect(chunk, &command.redirects, Some(&mut saved)) {
                 Ok(true) => builtins::declare(self, &args[before..], declared, &mut hidden)
@@ -1644,7 +1670,6 @@ impl Shell {
             return result;
         }
         if let Some(builtin) = builtins::enabled(self, &args[0]) {
-            let hidden = self.push_temporary(chunk, &simple.assignments)?;
             let mut saved = Vec::new();
             let is_exec = builtins::is_exec(&args);
             let redirected = if is_exec {
@@ -1667,7 +1692,7 @@ impl Shell {
             self.pop_temporary(hidden);
             return result;
         }
-        self.run_external(chunk, command, simple, &args, spawn)
+        self.run_external(chunk, command, simple, &args, hidden, spawn)
     }
 
     /// Runs a command that has no words: its assignments and redirections.
@@ -1678,9 +1703,13 @@ impl Shell {
         simple: &SimpleCommand,
     ) -> Exec {
         for assignment in &simple.assignments {
+            let array = matches!(assignment.value, AssignValue::Array(_));
+            if array && self.options.xtrace {
+                self.trace_assignment(chunk, assignment, None);
+            }
             let assign = self.eval_assignment(chunk, assignment)?;
-            if self.options.xtrace {
-                self.trace(&[chunk.source[assignment.span.range()].to_vec()]);
+            if !array && self.options.xtrace {
+                self.trace_assignment(chunk, assignment, Some(&assign.value));
             }
             if let Err(error) = self.apply_assign(assign) {
                 return self.fail_for(&error);
@@ -1704,15 +1733,15 @@ impl Shell {
         command: &Command,
         simple: &SimpleCommand,
         args: &[Bytes],
+        hidden: Hidden,
         spawn: Spawn,
     ) -> Exec {
         if self.is_autocd(simple, args) {
             let command = [b"cd".to_vec(), b"--".to_vec(), args[0].clone()];
             return self.run_argv(&command);
         }
-        // The assignments are the shell's to expand: what that changes stays. They are
-        // there while the program is looked for, and in the environment it gets.
-        let hidden = self.push_temporary(chunk, &simple.assignments)?;
+        // The assignments are there while the program is looked for, and in the environment it
+        // gets.
         let path = self.find_command(&args[0]);
         let environment = self.environment();
         self.pop_temporary(hidden);
@@ -2025,6 +2054,10 @@ impl Shell {
     /// Runs `list` in a subshell and returns what it wrote, without the line breaks at the
     /// end.
     pub(crate) fn command_subst(&mut self, chunk: &Chunk, list: &[ListItem]) -> Exec<Bytes> {
+        self.nested(|shell| shell.run_substitution(chunk, list))
+    }
+
+    fn run_substitution(&mut self, chunk: &Chunk, list: &[ListItem]) -> Exec<Bytes> {
         if let Some(output) = self.read_file_subst(chunk, list)? {
             return Ok(output);
         }
@@ -2162,6 +2195,7 @@ impl Shell {
                 let _ = ponsh_sys::dup2(theirs, their_target);
                 ponsh_sys::close(theirs);
                 self.enter_subshell();
+                self.trace_depth += 1;
                 let result = self.run_list(chunk, list);
                 self.leave_subshell(result)
             }
@@ -2347,6 +2381,20 @@ fn passes_status_on(command: &CommandKind) -> bool {
             | CommandKind::Case(_)
             | CommandKind::Select(_)
     )
+}
+
+/// Whether `assignment` gives a variable one value, and not an array or an element of one.
+fn is_plain_value(assignment: &Assignment) -> bool {
+    assignment.subscript.is_none() && matches!(assignment.value, AssignValue::Scalar(_))
+}
+
+/// The source of `part`, one of the expressions of a `for (( ))`, without the blanks at its
+/// start. One that is left out is true.
+fn loop_part<'a>(chunk: &'a Chunk, part: &Word) -> &'a [u8] {
+    match part.span.bytes(&chunk.source).trim_ascii_start() {
+        b"" => b"1",
+        written => written,
+    }
 }
 
 /// The commands of `pipeline`.

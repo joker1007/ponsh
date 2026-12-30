@@ -42,6 +42,13 @@ trap -- 'echo a	echo '\''b'\''
 echo c' SIGUSR1
 ## END
 
+#### a command that is one quote
+trap "'" USR1
+trap
+## STDOUT:
+trap -- \' SIGUSR1
+## END
+
 #### a trap that runs is listed
 trap 'trap -p; trap -p EXIT; echo $(trap)' EXIT
 exit 3

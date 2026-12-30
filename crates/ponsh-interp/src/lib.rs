@@ -17,6 +17,7 @@ mod redirect;
 mod shell;
 mod shown;
 mod test;
+mod trace;
 mod util;
 mod vars;
 
