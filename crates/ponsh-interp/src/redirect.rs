@@ -105,6 +105,15 @@ enum Source {
     Close,
 }
 
+impl Source {
+    /// Closes what was opened for a redirection that is not made after all.
+    fn abandon(&self) {
+        if let Source::Opened(fd) = *self {
+            ponsh_sys::close(fd);
+        }
+    }
+}
+
 impl Shell {
     /// Performs `redirects` in order. With `saved`, records there how to undo them.
     ///
@@ -361,6 +370,7 @@ impl Shell {
                     fd
                 } else {
                     self.report(format_args!("{number}: bad file descriptor"));
+                    source.abandon();
                     return Ok(false);
                 }
             }
@@ -371,9 +381,7 @@ impl Shell {
         };
         if let Err(error) = self.give_way(target) {
             self.report(format_args!("{target}: {}", describe(&error)));
-            if let Source::Opened(fd) = source {
-                ponsh_sys::close(fd);
-            }
+            source.abandon();
             return Ok(false);
         }
         // A descriptor that was opened for this and got the number of the target tells that
@@ -387,6 +395,7 @@ impl Shell {
                 });
             }
         } else if !self.save(saved.as_deref_mut(), target, backup) {
+            source.abandon();
             return Ok(false);
         }
         let done = match source {

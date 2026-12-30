@@ -787,7 +787,20 @@ impl Shell {
 
     /// Runs `command`, the last of a pipeline, in the shell itself, reading from `input`.
     fn run_last_pipe(&mut self, chunk: &Chunk, command: &Command, input: Option<Fd>) -> Exec {
-        let saved = self.own_fds.copy(ponsh_sys::STDIN, SAVED_FDS_FROM).ok();
+        let saved = if ponsh_sys::is_open(ponsh_sys::STDIN) {
+            match self.own_fds.copy(ponsh_sys::STDIN, SAVED_FDS_FROM) {
+                Ok(saved) => Some(saved),
+                // Reading from the pipe anyway would lose the standard input for good.
+                Err(error) => {
+                    input.into_iter().for_each(ponsh_sys::close);
+                    self.report(format_args!("{}: {}", ponsh_sys::STDIN, describe(&error)));
+                    self.status = 1;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
         if let Some(input) = input {
             let _ = ponsh_sys::dup2(input, ponsh_sys::STDIN);
             ponsh_sys::close(input);
