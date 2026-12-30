@@ -113,7 +113,8 @@ letter: `set -e` and `set +e`. `set -o` alone lists all of them.
   its words expand to. So are assignments, the tests of `[[ ]]`, expressions, and the first
   line of `for`, `case` and `select`. In front stands the value of `PS4`, which is expanded
   as a prompt is. Its first character is there once more for each command substitution,
-  `eval`, `.` or trap that the command is in.
+  `eval`, `.` or trap that the command is in. The `EXIT` trap of the shell itself does not
+  count, only that of a subshell.
 
 ## Without effect
 

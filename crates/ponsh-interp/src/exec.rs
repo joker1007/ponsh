@@ -1457,20 +1457,26 @@ impl Shell {
 
     /// Evaluates `part`, one of the three expressions of `command`, a `for (( ))`. One that is
     /// left out is true.
+    #[inline]
     fn eval_loop_part(
         &mut self,
         chunk: &Chunk,
         command: &Command,
         part: &Word,
     ) -> Exec<Option<i64>> {
-        self.locate(command);
         if self.is_watched() {
+            self.locate(command);
             return self.eval_watched_part(chunk, part);
         }
-        if loop_part(chunk, part) == b"1" {
+        if part.parts.is_empty() {
             return Ok(Some(1));
         }
-        self.try_expand_arith(chunk, part)
+        let value = self.try_expand_arith(chunk, part);
+        // Only blanks are 0 as an expression too, so they are looked for only then.
+        if matches!(value, Ok(Some(0))) && is_blank(chunk, part) {
+            return Ok(Some(1));
+        }
+        value
     }
 
     /// Evaluates `part`, an expression of a `for (( ))`, behind the `DEBUG` trap.
@@ -1496,15 +1502,18 @@ impl Shell {
     /// Evaluates `part`, which is written as `written`, and shows it under `set -x`.
     fn eval_shown_part(&mut self, chunk: &Chunk, part: &Word, written: &[u8]) -> Exec<Option<i64>> {
         if self.options.xtrace {
+            if is_blank(chunk, part) {
+                self.trace_arith(written);
+                return Ok(Some(1));
+            }
+            // The blanks at the start of the source are not shown, those of a value are.
+            let blanks = part.span.range().len() - written.len();
             let expanded = self.expand_quoted(chunk, part)?;
-            let text = match expanded.trim_ascii_start() {
-                b"" => written,
-                text => text,
-            };
+            let text = &expanded[blanks..];
             self.trace_arith(text);
             return self.try_arith(text);
         }
-        if written == b"1" {
+        if is_blank(chunk, part) {
             return Ok(Some(1));
         }
         self.try_expand_arith(chunk, part)
@@ -2436,6 +2445,12 @@ fn passes_status_on(command: &CommandKind) -> bool {
 /// Whether `assignment` gives a variable one value, and not an array or an element of one.
 fn is_plain_value(assignment: &Assignment) -> bool {
     assignment.subscript.is_none() && matches!(assignment.value, AssignValue::Scalar(_))
+}
+
+/// Whether `part`, one of the expressions of a `for (( ))`, is left out.
+#[cold]
+fn is_blank(chunk: &Chunk, part: &Word) -> bool {
+    part.span.bytes(&chunk.source).trim_ascii_start().is_empty()
 }
 
 /// The source of `part`, one of the expressions of a `for (( ))`, without the blanks at its

@@ -14,7 +14,7 @@ use ponsh_syntax::ast::{Arg, CommandKind};
 
 use crate::exec::Extent;
 use crate::shell::{BASH_VERSION, Flow, Shell};
-use crate::util::{lossy, os_str, parse_int};
+use crate::util::{Bytes, lossy, os_str, parse_int};
 
 /// What a name stands for where a command is expected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,26 +269,35 @@ impl Shell {
 
     /// The prompt that `raw` describes, which is what `${name@P}` gives too.
     pub(crate) fn expand_prompt(&mut self, raw: &str, marks: Marks) -> String {
-        let decoded = self.decode_prompt(raw, marks);
-        if !decoded.contains(['$', '`', '\\']) {
+        lossy(&self.expand_prompt_bytes(raw.as_bytes(), marks)).into_owned()
+    }
+
+    /// Does what [`Shell::expand_prompt`] does, and keeps the bytes that are no text.
+    pub(crate) fn expand_prompt_bytes(&mut self, raw: &[u8], marks: Marks) -> Bytes {
+        let mut decoded = Bytes::new();
+        for chunk in raw.utf8_chunks() {
+            decoded.extend_from_slice(self.decode_prompt(chunk.valid(), marks).as_bytes());
+            decoded.extend_from_slice(chunk.invalid());
+        }
+        if !decoded.iter().any(|byte| b"$`\\".contains(byte)) {
             return decoded;
         }
         // The text is expanded as if it stood between double quotes.
-        let mut source = String::from(": \"");
-        let mut characters = decoded.chars().peekable();
-        while let Some(character) = characters.next() {
-            match character {
+        let mut source = b": \"".to_vec();
+        let mut bytes = decoded.iter();
+        while let Some(&byte) = bytes.next() {
+            match byte {
                 // A backslash and what it quotes stay together; one at the end stands
                 // for itself.
-                '\\' => match characters.next() {
-                    Some(quoted) => source.extend(['\\', quoted]),
-                    None => source.push_str("\\\\"),
+                b'\\' => match bytes.next() {
+                    Some(&quoted) => source.extend([b'\\', quoted]),
+                    None => source.extend_from_slice(b"\\\\"),
                 },
-                '"' => source.push_str("\\\""),
-                _ => source.push(character),
+                b'"' => source.extend_from_slice(b"\\\""),
+                _ => source.push(byte),
             }
         }
-        source.push('"');
+        source.push(b'"');
         let status = self.status;
         let expanded = self.expand_argument(&source);
         self.status = status;
@@ -296,16 +305,15 @@ impl Shell {
     }
 
     /// The expansion of the one argument of the command `source`.
-    pub(crate) fn expand_argument(&mut self, source: &str) -> Option<String> {
-        let (chunk, script) = self.parse(source.as_bytes())?;
+    fn expand_argument(&mut self, source: &[u8]) -> Option<Bytes> {
+        let (chunk, script) = self.parse(source)?;
         let CommandKind::Simple(simple) = &script.items.first()?.list.first.first.kind else {
             return None;
         };
         let Some(Arg::Word(word)) = simple.args.get(1) else {
             return None;
         };
-        let expanded = self.expand_string(&chunk, word).ok()?;
-        Some(lossy(&expanded).into_owned())
+        self.expand_string(&chunk, word).ok()
     }
 
     /// The working directory, with the home directory written as a tilde.

@@ -307,3 +307,39 @@ in
 0
 1
 ## END
+
+#### expressions of a loop that expand to nothing are not left out
+exec 2>&1
+x= y='  '
+set -x
+for ((;$x;)); do echo in; done
+for (( $x; $y;)); do echo in; done
+for ((;n++<1; $x )); do :; done
+## STDOUT:
++ (( 1 ))
++ ((  ))
++ ((  ))
++ ((    ))
++ (( 1 ))
++ (( n++<1 ))
++ :
++ ((   ))
++ (( n++<1 ))
+## END
+
+#### characters that do not show are written as octal numbers
+export LC_ALL=C.UTF-8
+exec 2>&1
+set -x
+: $'a\302\205b' $'\302\200\302\237\303\251' $'\342\200\250' $'\303\251'
+## STDOUT:
++ : $'a\302\205b' $'\302\200\302\237é' $'\342\200\250' é
+## END
+
+#### bytes in PS4 that are no text
+x=$'\377'
+PS4='[$x] '
+(set -x; :) 2>&1 | od -An -tx1
+## STDOUT:
+ 5b ff 5d 20 3a 0a
+## END

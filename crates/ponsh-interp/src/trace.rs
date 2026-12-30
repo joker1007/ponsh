@@ -9,7 +9,7 @@ use crate::escape;
 use crate::exec::{Assign, Rhs};
 use crate::interactive::Marks;
 use crate::shell::{Chunk, Shell};
-use crate::util::{Bytes, is_name, lossy};
+use crate::util::{Bytes, is_name};
 
 impl Shell {
     /// Runs `run`, which runs commands within another one, as a command substitution and
@@ -40,10 +40,10 @@ impl Shell {
             // The commands in it are not shown, and leave no trace in what comes after.
             let substitution = self.substitution_status;
             self.options.xtrace = false;
-            let expanded = self.expand_prompt(&lossy(&raw), Marks::Dropped);
+            let expanded = self.expand_prompt_bytes(&raw, Marks::Dropped);
             self.options.xtrace = true;
             self.substitution_status = substitution;
-            expanded.into_bytes()
+            expanded
         } else {
             raw
         };
