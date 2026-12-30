@@ -10,8 +10,8 @@ use memchr::{memchr, memchr2};
 
 use crate::Span;
 use crate::ast::{
-    HereDoc, List, Param, ParamOp, ProcessDirection, ReplaceScope, Subscript, TestKind, TrimSide,
-    Word, WordPart, WordPartKind,
+    CaseChange, HereDoc, List, Param, ParamOp, ProcessDirection, ReplaceScope, Subscript, TestKind,
+    TrimSide, Word, WordPart, WordPartKind,
 };
 use crate::error::{ParseError, ParseErrorKind};
 use crate::parser::{DECLARATION_BUILTINS, Parser, plain_text};
@@ -1352,12 +1352,16 @@ impl Parser<'_> {
                     replacement,
                 }
             }
-            b'^' | b',' => {
+            b'^' | b',' | b'~' => {
                 let all = self.at(1) == Some(byte);
                 self.pos += 1 + usize::from(all);
                 let word = self.word(pattern)?;
                 ParamOp::Case {
-                    upper: byte == b'^',
+                    change: match byte {
+                        b'^' => CaseChange::Upper,
+                        b',' => CaseChange::Lower,
+                        _ => CaseChange::Toggle,
+                    },
                     all,
                     pattern: (!word.parts.is_empty()).then_some(word),
                 }

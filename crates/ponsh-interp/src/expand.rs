@@ -8,8 +8,8 @@ use ponsh_expand::brace::{self, Unit};
 use ponsh_expand::split::Ifs;
 use ponsh_pattern::{GlobOptions, MatchOptions, Pattern};
 use ponsh_syntax::ast::{
-    HereDoc, Param, ParamOp, ReplaceScope, Subscript, TestKind, TrimSide, Word, WordPart,
-    WordPartKind,
+    CaseChange, HereDoc, Param, ParamOp, ReplaceScope, Subscript, TestKind, TrimSide, Word,
+    WordPart, WordPartKind,
 };
 
 use crate::escape::{self, Dialect};
@@ -80,16 +80,36 @@ fn is_special_literal(text: &[u8]) -> bool {
         .any(|byte| matches!(byte, b'~' | b'{' | b'*' | b'?' | b'[' | b'('))
 }
 
-fn change_case(text: &[u8], upper: bool, all: bool, pattern: Option<&Pattern>) -> Bytes {
+/// The character that `${name~}` makes of `character`.
+fn toggled(character: char) -> char {
+    // Only one capital, the dotted I, has a small form of two characters, the first of which
+    // is the letter.
+    let lower = character.to_lowercase().next().unwrap_or(character);
+    if lower != character {
+        return lower;
+    }
+    // A capital form of several characters is none for a single one.
+    let mut upper = character.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(upper), None) => upper,
+        _ => character,
+    }
+}
+
+fn change_case(text: &[u8], change: CaseChange, all: bool, pattern: Option<&Pattern>) -> Bytes {
     let mut out = Bytes::with_capacity(text.len());
     for (index, character) in chars(text).enumerate() {
         let selected =
             (all || index == 0) && pattern.is_none_or(|pattern| pattern.matches(character));
         match std::str::from_utf8(character) {
-            Ok(character) if selected && upper => {
-                out.extend_from_slice(character.to_uppercase().as_bytes());
+            Ok(character) if selected => {
+                let changed = match change {
+                    CaseChange::Upper => character.to_uppercase(),
+                    CaseChange::Lower => character.to_lowercase(),
+                    CaseChange::Toggle => character.chars().map(toggled).collect(),
+                };
+                out.extend_from_slice(changed.as_bytes());
             }
-            Ok(character) if selected => out.extend_from_slice(character.to_lowercase().as_bytes()),
             _ => out.extend_from_slice(character),
         }
     }
@@ -1097,7 +1117,7 @@ impl Shell {
                 }
             }
             ParamOp::Case {
-                upper,
+                change,
                 all,
                 pattern,
             } => {
@@ -1108,7 +1128,7 @@ impl Shell {
                     }
                     None => None,
                 };
-                value.map(|text| change_case(text, *upper, *all, pattern.as_ref()))
+                value.map(|text| change_case(text, *change, *all, pattern.as_ref()))
             }
             ParamOp::Transform(operator) => {
                 let operator = cx.chunk.word(*operator);
@@ -1117,9 +1137,9 @@ impl Shell {
                         Val::Scalar(None) => Val::Scalar(None),
                         value => value.map(escape::quote_single),
                     },
-                    "U" => value.map(|text| change_case(text, true, true, None)),
-                    "u" => value.map(|text| change_case(text, true, false, None)),
-                    "L" => value.map(|text| change_case(text, false, true, None)),
+                    "U" => value.map(|text| change_case(text, CaseChange::Upper, true, None)),
+                    "u" => value.map(|text| change_case(text, CaseChange::Upper, false, None)),
+                    "L" => value.map(|text| change_case(text, CaseChange::Lower, true, None)),
                     "E" => value.map(|text| escape::unescape(text, Dialect::AnsiC).0),
                     "P" => value.map(|text| {
                         self.expand_prompt(&lossy(text), Marks::Dropped)

@@ -213,11 +213,11 @@ b "c\
 d"
 echo x
 =====
-echo ${(k)aliases} "${=1}" $[1+2] ${x~}
+echo ${(k)aliases} "${=1}" $[1+2] ${x!}
 --- tree
-(simple (w "echo") (w (bad-substitution "${(k)aliases}")) (w (double-quoted (bad-substitution "${=1}"))) (w (arith (w "1+2"))) (w (bad-substitution "${x~}")))
+(simple (w "echo") (w (bad-substitution "${(k)aliases}")) (w (double-quoted (bad-substitution "${=1}"))) (w (arith (w "1+2"))) (w (bad-substitution "${x!}")))
 --- printed
-echo ${(k)aliases} "${=1}" $[1+2] ${x~}
+echo ${(k)aliases} "${=1}" $[1+2] ${x!}
 =====
 >f if x; x=1 if; echo } { ! time
 --- tree
@@ -420,11 +420,11 @@ echo <<< "here" 2>&1 >&2 <&0 >&-
 --- tree
 --- printed
 =====
-echo ${x: -1} ${x:a?b:c} ${x/#a/b} ${x/%a/} ${x,} ${x^[a-c]} ${!a[@]} ${!p@} ${x-} ${x+y z} ${x?msg} ${#} ${##} ${x%"$y"*}
+echo ${x: -1} ${x:a?b:c} ${x/#a/b} ${x/%a/} ${x,} ${x^[a-c]} ${!a[@]} ${!p@} ${x-} ${x+y z} ${x?msg} ${#} ${##} ${x%"$y"*} ${x~} ${x~~[a-c]}
 --- tree
-(simple (w "echo") (w (param "x" (substring (w " -1")))) (w (param "x" (substring (w "a?b:c")))) (w (param "x" (replace /# (w "a") (w "b")))) (w (param "x" (replace /% (w "a") (w)))) (w (param "x" (case ,))) (w (param "x" (case ^ (w "[a-c]")))) (w (param ! "a" [@])) (w (param "p" (prefix-names @))) (w (param "x" (test - (w)))) (w (param "x" (test + (w "y z")))) (w (param "x" (test ? (w "msg")))) (w (param "#")) (w (param "#" length)) (w (param "x" (trim % (w (double-quoted (param "y")) "*")))))
+(simple (w "echo") (w (param "x" (substring (w " -1")))) (w (param "x" (substring (w "a?b:c")))) (w (param "x" (replace /# (w "a") (w "b")))) (w (param "x" (replace /% (w "a") (w)))) (w (param "x" (case ,))) (w (param "x" (case ^ (w "[a-c]")))) (w (param ! "a" [@])) (w (param "p" (prefix-names @))) (w (param "x" (test - (w)))) (w (param "x" (test + (w "y z")))) (w (param "x" (test ? (w "msg")))) (w (param "#")) (w (param "#" length)) (w (param "x" (trim % (w (double-quoted (param "y")) "*")))) (w (param "x" (case ~))) (w (param "x" (case ~~ (w "[a-c]")))))
 --- printed
-echo ${x: -1} ${x:a?b:c} ${x/#a/b} ${x/%a/} ${x,} ${x^[a-c]} ${!a[@]} ${!p@} ${x-} ${x+y z} ${x?msg} ${#} ${##} ${x%"$y"*}
+echo ${x: -1} ${x:a?b:c} ${x/#a/b} ${x/%a/} ${x,} ${x^[a-c]} ${!a[@]} ${!p@} ${x-} ${x+y z} ${x?msg} ${#} ${##} ${x%"$y"*} ${x~} ${x~~[a-c]}
 =====
 echo 日本語 "引用 $変数" \日
 --- tree

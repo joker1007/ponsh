@@ -5,10 +5,10 @@ use std::fmt::{self, Display, Formatter};
 
 use crate::Span;
 use crate::ast::{
-    AndOr, AndOrList, Arg, AssignValue, Assignment, CaseTerminator, Command, CommandKind, CondExpr,
-    HereDoc, List, ListItem, Param, ParamOp, Pipe, Pipeline, ProcessDirection, Redirect,
-    RedirectFd, RedirectOp, RedirectTarget, ReplaceScope, Script, Subscript, TestKind, TimeFormat,
-    TrimSide, Word, WordPart, WordPartKind,
+    AndOr, AndOrList, Arg, AssignValue, Assignment, CaseChange, CaseTerminator, Command,
+    CommandKind, CondExpr, HereDoc, List, ListItem, Param, ParamOp, Pipe, Pipeline,
+    ProcessDirection, Redirect, RedirectFd, RedirectOp, RedirectTarget, ReplaceScope, Script,
+    Subscript, TestKind, TimeFormat, TrimSide, Word, WordPart, WordPartKind,
 };
 
 /// Renders the structure of `script` as one S-expression per top-level command.
@@ -499,15 +499,17 @@ impl Dumper<'_> {
                 f.write_str(")")
             }
             ParamOp::Case {
-                upper,
+                change,
                 all,
                 pattern,
             } => {
-                let op = match (upper, all) {
-                    (true, false) => "^",
-                    (true, true) => "^^",
-                    (false, false) => ",",
-                    (false, true) => ",,",
+                let op = match (change, all) {
+                    (CaseChange::Upper, false) => "^",
+                    (CaseChange::Upper, true) => "^^",
+                    (CaseChange::Lower, false) => ",",
+                    (CaseChange::Lower, true) => ",,",
+                    (CaseChange::Toggle, false) => "~",
+                    (CaseChange::Toggle, true) => "~~",
                 };
                 write!(f, " (case {op}")?;
                 if let Some(pattern) = pattern {

@@ -259,3 +259,29 @@ echo "[${!x}][${!i}][${!empty}][${!list[4]}][${!map}][${!1}][${!x:-d}]"
 []
 [][][][][][][d]
 ## END
+
+#### ~ swaps the case of characters
+x=aBc
+echo "${x~}" "${x~~}" ${x~~}
+echo "${x~[a]}" "${x~~b}" "${x~~[ab]}" "${x~~[B]}" "${x~*}" "${x~B}"
+p='[aB]'; echo "${x~~$p}" "${x~~"$p"}"
+list=(ab Cd); echo "${list[@]~}" "${list[*]~~}" "${list[1]~~}"
+set -- xY Zw; echo "${@~}" "${1~~}"
+n=x; echo "[${!n~~}][${none~~}]"
+## STDOUT:
+ABc AbC AbC
+ABc aBc ABc abc ABc aBc
+Abc aBc
+Ab cd AB cD cD
+XY zw Xy
+[AbC][]
+## END
+
+#### ~ swaps the case of characters of several bytes
+LC_ALL=C.UTF-8
+x='éÀß'; echo "${x~}" "${x~~}"
+x='ŉıİſ'; echo "${x~~}"
+## STDOUT:
+ÉÀß Éàß
+ŉIiS
+## END
