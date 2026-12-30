@@ -257,6 +257,80 @@ fn a_program_is_stopped_and_continued() {
     terminal.run("echo status:$?", "status:0");
 }
 
+/// A shell with a stopped job.
+fn terminal_with_a_stopped_job(home: &Path) -> Terminal {
+    let mut terminal = Terminal::start(home);
+    // The job stops itself, so that nothing has to be waited for.
+    terminal.send("sh -c 'kill -STOP $$; echo went on'\r");
+    terminal.expect("[1]+  Stopped");
+    terminal.expect(PROMPT);
+    terminal
+}
+
+#[test]
+fn exit_has_to_be_repeated_while_a_job_is_stopped() {
+    const WARNING: &str = "there are stopped jobs\r\n";
+    let home = home();
+    let mut terminal = terminal_with_a_stopped_job(home.path());
+    terminal.send("exit 3; echo status:$?\r");
+    terminal.expect(WARNING);
+    terminal.expect("status:1\r\n");
+    terminal.expect(PROMPT);
+    // Another command in between, and the shell tells of the jobs again.
+    terminal.run("echo between", "between");
+    terminal.send("f() { eval exit; }; f\r");
+    terminal.expect(WARNING);
+    terminal.expect(PROMPT);
+    terminal.run("echo between", "between");
+    terminal.send(CTRL_D);
+    terminal.expect(WARNING);
+    terminal.expect(PROMPT);
+    terminal.run("echo between", "between");
+    // Not for a subshell, which ends alone.
+    terminal.run("(exit 4); echo subshell:$?", "subshell:4");
+    terminal.send("trap 'echo the end' EXIT\r");
+    terminal.expect(PROMPT);
+    terminal.send("exit\r");
+    terminal.expect(WARNING);
+    terminal.expect(PROMPT);
+    terminal.send("exit\r");
+    terminal.expect("the end\r\n");
+}
+
+#[test]
+fn the_shell_ends_at_once_after_it_told_of_the_stopped_jobs() {
+    let end = "trap 'echo the end' EXIT\r";
+    for steps in [["jobs\r", "exit\r"], ["exit\r", CTRL_D], [CTRL_D, "exit\r"]] {
+        let home = home();
+        let mut terminal = terminal_with_a_stopped_job(home.path());
+        terminal.send(end);
+        terminal.expect(PROMPT);
+        terminal.send(steps[0]);
+        terminal.expect(PROMPT);
+        // An empty line changes nothing.
+        terminal.send("\r");
+        terminal.expect(PROMPT);
+        terminal.send(steps[1]);
+        terminal.expect("the end\r\n");
+    }
+}
+
+#[test]
+fn arguments_that_exit_cannot_use_do_not_end_an_interactive_shell() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.run("exit abc; echo status:$?", "status:2");
+    terminal.send("exit 1 2; echo not reached\r");
+    terminal.expect("too many arguments\r\n");
+    terminal.expect(PROMPT);
+    terminal.run("echo status:$?", "status:2");
+    terminal.send("for i in 1 2; do break abc; done; echo not reached\r");
+    terminal.expect("numeric argument required\r\n");
+    terminal.expect(PROMPT);
+    terminal.run("echo status:$?", "status:2");
+    assert!(!String::from_utf8_lossy(terminal.session.output()).contains("\nnot reached"));
+}
+
 #[test]
 fn a_background_job_that_reads_the_terminal_is_stopped() {
     let home = home();

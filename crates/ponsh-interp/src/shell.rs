@@ -41,6 +41,17 @@ pub(crate) enum Flow {
     AbortAll,
 }
 
+/// Whether the person at the terminal knows of the stopped jobs, and may leave them behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobsTold {
+    /// They were not told of, or another line ran since.
+    No,
+    /// The line that runs, or that ran last, listed them or did not end the shell for them.
+    ByThisLine,
+    /// The line before the one that runs did.
+    ByLastLine,
+}
+
 /// The status that a trap being run found, which is what `exit` without a status gives there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrapStatus {
@@ -346,6 +357,8 @@ pub struct Shell {
     pub(crate) status: i32,
     /// What the trap being run found.
     pub(crate) trap_status: TrapStatus,
+    /// Whether the stopped jobs were told of, so that the shell may end.
+    pub(crate) jobs_told: JobsTold,
     /// Whether the commands that run were given input of their own, by a redirection or a
     /// pipe, that those in the background may read.
     pub(crate) input_given: bool,
@@ -505,6 +518,7 @@ impl Shell {
             name,
             status: 0,
             trap_status: TrapStatus::None,
+            jobs_told: JobsTold::No,
             input_given: false,
             last_background: None,
             pid,

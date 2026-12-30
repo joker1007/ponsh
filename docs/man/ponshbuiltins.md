@@ -419,7 +419,9 @@ interactive or the option `execfail` is on.
 exit [n]
 ```
 
-Ends the shell with the status *n*, or that of the last command.
+Ends the shell with the status *n*, or that of the last command. An interactive shell
+with stopped jobs first only says that there are some, as for control-D on an empty line,
+and ends when it is told again right after that or after `jobs`.
 
 ## `export`
 

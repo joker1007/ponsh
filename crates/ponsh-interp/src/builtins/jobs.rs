@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use super::{operands, print, usage};
 use crate::jobs::{Listing, State};
-use crate::shell::{Exec, Shell};
+use crate::shell::{Exec, JobsTold, Shell};
 use crate::util::{Bytes, describe, lossy, parse_int};
 
 /// The number of the job that the operand `operand` names, by `%` or by a process ID.
@@ -102,6 +102,7 @@ pub(super) fn jobs(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             job.reported = true;
         }
     }
+    shell.jobs_told = JobsTold::ByThisLine;
     let printed = print(shell, text.as_bytes());
     Ok(if printed == 0 { status } else { printed })
 }
