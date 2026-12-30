@@ -491,7 +491,7 @@ Rust のコード全体を証明するのは現実的でないので、純粋な
 
 ## 12. 性能の計測
 
-- 普段の `make bench` は ponsh だけを測る。`BENCH_SHELLS=all` のときは、スクリプトは hyperfine で zsh、bash、dash と比べ (`bench/scripts/`)、対話は自前の pty ハーネスで同じシナリオを zsh と ponsh に流す。「起動直後に打った `echo ok` の結果が出るまで」を測るので、zsh-defer の遅延分も含めて公平に比べられる。
+- 普段の `make bench` は ponsh だけを測る。`BENCH_SHELLS=all` のときは、スクリプトは hyperfine で zsh、bash、dash と比べ (`bench/scripts/`。zsh は変数を単語に分割しないので、同じ仕事になるように `shwordsplit` を付ける)、対話は自前の pty ハーネスで同じシナリオを zsh と ponsh に流す。「起動直後に打った `echo ok` の結果が出るまで」を測るので、zsh-defer の遅延分も含めて公平に比べられる。
 - **退行は実時間で判断する** (`make bench-compare BASE=前の名前 LABEL=今の名前`)。使う人が感じるのは時間であり、命令数にはカーネルの中の仕事が入らないため。
   - 時間は同じビルドでも計測ごとに 1 割弱動く。そこで、中央値が 1 割以上動き、かつ両者のばらつきの範囲が重ならないものにだけ印を付ける。範囲は、スクリプトでは中央値 ± 標準偏差、対話では四分位の間。
   - 印が付いたら、続けて測り直して揺れを除く。`BENCH_SHELLS=all` で取った結果どうしなら、ほかのシェルの変化 (中央値) も横に出る。同じように動いていれば、原因はマシンの側にある。
@@ -503,7 +503,7 @@ Rust のコード全体を証明するのは現実的でないので、純粋な
 
 ### 12.1 2026-12-30 の計測
 
-`bench/results/main-2026-12-30` (`make bench BENCH_SHELLS=all`)。命令数は 1 回の実行あたりの平均 (百万)。
+`bench/results/main-2026-12-30` (`make bench BENCH_SHELLS=all`)。word-splitting の zsh だけは、`shwordsplit` を付けて翌日に同じマシンで測った。命令数は 1 回の実行あたりの平均 (百万)。
 
 | 測るもの | zsh | bash | dash | ponsh | ponsh (PGO) | 命令数: ponsh | PGO |
 |---|---|---|---|---|---|---|---|
@@ -515,7 +515,7 @@ Rust のコード全体を証明するのは現実的でないので、純粋な
 | loop | 762 ms | 640 ms | 266 ms | 168 ms | 100 ms | 2093 | 1503 |
 | string-ops | 767 ms | 1015 ms | 507 ms | 268 ms | 168 ms | 3179 | 2272 |
 | glob | 460 ms | 379 ms | 299 ms | 79 ms | 67 ms | 699 | 545 |
-| word-splitting | 77 ms | 498 ms | 163 ms | 145 ms | 95 ms | 1943 | 1389 |
+| word-splitting | 360 ms | 498 ms | 163 ms | 145 ms | 95 ms | 1943 | 1389 |
 | read-lines (`while read` で 20 万行) | 2966 ms | 1134 ms | 204 ms | 591 ms | 535 ms | 2626 | 2159 |
 | external-command | 1287 ms | 1092 ms | 690 ms | 696 ms | 695 ms | 359 | 355 |
 | path-lookup | 1447 ms | 1263 ms | 818 ms | 821 ms | 818 ms | 507 | 502 |
@@ -530,7 +530,6 @@ Rust のコード全体を証明するのは現実的でないので、純粋な
 | キー入力の反映 | 2.0 ms | 0.08 ms |
 | 補完 | 43.4 ms | 45.1 ms |
 
-- word-splitting は zsh が速い。zsh は変数を展開しても単語に分割しないので、同じスクリプトでも仕事が少ない。
 - external-command、path-lookup、pipeline は dash と同じ水準で、残りは fork と exec のカーネルの仕事。
 - `bench/run-syscalls.sh` で ponsh の forks が 1 になるのは、実行用のスレッドを 1 つ作るため。プロセスは作っていない。
 

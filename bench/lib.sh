@@ -26,7 +26,8 @@ shell_names=()
 shell_commands=()
 if [[ $bench_shells == all ]]; then
   shell_names+=(zsh bash)
-  shell_commands+=("zsh -f" "bash --norc --noprofile")
+  # Without the option, zsh does not split variables, and a loop over the words of one runs once.
+  shell_commands+=("zsh -f -o shwordsplit" "bash --norc --noprofile")
   if command -v dash >/dev/null; then
     shell_names+=(dash)
     shell_commands+=(dash)
