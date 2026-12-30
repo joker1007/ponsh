@@ -213,6 +213,22 @@ impl Vars {
             .is_some_and(|hidden| hidden.iter().any(|(hidden, _)| hidden == name))
     }
 
+    /// Returns whether `name` is a variable that cannot be assigned.
+    pub(crate) fn is_readonly(&self, name: &str) -> bool {
+        self.table.get(name).is_some_and(|var| var.readonly)
+    }
+
+    /// Returns whether `name` is a global variable that cannot be assigned. As in bash, no
+    /// function can have a variable of its own of that name.
+    pub(crate) fn is_readonly_global(&self, name: &str) -> bool {
+        self.is_readonly(name)
+            && !self
+                .scopes
+                .iter()
+                .flatten()
+                .any(|(hidden, _)| hidden == name)
+    }
+
     /// Makes `name` local to the innermost scope: the variable it hides comes back when the
     /// scope is left. The local starts as a copy when `inherit`, and unset otherwise.
     pub(crate) fn make_local(&mut self, name: &str, inherit: bool) {

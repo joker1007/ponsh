@@ -315,6 +315,12 @@ pub(super) fn wait(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 fn wait_next(shell: &mut Shell, variable: Option<&str>, among: &[usize]) -> Exec<i32> {
     let wanted = |job: &&crate::jobs::Job| among.is_empty() || among.contains(&job.id);
     let had_jobs = shell.jobs.iter().any(|job| wanted(&job));
+    if let Some(name) = variable
+        && let Err(error) = shell.unset(name, None)
+    {
+        shell.report(format_args!("wait: {error}"));
+        return Ok(1);
+    }
     loop {
         let done = shell
             .jobs

@@ -1364,6 +1364,13 @@ fn caller(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     Ok(print(shell, &text))
 }
 
+/// Notes that the next option is at `offset` in the word that `OPTIND` is to name.
+fn leave_getopts(shell: &mut Shell, index: usize, offset: usize) {
+    let value = int_bytes(i64::try_from(index).unwrap_or(i64::MAX));
+    shell.set_or_report("OPTIND", value);
+    shell.getopts_state = (index, offset);
+}
+
 fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let [_, spec, name, rest @ ..] = args else {
         return usage(shell, args, "usage: getopts optstring name [arg ...]");
@@ -1392,12 +1399,8 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     };
     let finish = |shell: &mut Shell, index: usize| {
         let _ = shell.unset("OPTARG", None);
-        shell.set(
-            "OPTIND",
-            int_bytes(i64::try_from(index).unwrap_or(i64::MAX)),
-        );
-        shell.getopts_state = (index, 0);
-        shell.set(&name, b"?".to_vec());
+        leave_getopts(shell, index, 0);
+        shell.set_or_report(&name, b"?".to_vec());
         Ok(1)
     };
     let Some(word) = words.get(index - 1) else {
@@ -1452,7 +1455,9 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         offset = word.len();
     }
     match argument {
-        Some(argument) => shell.set("OPTARG", argument),
+        Some(argument) => {
+            shell.set_or_report("OPTARG", argument);
+        }
         None => {
             let _ = shell.unset("OPTARG", None);
         }
@@ -1461,13 +1466,12 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         index += 1;
         offset = 0;
     }
-    shell.set(
-        "OPTIND",
-        int_bytes(i64::try_from(index).unwrap_or(i64::MAX)),
-    );
-    shell.getopts_state = (index, offset);
-    shell.set(&name, result);
-    Ok(0)
+    leave_getopts(shell, index, offset);
+    Ok(if shell.set_or_report(&name, result) {
+        0
+    } else {
+        2
+    })
 }
 
 /// What a command name stands for.
@@ -2600,6 +2604,14 @@ pub(crate) fn declare(
             // This value is for the variable itself, not for the one of this command only.
             shell.pop_temporary(vec![outer]);
         }
+        if local && shell.vars.is_readonly_global(name) {
+            shell.report(format_args!(
+                "{}: {name}: readonly variable",
+                lossy(command)
+            ));
+            status = 1;
+            continue;
+        }
         if local {
             match take_hidden(hidden, name) {
                 Some((name, outer)) => shell.vars.adopt_local(name, outer),
@@ -2680,7 +2692,15 @@ fn declare_variable(
 ) -> Exec<bool> {
     let name = &*operand.name;
     let var = shell.vars.entry(name);
-    if var.readonly && (operand.value.is_some() || clear.readonly) {
+    // Only `declare` and its like change what kind of variable it is.
+    let alters = |kind: Attributes| {
+        kind.indexed || kind.associative || kind.integer || kind.lower || kind.upper || kind.nameref
+    };
+    let altered = !matches!(command, b"export" | b"readonly") && (alters(set) || alters(clear));
+    if var.readonly && (operand.value.is_some() || clear.readonly || altered) {
+        if matches!(operand.value, Some(Rhs::Array(_))) {
+            return shell.fail(format_args!("{name}: readonly variable"));
+        }
         shell.report(format_args!(
             "{}: {name}: readonly variable",
             lossy(command)

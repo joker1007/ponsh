@@ -467,14 +467,21 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         }
     };
     if let Some(array) = &options.array {
-        shell.set_array(array, split(line, usize::MAX));
+        if !shell.set_array(array, split(line, usize::MAX)) {
+            return Ok(1);
+        }
     } else if names.is_empty() {
-        shell.set("REPLY", line);
+        if !shell.assign_or_report("REPLY", None, line)? {
+            return Ok(2);
+        }
     } else {
         let mut fields = split(line, names.len());
         fields.resize(names.len(), Bytes::new());
-        for (name, field) in names.iter().zip(fields) {
-            shell.assign(name, None, field, false)?;
+        for (at, (name, field)) in names.iter().zip(fields).enumerate() {
+            if !shell.assign_or_report(name, None, field)? {
+                // Bash tells the last variable from those before it.
+                return Ok(if at + 1 == names.len() { 1 } else { 2 });
+            }
         }
     }
     Ok(status)
@@ -591,6 +598,10 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         .get(index)
         .map_or_else(|| "MAPFILE".to_owned(), |name| lossy(name).into_owned());
     let name = shell.resolve(&name).into_owned();
+    if shell.vars.is_readonly(&name) {
+        shell.report(format_args!("{name}: readonly variable"));
+        return Ok(1);
+    }
     let trimmed = |line: &[u8]| match line.strip_suffix(&[delimiter]) {
         Some(stripped) if trim => stripped.to_vec(),
         _ => line.to_vec(),

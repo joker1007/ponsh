@@ -952,6 +952,7 @@ impl Shell {
         }
         let mut shown = false;
         let mut ended = false;
+        let mut refused = false;
         self.run_loop(|shell| {
             let line = loop {
                 if !shown {
@@ -981,15 +982,30 @@ impl Shell {
             };
             let choice = parse_int(&line).and_then(|number| usize::try_from(number).ok());
             let chosen = choice.and_then(|number| items.get(number.checked_sub(1)?));
-            shell.assign(variable, None, chosen.cloned().unwrap_or_default(), false)?;
+            let chosen = chosen.cloned().unwrap_or_default();
+            if !shell.assign_or_report(variable, None, chosen)? {
+                refused = true;
+                return Ok(false);
+            }
             shell.set("REPLY", line);
             shell.run_list(chunk, &command.body)?;
             Ok(true)
         })?;
+        if refused {
+            return self.fail_loop(chunk);
+        }
         if ended {
             self.status = 1;
         }
         Ok(())
+    }
+
+    /// Ends a loop whose variable could not be assigned: no command in it has failed, but the
+    /// loop itself has.
+    fn fail_loop(&mut self, chunk: &Chunk) -> Exec {
+        self.status = 1;
+        let trap = self.err_trap();
+        self.heed_failure(chunk, trap)
     }
 
     /// `coproc`: starts `coprocess` in the background with a pipe to its input and one from
@@ -1225,20 +1241,27 @@ impl Shell {
                 };
                 let variable = chunk.word(head.variable);
                 let mut values = values.into_iter();
+                let mut refused = false;
                 self.run_loop(|shell| {
                     let Some(value) = values.next() else {
                         return Ok(false);
                     };
-                    if shell.is_watched()
-                        && let Some(flow) = shell.announce(chunk, command)?
-                    {
-                        shell.assign(variable, None, value, false)?;
+                    let left = if shell.is_watched() {
+                        shell.announce(chunk, command)?
+                    } else {
+                        None
+                    };
+                    if !shell.assign_or_report(variable, None, value)? {
+                        refused = true;
+                        return Ok(false);
+                    }
+                    if let Some(flow) = left {
                         return Err(flow);
                     }
-                    shell.assign(variable, None, value, false)?;
                     shell.run_list(chunk, &head.body)?;
                     Ok(true)
-                })
+                })?;
+                if refused { self.fail_loop(chunk) } else { Ok(()) }
             }
             CommandKind::ArithFor(head) => {
                 // An error in one of the expressions ends the loop, which has failed then.

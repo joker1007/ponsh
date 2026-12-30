@@ -523,13 +523,13 @@ pub(super) fn printf(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             let element = target
                 .strip_suffix(']')
                 .and_then(|target| target.split_once('['));
-            match element {
+            let done = match element {
                 Some((name, subscript)) => {
-                    shell.assign(name, Some(subscript.as_bytes()), out, false)?;
+                    shell.assign_or_report(name, Some(subscript.as_bytes()), out)?
                 }
-                None => shell.assign(&target, None, out, false)?,
-            }
-            0
+                None => shell.assign_or_report(&target, None, out)?,
+            };
+            i32::from(!done)
         }
         None => print(shell, &out),
     };

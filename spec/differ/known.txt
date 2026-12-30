@@ -107,13 +107,3 @@ message: let
 { :; } <<< ... cat &
 
 # ==== What is to be fixed. The numbers are those of the issues on GitHub. ====
-
-# #24
-# `read` into a readonly variable gives up the line, and `getopts` writes to it.
-readonly x ... read
-readonly x ... getopts
-readonly x ... declare
-
-# #24
-# A `local` of the name of a readonly variable hides it.
-readonly x ... local x

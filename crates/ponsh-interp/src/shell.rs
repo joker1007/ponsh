@@ -1187,21 +1187,55 @@ impl Shell {
         }
     }
 
+    /// Assigns as [`Shell::assign`] does, except that a read-only variable is only reported and
+    /// the command line goes on. Returns whether the variable was assigned.
+    pub(crate) fn assign_or_report(
+        &mut self,
+        name: &str,
+        subscript: Option<&[u8]>,
+        value: Bytes,
+    ) -> Exec<bool> {
+        let Err(error) = self.try_assign(name, subscript, value, false) else {
+            return Ok(true);
+        };
+        if !self.vars.is_readonly(&self.resolve(name)) {
+            return self.fail_for(&error);
+        }
+        self.report(format_args!("{error}"));
+        Ok(false)
+    }
+
+    /// Sets the scalar variable `name`, reporting an error. Returns whether it was set.
+    pub(crate) fn set_or_report(&mut self, name: &str, value: impl Into<Bytes>) -> bool {
+        let done = self.try_assign(name, None, value.into(), false);
+        if let Err(error) = &done {
+            self.report(format_args!("{error}"));
+        }
+        done.is_ok()
+    }
+
     /// Sets the scalar variable `name`, ignoring an error: for variables the shell maintains.
     pub(crate) fn set(&mut self, name: &str, value: impl Into<Bytes>) {
         let _ = self.try_assign(name, None, value.into(), false);
     }
 
-    /// Replaces `name` with an indexed array of `values`.
-    pub(crate) fn set_array(&mut self, name: &str, values: impl IntoIterator<Item = Bytes>) {
+    /// Replaces `name` with an indexed array of `values`. Returns false after a report if it is
+    /// read-only.
+    pub(crate) fn set_array(
+        &mut self,
+        name: &str,
+        values: impl IntoIterator<Item = Bytes>,
+    ) -> bool {
         if self.computed(name).is_some_and(Computed::is_array) {
-            return;
+            return true;
         }
-        let elements = (0..).zip(values).collect();
         let var = self.vars.entry(name);
-        if !var.readonly {
-            var.value = Some(Value::Indexed(elements));
+        if var.readonly {
+            self.report(format_args!("{name}: readonly variable"));
+            return false;
         }
+        var.value = Some(Value::Indexed((0..).zip(values).collect()));
+        true
     }
 
     /// Removes the variable `name`, or its element `subscript`. An error is that the variable is

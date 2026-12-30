@@ -245,3 +245,14 @@ declare -A m=([a]="1" )
 declare -A n=([a]="1" )
 1
 ## END
+
+#### assigning a list to a readonly variable in a declaration ends the line
+readonly x=1 a=(1)
+declare a=(3); echo not reached
+echo $? $a
+readonly x=(3); echo not reached
+echo $? $x
+## STDOUT:
+1 1
+1 1
+## END
