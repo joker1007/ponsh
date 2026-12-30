@@ -122,7 +122,7 @@ pub(crate) enum Interrupted {
 impl Interrupted {
     /// The text of the command as `BASH_COMMAND` has it: the whole of a simple command, and
     /// of a loop or a `case` only what comes before its body.
-    fn text(&self, options: ParseOptions) -> Bytes {
+    pub(crate) fn text(&self, options: ParseOptions) -> Bytes {
         let (source, heredocs, range) = match self {
             Interrupted::Text(text) => return text.clone(),
             Interrupted::Source {

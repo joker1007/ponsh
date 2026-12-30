@@ -451,6 +451,12 @@ fn a_program_run_through_command_is_a_job_of_its_own() {
     terminal.send(CTRL_C);
     terminal.expect(PROMPT);
     terminal.run("echo status:$?", "status:130");
+    // It is shown as it was typed, like one that is called without `command`.
+    terminal.send("command hold 'a  b' \"$HOME\" > /dev/null\r");
+    terminal.expect("[up]");
+    terminal.send(CTRL_Z);
+    terminal.expect("Stopped                    command hold 'a  b' \"$HOME\" > /dev/null\r\n");
+    terminal.expect(PROMPT);
 }
 
 #[test]

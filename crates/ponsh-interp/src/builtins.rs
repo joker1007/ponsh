@@ -2683,13 +2683,12 @@ impl Shell {
         let environment = self.environment();
         let mut launch = self.launch(Ground::Fore);
         if self.spawn_in(&mut launch, &path, args, &environment)? {
-            let text = || {
-                let words = [b"command".to_vec()]
-                    .into_iter()
-                    .chain(args.iter().cloned());
-                lossy(&words.collect::<Vec<_>>().join(&b' ')).into_owned()
-            };
-            let statuses = self.wait_launch(launch, text)?;
+            // Only a job has a text.
+            let text = launch.group().map(|_| {
+                let text = self.interrupted(None).text(self.parse_options());
+                lossy(&text).into_owned()
+            });
+            let statuses = self.wait_launch(launch, || text.unwrap_or_default())?;
             self.status = statuses.last().copied().unwrap_or(0);
         }
         Ok(())
