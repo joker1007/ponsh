@@ -229,6 +229,8 @@ impl Shell {
         match ponsh_sys::open(&c_string(path), mode) {
             Ok(fd) => Some(fd),
             Err(error) => {
+                // A pipe with a name is waited for until somebody opens its other end.
+                self.end_if_told();
                 self.report(format_args!("{}: {}", lossy(path), describe(&error)));
                 None
             }

@@ -1061,7 +1061,8 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             |path: &Bytes| std::fs::metadata(os_str(path)).is_ok_and(|file| file.is_file());
         candidates.chain([name.clone()]).find(is_file)
     };
-    let text = path.as_ref().map(|path| std::fs::read(os_str(path)));
+    let text = path.as_ref().map(|path| crate::exec::read_file(path));
+    shell.end_if_told();
     let text = match text {
         Some(Ok(text)) => text,
         Some(Err(error)) => {
@@ -1207,6 +1208,7 @@ fn trap(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         }
     }
     shell.debug_armed = shell.traps.contains_key("DEBUG");
+    shell.arm_ending_signals();
     Ok(status)
 }
 
@@ -2623,7 +2625,7 @@ impl Shell {
                 ponsh_sys::exit(status)
             }
             ponsh_sys::Fork::Parent(pid) => {
-                self.status = crate::jobs::wait_for(pid);
+                self.status = self.wait_foreground([pid])[0];
                 Ok(())
             }
         }

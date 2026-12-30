@@ -323,6 +323,11 @@ bash 互換の残り、zsh の設定を移すための組み込み、lint を入
 - **`declare -f` と `type`** は関数の本体を出す。構文木を整形し直したもので、読み戻すと同じ関数になる。初めは字下げ 2 桁の独自の整形だったが、いまは bash と同じ整形で出す (5.4 節。feature `bash-format` を外したビルドでは独自の整形のまま)。
 - **`readonly -f`**、**`local -`** (関数を出るときに `set` のオプションを戻す)、**`enable`** (`-n` で組み込みを止めて同名のプログラムを使う)、**`caller`**、**`ulimit`** (`getrlimit` と `setrlimit` は ponsh-sys)、**`type -a`**、**`umask -p`**、**`dirs -v -p -l`**、**`pushd`/`popd` の `+N` `-N` `-n`**、**`hash -t -d -p`**、**`exec -c -l`**、**`printf '%(書式)T'`** (`strftime` は ponsh-sys)、**`${a[@]@A}` `@K` `@k`**、**`for ((...)) { ...; }`**、**`${m['k']}`**。
 - **変数**: `BASH_VERSION` (`5.2.0(1)-release` を名乗る)、`BASH_VERSINFO`、`BASH`、`BASH_SUBSHELL`、`BASH_COMMAND`、`BASH_LINENO`、`EPOCHREALTIME`、`SRANDOM`、`HISTCMD`、`HOSTNAME`、`PONSH_VERSION`。
+- **シグナルで終わるシェルの `EXIT` トラップ**。スクリプトに `EXIT` トラップがあるあいだだけ、シェルを終わらせるシグナル (`ponsh_sys::ENDING_SIGNALS` のうち、トラップがなく無視もされていないもの) を受け止める。届くと、待っていたシステムコールは `EINTR` で戻り (`retry`、`read`、`write_all` もやり直さない)、`Shell::end_if_told` がその場でトラップを実行してから、同じシグナルで死ぬ。呼び出しを巻き戻さないので、bash と同じく関数の中やリダイレクトの中のまま走る。子を待つあいだの取りこぼしは `sleep_until` が、読み取りを待つあいだの取りこぼしは `poll_unless_ending` が防ぐ (シグナルをブロックしてから確かめ、眠るあいだだけ外す)。すでに届いている入力は `preadv2` の `RWF_NOWAIT` で読むので、呼び出しは 1 回のまま。`EXIT` トラップがなければ何も受け止めず、待ち方も変わらない。
+  - `SIGINT` は前面のプログラムが終わってから見る。プログラムが `SIGINT` で死ねばシェルも死に、そうでなければ続ける (bash と同じ)。ただし `EXIT` トラップがないスクリプトは、今もすぐに死ぬ。
+  - `SEGV`、`BUS`、`ILL`、`FPE`、`TRAP`、`ABRT`、`SYS` は受け止めない (bash は受け止める)。本物の故障なら、受け止めて戻ると同じ故障を繰り返すため。
+  - `TERM` のトラップを `EXIT` より先に設定してから `trap - TERM` で外すと、bash は `EXIT` トラップを走らせずに死ぬ。ponsh は設定した順によらず走らせる。
+  - 対話シェルでは受け止めない。端末を閉じたときの `SIGHUP` でも `EXIT` トラップは走らない (bash は走る)。
 - **トラップ**: `RETURN` (関数と `source` の終わり)、`DEBUG` (単純コマンドの前)、`trap -p 名前`。サブシェルの中の `trap -p` は、自分で設定するまで親のものを見せる。
 
 **zsh の設定を移すための組み込み**。どれも bash にない名前で、bash のスクリプトの挙動は変えない。

@@ -123,9 +123,6 @@ read ... <&-
 # The DEBUG trap runs less often than in bash, as for the conditions of loops.
 stdout: DEBUG
 
-# A signal that ends the shell does not run the trap for EXIT first.
-EXIT ... kill -s
-
 # ${!x} without a name in x is empty.
 ${!x}
 
