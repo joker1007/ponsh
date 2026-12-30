@@ -14,6 +14,28 @@ pub(crate) enum Value {
     Assoc(BTreeMap<Bytes, Bytes>),
 }
 
+impl Value {
+    /// Has an array have `value` as its element zero, or none.
+    pub(crate) fn replace_zero(&mut self, value: Option<Bytes>) {
+        match (self, value) {
+            (Value::Scalar(_), None) => {}
+            (Value::Scalar(text), Some(value)) => *text = value,
+            (Value::Indexed(elements), Some(value)) => {
+                elements.insert(0, value);
+            }
+            (Value::Indexed(elements), None) => {
+                elements.remove(&0);
+            }
+            (Value::Assoc(elements), Some(value)) => {
+                elements.insert(b"0".to_vec(), value);
+            }
+            (Value::Assoc(elements), None) => {
+                elements.remove(b"0".as_slice());
+            }
+        }
+    }
+}
+
 /// A variable: its value and its attributes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[expect(
@@ -34,9 +56,20 @@ pub(crate) struct Var {
     /// Declared as an associative array and not given a value since. `declare -p` tells it
     /// from one that was assigned an empty list.
     pub(crate) bare: bool,
-    /// Has the value of an assignment in front of the command that runs, and nothing has
-    /// assigned to it since.
-    pub(crate) temporary: bool,
+    /// Whether it has the value of an assignment in front of the command that runs.
+    pub(crate) temporary: Temporary,
+}
+
+/// What has become of the value that an assignment in front of a command gave to a variable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Temporary {
+    /// There is no such value, or another has taken its place.
+    #[default]
+    No,
+    /// The value is there, and nothing has assigned to the variable since.
+    Untouched,
+    /// The value is there, as element zero of an array: other elements were assigned.
+    AmongWritten,
 }
 
 impl Var {

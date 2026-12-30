@@ -136,3 +136,46 @@ x=5 env > /dev/null; echo "$x"
 1
 1
 ## END
+
+#### a builtin that assigns to an element leaves the others of the array
+x=(1 2 3); x=5 let 'x[1]=9'; echo "${x[@]}"
+x=(1 2 3); x=5 printf -v 'x[2]' 9; echo "${x[@]}"
+x=(1 2 3); x=5 let 'x[0]=9'; echo "${x[@]}"
+x=(1 2 3); x=5 let 'x[1]=9' x=7; echo "${x[@]}"
+unset x; x=0; x=5 let 'x[1]=9'; echo "${x[@]}"
+## STDOUT:
+1 9 3
+1 2 9
+9 2 3
+7 9 3
+0 9
+## END
+
+#### what a builtin assigns through a name reference does not stay
+declare -n r=x
+x=1; r=5 let r=6; echo $x
+x=1; x=5 let r=6; echo $x
+x=1; r=5 printf -v r 6; echo $x
+x=1; r=5 let x=6; echo $x
+## STDOUT:
+1
+1
+1
+6
+## END
+
+#### two assignments to one variable in front of a builtin
+x=2 x=3 eval 'echo $x' <<< $((x=7)); echo $x
+x=0; x=2 x=3 let x+=1; echo $x
+x=0; x=2 x=3 :; echo $x
+## STDOUT:
+7
+7
+4
+0
+## END
+
+#### in the POSIX mode, none stays if a redirection cannot be made
+"$BASH" -c 'set -o posix; x=2 : > /nosuch/file; echo "$x"' 2> /dev/null | grep -c 2
+## status: 1
+## stdout: 0

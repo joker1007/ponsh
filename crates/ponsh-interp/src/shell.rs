@@ -18,7 +18,7 @@ use ponsh_sys::Pid;
 use crate::computed::Computed;
 use crate::jobs::Jobs;
 use crate::util::{Bytes, FastMap, int_bytes, is_name, lossy, parse_int};
-use crate::vars::{Value, Var, Vars};
+use crate::vars::{Temporary, Value, Var, Vars};
 
 /// Why execution left the normal path. The exit status is in [`Shell::status`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1098,7 +1098,9 @@ impl Shell {
         value: Bytes,
         append: bool,
     ) -> Result<(), ArithError> {
-        let name = self.resolve(name).into_owned();
+        let name = self.resolve(name);
+        let by_reference = matches!(name, Cow::Owned(_));
+        let name = name.into_owned();
         match self.vars.get(&name) {
             Some(var) if var.readonly => {
                 return Err(ArithError::refused(format!("{name}: readonly variable")));
@@ -1126,12 +1128,18 @@ impl Shell {
         let var = self.vars.entry(&name);
         var.exported |= allexport;
         var.bare = false;
-        var.temporary = false;
         // Without a subscript, an array is assigned at its element zero.
         let key = key.unwrap_or_else(|| match var.value {
             Some(Value::Assoc(_)) => Key::Text(b"0".to_vec()),
             _ => Key::Index(0),
         });
+        if var.temporary != Temporary::No && !by_reference {
+            var.temporary = match &key {
+                Key::Index(0) => Temporary::No,
+                Key::Text(key) if key == b"0" => Temporary::No,
+                _ => Temporary::AmongWritten,
+            };
+        }
         let slot: &mut Bytes = match (&mut var.value, key) {
             (Some(Value::Assoc(elements)), Key::Text(key)) => elements.entry(key).or_default(),
             (Some(Value::Assoc(elements)), Key::Index(index)) => {

@@ -27,7 +27,7 @@ use crate::jobs::{Ground, Launch};
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Chunk, Exec, Flow, Function, Interrupted, Position, Ran, Shell, TrapStatus};
 use crate::util::{Bytes, c_string, describe, lossy, parse_int};
-use crate::vars::{Hidden, Value};
+use crate::vars::{Hidden, Temporary, Value};
 
 /// How deep function calls may nest. The interpreter recurses for each call, so this bounds
 /// its stack use.
@@ -1466,7 +1466,17 @@ impl Shell {
 
     /// Performs the assignments before a command name for the duration of the command, and
     /// returns what to put back afterwards.
+    #[inline]
     fn push_temporary(&mut self, chunk: &Chunk, assignments: &[Assignment]) -> Exec<Hidden> {
+        if assignments.is_empty() {
+            return Ok(Hidden::new());
+        }
+        self.push_assignments(chunk, assignments)
+    }
+
+    /// Kept apart from [`Shell::push_temporary`]: most commands have no assignments.
+    #[inline(never)]
+    fn push_assignments(&mut self, chunk: &Chunk, assignments: &[Assignment]) -> Exec<Hidden> {
         let mut hidden = Vec::with_capacity(assignments.len());
         for assignment in assignments {
             let assign = match self.eval_assignment(chunk, assignment) {
@@ -1488,7 +1498,9 @@ impl Shell {
             }
             // Through a name reference, it is the variable that this stands for.
             let name = self.resolve(assign.name).into_owned();
-            let outer = self.vars.get(&name).cloned();
+            // With two assignments to it, what is hidden is what was there before both.
+            let again = hidden.iter().any(|(hidden, _)| *hidden == name);
+            let outer = self.vars.get(&name).filter(|_| !again).cloned();
             if let Some(computed) = self.computed(&name).filter(|found| found.is_array()) {
                 if !computed.can_be_local() {
                     continue;
@@ -1506,7 +1518,7 @@ impl Shell {
             match applied {
                 Ok(()) => {
                     self.vars.set_exported(&name, true);
-                    self.vars.entry(&name).temporary = true;
+                    self.vars.entry(&name).temporary = Temporary::Untouched;
                 }
                 // The command runs without it.
                 Err(error) => {
@@ -1521,7 +1533,9 @@ impl Shell {
                     }
                 }
             }
-            hidden.push((name, outer));
+            if !again {
+                hidden.push((name, outer));
+            }
         }
         Ok(hidden)
     }
@@ -1557,7 +1571,7 @@ impl Shell {
         for (name, var) in hidden.iter_mut().rev() {
             if let Some(var) = var {
                 // An assignment takes the mark away.
-                var.temporary = true;
+                var.temporary = Temporary::Untouched;
             }
             self.vars.exchange(name, var);
         }
@@ -1565,7 +1579,10 @@ impl Shell {
         for (name, var) in hidden.iter_mut() {
             self.vars.exchange(name, var);
             // What a redirection has assigned is also what the command sees.
-            if let Some(written) = var.as_ref().filter(|var| !var.temporary) {
+            if let Some(written) = var
+                .as_ref()
+                .filter(|var| var.temporary != Temporary::Untouched)
+            {
                 self.vars.entry(name).value.clone_from(&written.value);
             }
         }
@@ -1574,20 +1591,32 @@ impl Shell {
 
     /// Has what a builtin assigned to the variables of the assignments in front of it stay
     /// in the variables that these have hidden.
+    #[inline(never)]
     fn keep_written(&self, hidden: &mut Hidden) {
         for (name, outer) in hidden {
             match self.vars.get(name) {
-                Some(var) if var.temporary => {}
-                Some(var) => outer.get_or_insert_default().value.clone_from(&var.value),
+                Some(var) => match var.temporary {
+                    Temporary::Untouched => {}
+                    Temporary::No => outer.get_or_insert_default().value.clone_from(&var.value),
+                    Temporary::AmongWritten => {
+                        let outer = outer.get_or_insert_default();
+                        let zero = outer.scalar().map(<[u8]>::to_vec);
+                        outer.value.clone_from(&var.value);
+                        if let Some(value) = &mut outer.value {
+                            value.replace_zero(zero);
+                        }
+                    }
+                },
                 None => *outer = None,
             }
         }
     }
 
-    /// Ends the assignments in front of the command `name`. In the POSIX mode, those in front
-    /// of some builtins stay.
-    fn end_temporary(&mut self, name: &[u8], hidden: Hidden) {
+    /// Ends the assignments in front of the command `name`, whose redirections were made or
+    /// not as `redirected` says. In the POSIX mode, those in front of some builtins stay.
+    fn end_temporary(&mut self, name: &[u8], redirected: Exec<bool>, hidden: Hidden) {
         let stay = !hidden.is_empty()
+            && redirected == Ok(true)
             && builtins::is_special(name)
             && self.other_options.get("posix") == Some(&true);
         if !stay {
@@ -1981,11 +2010,7 @@ impl Shell {
             return self.run_assignments(chunk, command, simple);
         }
         // The assignments are the shell's to expand, also for a program: what that changes stays.
-        let mut hidden = if simple.assignments.is_empty() {
-            Hidden::new()
-        } else {
-            self.push_temporary(chunk, &simple.assignments)?
-        };
+        let mut hidden = self.push_temporary(chunk, &simple.assignments)?;
         if self.options.xtrace {
             self.trace_simple(chunk, simple, &args, &declared);
         }
@@ -2028,7 +2053,7 @@ impl Shell {
                 Err(flow) => Err(flow),
             };
             self.restore(saved);
-            self.end_temporary(&args[0], hidden);
+            self.end_temporary(&args[0], redirected, hidden);
             return result;
         }
         if let Some(builtin) = builtins::enabled(self, &args[0]) {
@@ -2061,7 +2086,7 @@ impl Shell {
             if !hidden.is_empty() && builtins::writes_through(&args) {
                 self.keep_written(&mut hidden);
             }
-            self.end_temporary(&args[0], hidden);
+            self.end_temporary(&args[0], redirected, hidden);
             return result;
         }
         self.run_external(chunk, command, simple, &args, hidden, spawn)
