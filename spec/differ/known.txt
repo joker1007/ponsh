@@ -117,14 +117,8 @@ set -u ... GROUPS
 # $'...' inside "${x:+...}" stands for itself.
 "${x:+$'
 
-# An assignment in front of `readonly` is gone after it.
-x=a readonly
-
 # `read` empties its variable also when the input is closed.
 read ... <&-
-
-# An assignment in front of `export` is gone after it.
-x=a export
 
 # The DEBUG trap runs less often than in bash, as for the conditions of loops.
 stdout: DEBUG
@@ -152,9 +146,6 @@ trap 'trap
 
 # `trap` lists the signals after DEBUG and the like.
 USR1 ... DEBUG\ntrap
-
-# `unset` of an element makes the array.
-unset 'a[0]'
 
 # `read` into a readonly variable gives up the line, and `getopts` writes to it.
 readonly x ... read
