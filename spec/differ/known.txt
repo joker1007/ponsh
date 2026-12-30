@@ -96,6 +96,11 @@ message: kill -s USR1
 # `let` with an empty argument is false in both, and an error only in bash.
 message: let
 
+# After a compound command with input of its own, bash lets the background that follows on the
+# same line read the input of the script. A group that is in the background as a whole passes its
+# input on to the background in it only here, and so does a coprocess that is a subshell.
+{ :; } <<< ... cat &
+
 # ==== What is to be fixed. ====
 
 # $'...' inside "${x:+...}" stands for itself.

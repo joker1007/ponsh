@@ -117,3 +117,30 @@ i
 ## STDOUT:
 x
 ## END
+
+#### a pipeline, or a redirection of its own, reads the input of the script
+run() { echo "$1: $("$BASH" -c "$1" <<< script)"; }
+run 'cat <&0 & wait'
+run '(cat) <&0 & wait'
+run 'cat < /dev/stdin & wait'
+run 'while read a; do echo $a; done <&0 & wait'
+run 'cat | cat & wait'
+run '! cat <&0 & wait'
+run 'time cat <&0 & wait' 2> /dev/null
+run 'true && cat <&0 & wait'
+run 'true && cat | cat & wait'
+run 'cat 2>&1 & wait'
+"$BASH" -c 'read a <&0 & wait; read b; echo "$b"' <<< $'1\n2'
+## STDOUT:
+cat <&0 & wait: script
+(cat) <&0 & wait: script
+cat < /dev/stdin & wait: script
+while read a; do echo $a; done <&0 & wait: script
+cat | cat & wait: script
+! cat <&0 & wait: script
+time cat <&0 & wait: 
+true && cat <&0 & wait: 
+true && cat | cat & wait: 
+cat 2>&1 & wait: 
+2
+## END
