@@ -14,7 +14,7 @@
 
 use std::ffi::{CStr, c_int};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering, compiler_fence};
 use std::time::Duration;
 
 /// A file descriptor number.
@@ -578,11 +578,15 @@ pub fn open(path: &CStr, mode: OpenMode) -> io::Result<Fd> {
     // SAFETY: `path` is a NUL-terminated string that outlives the call, and the mode is
     // passed as the unsigned int the variadic call expects.
     let open = || check(unsafe { libc::open(path.as_ptr(), flags, permissions) });
+    // The system has no way to look for signals and wait in one step here, as ppoll has.
+    let _repeating = SignalRepeat::start();
     loop {
         // One that came before has to be seen as well, as nothing interrupts the wait then.
         if gives_up() {
             return Err(io::ErrorKind::Interrupted.into());
         }
+        #[cfg(test)]
+        tests::between_look_and_wait();
         match open() {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             result => return result,
@@ -1101,16 +1105,20 @@ pub fn catch_signal(signal: i32) -> io::Result<()> {
             flag.store(true, Ordering::Relaxed);
             ARRIVED.store(true, Ordering::Relaxed);
         }
+        if REPEATS_SIGNALS.load(Ordering::Relaxed) && gives_up() {
+            repeat_signal(signal);
+        }
     }
     let handler: extern "C" fn(c_int) = record;
     // SAFETY: an all-zero sigaction is a valid value to fill in; the handler only stores to
-    // an atomic, which is async-signal-safe; the pointers are valid for the call. Without
-    // SA_RESTART a blocking call that the signal interrupts fails with EINTR, which is how
-    // the shell gets to run a trap while it waits.
+    // atomics and makes system calls, which is async-signal-safe, and keeps errno; the pointers
+    // are valid for the call. Without SA_RESTART a blocking call that the signal interrupts
+    // fails with EINTR, which is how the shell gets to run a trap while it waits. The handler
+    // is not interrupted by itself for another signal, as it may be making a timer.
     let installed = unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = handler as libc::sighandler_t;
-        libc::sigemptyset(&raw mut action.sa_mask);
+        libc::sigfillset(&raw mut action.sa_mask);
         libc::sigaction(signal, &raw const action, std::ptr::null_mut())
     };
     check(installed).map(|_| ())
@@ -1212,6 +1220,100 @@ fn may_give_up() -> bool {
 fn gives_up() -> bool {
     ending_signal().is_some()
         || INTERRUPTS_END_WAITS.load(Ordering::Relaxed) && is_pending(libc::SIGINT)
+}
+
+/// Whether a signal that waits are given up for is to come again a moment later: it may have
+/// come between the last look for it and the wait, and would interrupt nothing then.
+static REPEATS_SIGNALS: AtomicBool = AtomicBool::new(false);
+
+/// The timer that sends the signal again, or [`NO_TIMER`].
+static REPEAT_TIMER: AtomicI32 = AtomicI32::new(NO_TIMER);
+
+const NO_TIMER: c_int = -1;
+
+/// How long after a signal it comes again, in nanoseconds. If the wait has not begun by then,
+/// it comes once more.
+const REPEAT_AFTER: libc::c_long = 2_000_000;
+
+/// While this is there, a signal that waits are given up for comes again and again. Nothing
+/// is asked of the system unless there is one.
+struct SignalRepeat;
+
+impl SignalRepeat {
+    fn start() -> Self {
+        REPEATS_SIGNALS.store(true, Ordering::Relaxed);
+        // The handler runs on this thread: only the compiler could change the order.
+        compiler_fence(Ordering::SeqCst);
+        SignalRepeat
+    }
+}
+
+impl Drop for SignalRepeat {
+    fn drop(&mut self) {
+        compiler_fence(Ordering::SeqCst);
+        REPEATS_SIGNALS.store(false, Ordering::Relaxed);
+        compiler_fence(Ordering::SeqCst);
+        let timer = REPEAT_TIMER.swap(NO_TIMER, Ordering::Relaxed);
+        if timer != NO_TIMER {
+            // A signal that it has sent is handled before this returns, and is not left for
+            // what runs next.
+            // SAFETY: the timer was made by `repeat_signal` and is deleted once.
+            unsafe { libc::syscall(libc::SYS_timer_delete, timer) };
+        }
+    }
+}
+
+/// Has `signal` come again in a moment, for this thread. Called by the handler of the signal:
+/// the functions of the C library for timers may not be, but the system calls may.
+fn repeat_signal(signal: c_int) {
+    // SAFETY: errno is a place of this thread. What the handler interrupted may be about to
+    // read it, so it is put back.
+    let errno = unsafe { *libc::__errno_location() };
+    let mut timer = REPEAT_TIMER.load(Ordering::Relaxed);
+    if timer == NO_TIMER {
+        // SAFETY: an all-zero sigevent is a valid value to fill in, and both pointers are valid
+        // for the call. The thread is the one that runs.
+        let made = unsafe {
+            let mut event: libc::sigevent = std::mem::zeroed();
+            event.sigev_notify = libc::SIGEV_THREAD_ID;
+            event.sigev_signo = signal;
+            event.sigev_notify_thread_id = libc::gettid();
+            libc::syscall(
+                libc::SYS_timer_create,
+                libc::CLOCK_MONOTONIC,
+                &raw mut event,
+                &raw mut timer,
+            )
+        };
+        if made == 0 {
+            REPEAT_TIMER.store(timer, Ordering::Relaxed);
+        }
+    }
+    if timer != NO_TIMER {
+        let once = libc::itimerspec {
+            it_interval: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: REPEAT_AFTER,
+            },
+        };
+        // SAFETY: the timer is there, `once` is valid for the call, and a null pointer asks for
+        // no former value.
+        unsafe {
+            libc::syscall(
+                libc::SYS_timer_settime,
+                timer,
+                0,
+                &raw const once,
+                std::ptr::null_mut::<libc::itimerspec>(),
+            );
+        }
+    }
+    // SAFETY: as above.
+    unsafe { *libc::__errno_location() = errno };
 }
 
 /// Ends the process by `signal`, as if it had never been caught.
@@ -1925,7 +2027,77 @@ pub fn wait_readable(fds: &[Fd], timeout: Option<std::time::Duration>) -> io::Re
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CString;
+
     use super::*;
+
+    std::thread_local! {
+        /// Whether the interrupt key is hit when [`open`] has just looked for it.
+        static HITS_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Called by [`open`] between its look for signals and its wait.
+    pub(super) fn between_look_and_wait() {
+        if HITS_KEY.take() {
+            // SAFETY: raise has no preconditions. The signal is handled before it returns.
+            unsafe { libc::raise(SIGINT) };
+        }
+    }
+
+    #[test]
+    fn a_signal_right_before_an_open_waits_ends_that() {
+        let path = std::env::temp_dir().join(format!("ponsh-sys-pipe-{}", pid()));
+        let name = CString::new(path.as_os_str().as_encoded_bytes()).expect("a path has no NUL");
+        // SAFETY: `name` is a NUL-terminated string that outlives the call.
+        check(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }).expect("a pipe with a name");
+        // Not to wait for ever if the signal is lost.
+        let (done, ended) = std::sync::mpsc::channel::<()>();
+        let helper = std::thread::spawn({
+            let name = name.clone();
+            move || {
+                if ended
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_err()
+                {
+                    open(&name, OpenMode::ReadWrite)
+                        .map(close)
+                        .expect("the other end");
+                }
+            }
+        });
+        let before = handler_of(SIGINT);
+        catch_signal(SIGINT).expect("the signal can be caught");
+        set_interrupts(Interrupts::EndWaits);
+        HITS_KEY.set(true);
+        let opened = open(&name, OpenMode::Read);
+        set_interrupts(Interrupts::AreNoted);
+        let _ = done.send(());
+        helper.join().expect("no panic");
+        // It is there once, and does not come again.
+        assert!(is_pending(SIGINT));
+        forget_pending(SIGINT);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!is_pending(SIGINT));
+        set_handler(SIGINT, &before);
+        std::fs::remove_file(&path).expect("it is there");
+        let error = opened.expect_err("nobody opened the other end");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    }
+
+    fn handler_of(signal: i32) -> libc::sigaction {
+        // SAFETY: an all-zero sigaction is a valid value to fill in, and a null pointer
+        // changes nothing.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &raw mut action);
+            action
+        }
+    }
+
+    fn set_handler(signal: i32, action: &libc::sigaction) {
+        // SAFETY: `action` came from the system.
+        unsafe { libc::sigaction(signal, action, std::ptr::null_mut()) };
+    }
 
     #[test]
     fn a_pipe_carries_bytes_from_its_write_end_to_its_read_end() {
