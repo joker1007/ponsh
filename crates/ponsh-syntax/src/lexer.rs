@@ -165,11 +165,23 @@ pub(crate) enum Mode {
     /// Inside double quotes.
     DoubleQuote,
     /// The operand of a parameter expansion operator, ended by `}` or by `stop`.
-    Param { quoted: bool, stop: Option<u8> },
+    Param { quoting: Quoting, stop: Option<u8> },
     /// An arithmetic expression.
     Arith(ArithEnd),
     /// The body of an unquoted here-document, ended by the parser's input limit.
     HereDoc,
+}
+
+/// What quotes mean in the operand of a parameter expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Quoting {
+    /// They quote, as outside double quotes.
+    Open,
+    /// The expansion is in double quotes: a single quote stands for itself.
+    Double,
+    /// The expansion is in the body of a here-document, or between single quotes that stand
+    /// for themselves.
+    Text,
 }
 
 /// What ends an arithmetic expression.
@@ -917,7 +929,10 @@ impl Parser<'_> {
                 mode,
                 Mode::Normal
                     | Mode::Regex
-                    | Mode::Param { quoted: false, .. }
+                    | Mode::Param {
+                        quoting: Quoting::Open,
+                        ..
+                    }
                     | Mode::Arith(ArithEnd::Assign(_))
             );
             let kind = match byte {
@@ -997,8 +1012,14 @@ impl Parser<'_> {
         let escapable = match mode {
             Mode::DoubleQuote => matches!(next, b'$' | b'`' | b'"' | b'\\'),
             Mode::HereDoc => matches!(next, b'$' | b'`' | b'\\'),
-            Mode::Param { quoted: true, .. } => matches!(next, b'$' | b'`' | b'"' | b'\\' | b'}'),
-            Mode::Normal | Mode::Regex | Mode::Param { quoted: false, .. } | Mode::Arith(_) => true,
+            Mode::Normal
+            | Mode::Regex
+            | Mode::Param {
+                quoting: Quoting::Open,
+                ..
+            }
+            | Mode::Arith(_) => true,
+            Mode::Param { .. } => matches!(next, b'$' | b'`' | b'"' | b'\\' | b'}'),
         };
         if escapable {
             Backslash::Escape(char_len(next))
@@ -1048,10 +1069,12 @@ impl Parser<'_> {
     /// Lexes what follows a `$`. Returns `None`, without moving, when the dollar is literal.
     fn dollar(&mut self, mode: Mode, quotes: bool) -> Result<Option<WordPartKind>> {
         let start = self.pos;
-        let inside_quotes = matches!(
-            mode,
-            Mode::DoubleQuote | Mode::HereDoc | Mode::Param { quoted: true, .. }
-        );
+        let quoting = match mode {
+            Mode::DoubleQuote => Quoting::Double,
+            Mode::HereDoc => Quoting::Text,
+            Mode::Param { quoting, .. } => quoting,
+            Mode::Normal | Mode::Regex | Mode::Arith(_) => Quoting::Open,
+        };
         Ok(Some(match self.at(1) {
             Some(b'\'') if quotes => {
                 let mut index = start + 2;
@@ -1086,10 +1109,10 @@ impl Parser<'_> {
                 let last_end = self.last_end;
                 // Like bash, find the closing brace first and read the content only up to
                 // it, so that nothing behind the brace decides how the expansion is read.
-                let close = self.bad_substitution_end(start + 2, inside_quotes);
+                let close = self.closing_brace(start + 2, quoting);
                 let outer_end = self.end;
                 self.end = close.unwrap_or(outer_end);
-                let result = self.braced_param(inside_quotes);
+                let result = self.braced_param(quoting);
                 self.end = outer_end;
                 match (result, close) {
                     (Ok(param), _) => WordPartKind::Param(Box::new(param)),
@@ -1134,15 +1157,20 @@ impl Parser<'_> {
     /// Finds the end of a `${...}` whose content starts at `from` without interpreting it.
     ///
     /// Returns the offset after the closing brace.
-    fn bad_substitution_end(&self, from: usize, quoted: bool) -> Option<usize> {
-        let mut depth = 0_u32;
+    fn closing_brace(&self, from: usize, quoting: Quoting) -> Option<usize> {
+        // The expansions around the one being read, and what quotes mean in each.
+        let mut outer = Vec::new();
+        let mut current = self.operand_quoting(from, quoting);
         let mut index = from;
         loop {
             match self.byte(index)? {
-                b'}' if depth == 0 => return Some(index + 1),
-                b'}' => depth -= 1,
+                b'}' => match outer.pop() {
+                    Some(quoting) => current = quoting,
+                    None => return Some(index + 1),
+                },
                 b'$' if self.byte(index + 1) == Some(b'{') => {
-                    depth += 1;
+                    outer.push(current);
+                    current = self.operand_quoting(index + 2, current);
                     index += 1;
                 }
                 b'\\' => index += 1,
@@ -1150,11 +1178,55 @@ impl Parser<'_> {
                     index = self.skip_parens(index + 2)?;
                 }
                 b'$' if self.byte(index + 1) == Some(b'$') => index += 1,
-                b'$' if !quoted && self.byte(index + 1) == Some(b'\'') => {
+                b'$' if current == Quoting::Open && self.byte(index + 1) == Some(b'\'') => {
                     index = self.skip_ansi_c(index + 2)?;
                 }
-                b'\'' if !quoted => index = self.skip_quoted(index + 1, b'\'')?,
+                b'\'' if current == Quoting::Open => index = self.skip_quoted(index + 1, b'\'')?,
                 quote @ (b'"' | b'`') => index = self.skip_quoted(index + 1, quote)?,
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+
+    /// What quotes mean in the operand of the `${...}` whose content starts at `from` and
+    /// which is itself in a place with `quoting`. Patterns, their replacements and offsets
+    /// have quoting of their own even inside double quotes; the words of `:-` and its like
+    /// do not.
+    fn operand_quoting(&self, from: usize, quoting: Quoting) -> Quoting {
+        if quoting == Quoting::Open {
+            return quoting;
+        }
+        let marked = matches!(self.byte(from), Some(b'!')) && self.param_len(from + 1) > 0;
+        let name = from + usize::from(marked);
+        let length = self.param_len(name);
+        let mut operator = name + length;
+        if length > 0 && self.byte(operator) == Some(b'[') {
+            match self.skip_brackets(operator + 1) {
+                Some(close) => operator = close + 1,
+                None => return quoting,
+            }
+        }
+        match self.byte(operator) {
+            Some(b':') if length > 0 && test_kind(self.byte(operator + 1)).is_none() => {
+                Quoting::Open
+            }
+            Some(b'#' | b'%' | b'/' | b'^' | b',' | b'~') if length > 0 => Quoting::Open,
+            _ => quoting,
+        }
+    }
+
+    /// Returns the index of the bracket that closes one opened just before `from`.
+    fn skip_brackets(&self, from: usize) -> Option<usize> {
+        let mut depth = 0_u32;
+        let mut index = from;
+        loop {
+            match self.byte(index)? {
+                b'[' => depth += 1,
+                b']' if depth == 0 => return Some(index),
+                b']' => depth -= 1,
+                b'\\' => index += 1,
+                quote @ (b'\'' | b'"' | b'`') => index = self.skip_quoted(index + 1, quote)?,
                 _ => {}
             }
             index += 1;
@@ -1195,7 +1267,7 @@ impl Parser<'_> {
     }
 
     /// Parses `${...}` at the current position.
-    fn braced_param(&mut self, quoted: bool) -> Result<Param> {
+    fn braced_param(&mut self, quoting: Quoting) -> Result<Param> {
         let open = self.pos;
         self.pos += 2;
 
@@ -1254,7 +1326,7 @@ impl Parser<'_> {
             indirect = false;
             Some(ParamOp::PrefixNames { at })
         } else {
-            self.param_op(quoted)?
+            self.param_op(quoting)?
         };
 
         match self.cur() {
@@ -1270,10 +1342,10 @@ impl Parser<'_> {
         })
     }
 
-    fn param_op(&mut self, quoted: bool) -> Result<Option<ParamOp>> {
-        // Patterns and offsets keep their own quoting even inside double quotes.
+    fn param_op(&mut self, quoting: Quoting) -> Result<Option<ParamOp>> {
+        // Patterns, replacements and offsets keep their own quoting even inside double quotes.
         let pattern = Mode::Param {
-            quoted: false,
+            quoting: Quoting::Open,
             stop: None,
         };
         let Some(byte) = self.cur() else {
@@ -1287,12 +1359,15 @@ impl Parser<'_> {
                     ParamOp::Test {
                         kind,
                         colon: true,
-                        word: self.word(Mode::Param { quoted, stop: None })?,
+                        word: self.word(Mode::Param {
+                            quoting,
+                            stop: None,
+                        })?,
                     }
                 } else {
                     self.pos += 1;
                     let offset = self.word(Mode::Param {
-                        quoted: false,
+                        quoting: Quoting::Open,
                         stop: Some(b':'),
                     })?;
                     let length = if self.cur() == Some(b':') {
@@ -1311,7 +1386,10 @@ impl Parser<'_> {
                 ParamOp::Test {
                     kind,
                     colon: false,
-                    word: self.word(Mode::Param { quoted, stop: None })?,
+                    word: self.word(Mode::Param {
+                        quoting,
+                        stop: None,
+                    })?,
                 }
             }
             b'#' | b'%' => {
@@ -1337,12 +1415,12 @@ impl Parser<'_> {
                 };
                 self.pos += if scope == ReplaceScope::First { 1 } else { 2 };
                 let pattern_word = self.word(Mode::Param {
-                    quoted: false,
+                    quoting: Quoting::Open,
                     stop: Some(b'/'),
                 })?;
                 let replacement = if self.cur() == Some(b'/') {
                     self.pos += 1;
-                    Some(self.word(Mode::Param { quoted, stop: None })?)
+                    Some(self.word(pattern)?)
                 } else {
                     None
                 };

@@ -285,3 +285,33 @@ x='ŉıİſ'; echo "${x~~}"
 ÉÀß Éàß
 ŉIiS
 ## END
+
+#### quotes quote in the replacement of a pattern, also in double quotes
+x=abc; y='&'; z='\&'; w='\\&'; v='\n'
+echo "${x/b/'q'}" "${x/b/'a"b'}" "${x/b/'}'}" "${x/b/"}"}" "${x/b/'$x'}" "${x/b/$'<\x41>'}"
+echo "${x/b/<&>}" "${x/b/'&'}" "${x/b/"&"}" "${x/b/\&}" "${x/b/\\&}" "${x/b/$'<'&$'>'}"
+echo "${x/b/$y}" "${x/b/$z}" "${x/b/$w}" "${x/b/$v}" "${x/b/"$y"}" "${x/b/"$z"}"
+echo ${x/b/$y} ${x/b/$z} ${x/b/$w} ${x/b/$v} ${x/b/"$y"} ${x/b/"$z"}
+echo "${x/b/\n}" "${x/b/\\}" "${x/b/\"}" "${x/b/ a  b }" "${x/b/$(echo 'a  b')}"
+echo "${x/b/${none:-'q'}}" "${x:+${x/b/'}'}}"
+cat <<END
+${x/b/'q'} ${x/b/$'\x41'} ${x/b/"&"}
+END
+q="a'b"; echo "${q//\'/\'\\\'\'}" "${q//\'/'"'}" "${q//"'"/"'\''"}"
+## STDOUT:
+aqc aa"bc a}c a}c a$xc a<A>c
+a<b>c a&c a&c a&c a\bc a<b>c
+abc a&c a\bc a\nc a&c a\&c
+abc a&c a\bc a\nc a&c a\&c
+anc a\c a"c a a  b c aa  bc
+aqc a}c
+aqc aAc a&c
+a'\''b a"b a'\''b
+## END
+
+#### quotes in a pattern can hold a brace, also in double quotes
+x='}a}'; list=('}b')
+echo "${x#'}'}" "${x%'}'}" "${x/'}'/<}" "${list[0]#'}'}" "${list[@]/'}'/'}}'}"
+## STDOUT:
+a} }a <a} b }}b
+## END

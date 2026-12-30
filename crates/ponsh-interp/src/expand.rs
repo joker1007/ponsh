@@ -117,21 +117,25 @@ fn change_case(text: &[u8], change: CaseChange, all: bool, pattern: Option<&Patt
 }
 
 /// Splits the replacement of `${name/pattern/replacement}` at each `&` that stands for the
-/// matched text. In double quotes a backslash makes the `&` literal; elsewhere any quoting
-/// does.
-fn replacement_pieces(field: &Field, in_quotes: bool) -> Vec<Bytes> {
+/// matched text. Quoting makes the `&` literal, and so does a backslash that came out of an
+/// expansion.
+fn replacement_pieces(field: &Field) -> Vec<Bytes> {
     let text = &field.text;
     let mut pieces = vec![Bytes::new()];
     let mut current = Bytes::new();
     let mut index = 0;
     while let Some(&byte) = text.get(index) {
         let next = text.get(index + 1).copied();
-        if in_quotes && byte == b'\\' && matches!(next, Some(b'&' | b'\\')) {
+        if byte == b'\\'
+            && matches!(next, Some(b'&' | b'\\'))
+            && !field.is_quoted(index)
+            && !field.is_quoted(index + 1)
+        {
             current.extend(next);
             index += 2;
             continue;
         }
-        if byte == b'&' && (in_quotes || !field.is_quoted(index)) {
+        if byte == b'&' && !field.is_quoted(index) {
             pieces.push(std::mem::take(&mut current));
         } else {
             current.push(byte);
@@ -1034,8 +1038,8 @@ impl Shell {
                 let pattern = self.expand_pattern(cx.chunk, pattern)?;
                 let replacement = match replacement {
                     Some(word) => {
-                        let field = self.string_field(cx.chunk, word, cx.quoted, false)?;
-                        replacement_pieces(&field, cx.quoted)
+                        let field = self.string_field(cx.chunk, word, false, false)?;
+                        replacement_pieces(&field)
                     }
                     None => vec![Bytes::new()],
                 };
