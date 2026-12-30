@@ -563,7 +563,9 @@ pub fn sharing(fd: Fd) -> Option<Sharing> {
 ///
 /// # Errors
 ///
-/// Returns the system's error, such as `ENOENT`.
+/// Returns the system's error, such as `ENOENT`, or one of the kind
+/// [`io::ErrorKind::Interrupted`] for a signal that waits are given up for. A pipe with a name
+/// is waited for until somebody opens its other end.
 pub fn open(path: &CStr, mode: OpenMode) -> io::Result<Fd> {
     let flags = match mode {
         OpenMode::Read => libc::O_RDONLY,
@@ -575,7 +577,17 @@ pub fn open(path: &CStr, mode: OpenMode) -> io::Result<Fd> {
     let permissions: libc::c_uint = 0o666;
     // SAFETY: `path` is a NUL-terminated string that outlives the call, and the mode is
     // passed as the unsigned int the variadic call expects.
-    retry(|| check(unsafe { libc::open(path.as_ptr(), flags, permissions) }))
+    let open = || check(unsafe { libc::open(path.as_ptr(), flags, permissions) });
+    loop {
+        // One that came before has to be seen as well, as nothing interrupts the wait then.
+        if gives_up() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match open() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
 }
 
 /// Reads from `fd` into `buffer` and returns how many bytes arrived; zero at the end.
@@ -585,9 +597,29 @@ pub fn open(path: &CStr, mode: OpenMode) -> io::Result<Fd> {
 /// Returns the system's error, of the kind [`io::ErrorKind::Interrupted`] only for a signal
 /// that is caught by [`catch_ending`].
 pub fn read(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
+    read_until(fd, buffer, || ending_signal().is_some(), catches_ending())
+}
+
+/// Reads like [`read`], but gives up for the interrupt key as well while
+/// [`Interrupts::EndWaits`] holds: for what no program writes that the key reaches too.
+///
+/// # Errors
+///
+/// Returns the system's error, of the kind [`io::ErrorKind::Interrupted`] only for a signal
+/// that waits are given up for.
+pub fn read_or_give_up(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
+    read_until(fd, buffer, gives_up, may_give_up())
+}
+
+/// Reads until something comes or `stops` holds, which it may only do if `watched` is set.
+fn read_until(fd: Fd, buffer: &mut [u8], stops: fn() -> bool, watched: bool) -> io::Result<usize> {
     loop {
-        match read_once(fd, buffer) {
-            Err(error) if is_idly_interrupted(&error) => {}
+        let result = watched
+            .then(|| read_unless(fd, buffer, stops))
+            .flatten()
+            .unwrap_or_else(|| read_now(fd, buffer));
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && !stops() => {}
             result => return result,
         }
     }
@@ -1154,6 +1186,34 @@ fn ending_signal_except(skipped: Option<i32>) -> Option<i32> {
         .find(|&signal| Some(signal) != skipped && is_ending(signal) && is_pending(signal))
 }
 
+/// What becomes of a wait when the interrupt key is hit, and [`catch_signal`] takes note of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interrupts {
+    /// Opening a file, [`read_or_give_up`], [`read_once`] and [`wait_readable`] give up with an
+    /// error of the kind [`io::ErrorKind::Interrupted`], also if the key was hit before.
+    EndWaits,
+    /// The wait goes on where it can.
+    AreNoted,
+}
+
+static INTERRUPTS_END_WAITS: AtomicBool = AtomicBool::new(false);
+
+/// Sets what becomes of waits from now on. At first interrupts [are noted](Interrupts::AreNoted).
+pub fn set_interrupts(interrupts: Interrupts) {
+    INTERRUPTS_END_WAITS.store(interrupts == Interrupts::EndWaits, Ordering::Relaxed);
+}
+
+/// Whether there is a signal that waits are given up for.
+fn may_give_up() -> bool {
+    INTERRUPTS_END_WAITS.load(Ordering::Relaxed) || catches_ending()
+}
+
+/// Whether a signal has come that waits are given up for.
+fn gives_up() -> bool {
+    ending_signal().is_some()
+        || INTERRUPTS_END_WAITS.load(Ordering::Relaxed) && is_pending(libc::SIGINT)
+}
+
 /// Ends the process by `signal`, as if it had never been caught.
 pub fn die_of(signal: i32) -> ! {
     let _ = set_disposition(signal, Disposition::Default);
@@ -1647,8 +1707,8 @@ fn sleep_until<T>(mut look: impl FnMut() -> Option<T>) -> T {
 /// Returns the system's error; its kind is [`io::ErrorKind::Interrupted`] when a signal was
 /// caught before any byte arrived.
 pub fn read_once(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
-    if catches_ending()
-        && let Some(result) = read_unless_ending(fd, buffer)
+    if may_give_up()
+        && let Some(result) = read_unless(fd, buffer, gives_up)
     {
         return result;
     }
@@ -1680,11 +1740,11 @@ fn read_now(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
     usize::try_from(count).map_err(|_| io::Error::last_os_error())
 }
 
-/// Reads what `fd` has, or waits until it has something. A signal that is caught by
-/// [`catch_ending`] never goes unseen, also if it comes just before the wait. `None` if there
-/// is something now that a plain read gets, or if only a plain read will do.
-fn read_unless_ending(fd: Fd, buffer: &mut [u8]) -> Option<io::Result<usize>> {
-    if ending_signal().is_some() {
+/// Reads what `fd` has, or waits until it has something. A signal that makes `stops` hold
+/// never goes unseen, also if it comes just before the wait. `None` if there is something now
+/// that a plain read gets, or if only a plain read will do.
+fn read_unless(fd: Fd, buffer: &mut [u8], stops: fn() -> bool) -> Option<io::Result<usize>> {
+    if stops() {
         return Some(Err(io::ErrorKind::Interrupted.into()));
     }
     let part = libc::iovec {
@@ -1702,8 +1762,9 @@ fn read_unless_ending(fd: Fd, buffer: &mut [u8]) -> Option<io::Result<usize>> {
     if error.raw_os_error() == Some(libc::EBADF) {
         return Some(Err(error));
     }
-    // Only reading from a terminal stops a process in the background, waiting does not.
-    if is_terminal(fd) {
+    // Only reading from a terminal stops a process in the background, waiting does not. The
+    // shell whose waits the interrupt key ends has the terminal.
+    if is_terminal(fd) && !INTERRUPTS_END_WAITS.load(Ordering::Relaxed) {
         return None;
     }
     let mut polled = [libc::pollfd {
@@ -1711,15 +1772,16 @@ fn read_unless_ending(fd: Fd, buffer: &mut [u8]) -> Option<io::Result<usize>> {
         events: libc::POLLIN,
         revents: 0,
     }];
-    poll_unless_ending(&mut polled, None).err().map(Err)
+    poll_unless(&mut polled, None, stops).err().map(Err)
 }
 
 /// Waits like poll, but fails with an error of the kind [`io::ErrorKind::Interrupted`] also for
-/// a signal caught by [`catch_ending`] that came before the wait: signals are held back while
-/// it is looked for, and let in only during the wait.
-fn poll_unless_ending(
+/// a signal that made `stops` hold before the wait: signals are held back while it is looked
+/// for, and let in only during the wait.
+fn poll_unless(
     polled: &mut [libc::pollfd],
     timeout: Option<std::time::Duration>,
+    stops: fn() -> bool,
 ) -> io::Result<()> {
     let timeout = timeout.map(|timeout| libc::timespec {
         tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
@@ -1730,7 +1792,7 @@ fn poll_unless_ending(
         .map_or(std::ptr::null(), std::ptr::from_ref);
     let count = libc::nfds_t::try_from(polled.len()).expect("a handful of descriptors");
     let mask = block_signals();
-    let result = if ending_signal().is_some() {
+    let result = if stops() {
         Err(io::ErrorKind::Interrupted.into())
     } else {
         // SAFETY: the pointer and the count describe `polled`, which ppoll fills in place; the
@@ -1847,8 +1909,8 @@ pub fn wait_readable(fds: &[Fd], timeout: Option<std::time::Duration>) -> io::Re
             revents: 0,
         })
         .collect();
-    if catches_ending() {
-        poll_unless_ending(&mut polled, timeout)?;
+    if may_give_up() {
+        poll_unless(&mut polled, timeout, gives_up)?;
         return Ok(polled.iter().map(|entry| entry.revents != 0).collect());
     }
     // Rounded up: a wait that ends before its time is asked for again, in a tight loop.

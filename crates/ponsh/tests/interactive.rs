@@ -470,6 +470,40 @@ fn the_interrupt_key_leaves_a_select() {
 }
 
 #[test]
+fn the_interrupt_key_ends_what_the_shell_itself_waits_for() {
+    let home = home();
+    let made = Command::new("mkfifo")
+        .arg(home.path().join("pipe"))
+        .status();
+    assert!(made.expect("mkfifo runs").success());
+    let mut terminal = Terminal::start(home.path());
+    for waiting in [
+        ": < pipe",
+        "cat < pipe",
+        "echo a > pipe",
+        ". ./pipe",
+        "x=$(< pipe)",
+        ". /dev/tty",
+        "x=$(< /dev/tty)",
+        "mapfile x",
+        "mapfile -n 1 x",
+        "read x",
+        "read -s x",
+    ] {
+        // The key comes at any moment: before the shell waits, and while it does.
+        for pause in [0, 100, 20_000] {
+            terminal.send(&format!("printf '<%s>' up; {waiting}; echo not reached\r"));
+            terminal.expect("<up>");
+            std::thread::sleep(Duration::from_micros(pause));
+            terminal.send(CTRL_C);
+            terminal.expect(PROMPT);
+            terminal.run("echo status:$?", "status:130");
+        }
+    }
+    assert!(!String::from_utf8_lossy(terminal.session.output()).contains("\r\nnot reached"));
+}
+
+#[test]
 fn a_background_job_that_reads_the_terminal_is_stopped() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

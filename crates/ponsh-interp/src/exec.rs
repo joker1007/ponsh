@@ -392,6 +392,15 @@ impl Shell {
         }
     }
 
+    /// Ends the shell or the command line that runs if `error`, of a wait, is about a signal that
+    /// does so.
+    pub(crate) fn end_if_given_up(&mut self, error: &io::Error) -> Exec {
+        if error.kind() == io::ErrorKind::Interrupted {
+            self.run_pending_traps()?;
+        }
+        Ok(())
+    }
+
     /// Runs `command`, that of the trap `name`, in front of or after `interrupted`, which
     /// `BASH_COMMAND` is meanwhile. An `exit` in it gives the status `found`. The status and
     /// `PIPESTATUS` are afterwards what they were before.
@@ -2363,11 +2372,12 @@ impl Shell {
         let path = self.expand_string(chunk, word)?;
         match ponsh_sys::open(&c_string(&path), ponsh_sys::OpenMode::Read) {
             Ok(fd) => {
-                let (mut output, result) = read_until_error(fd);
+                let mut output = Bytes::new();
+                let read = read_into(fd, &mut output, ponsh_sys::read_or_give_up);
                 ponsh_sys::close(fd);
-                self.end_if_told();
                 self.status = 0;
-                if let Err(error) = result {
+                if let Err(error) = read {
+                    self.end_if_given_up(&error)?;
                     self.report(format_args!("{}: {}", lossy(&path), describe(&error)));
                     self.status = 1;
                 }
@@ -2376,7 +2386,7 @@ impl Shell {
                 Ok(Some(output))
             }
             Err(error) => {
-                self.end_if_told();
+                self.end_if_given_up(&error)?;
                 self.report(format_args!("{}: {}", lossy(&path), describe(&error)));
                 self.status = 1;
                 self.substitution_status = Some(1);
@@ -2794,17 +2804,13 @@ fn command_text(chunk: &Chunk, command: &Command) -> String {
 
 /// What can be read from `fd`, up to the end or an error.
 pub(crate) fn read_to_end(fd: Fd) -> Bytes {
-    read_until_error(fd).0
-}
-
-/// What can be read from `fd`, and the error that ended it before the end, if one did.
-pub(crate) fn read_until_error(fd: Fd) -> (Bytes, io::Result<()>) {
     let mut output = Bytes::new();
-    let result = read_into(fd, &mut output, ponsh_sys::read);
-    (output, result)
+    let _ = read_into(fd, &mut output, ponsh_sys::read);
+    output
 }
 
-/// Like [`read_until_error`], for a file that is stored, which is read without ever waiting.
+/// What can be read from `fd`, a file that is stored, which is read without ever waiting, and
+/// the error that ended it before the end, if one did.
 pub(crate) fn read_stored_until_error(fd: Fd) -> (Bytes, io::Result<()>) {
     let mut output = Bytes::new();
     let result = read_into(fd, &mut output, ponsh_sys::read_stored);
@@ -2812,17 +2818,17 @@ pub(crate) fn read_stored_until_error(fd: Fd) -> (Bytes, io::Result<()>) {
 }
 
 /// The contents of the file at `path`. Unlike with [`std::fs::read`], a signal that is to end
-/// the shell ends the wait for a pipe.
+/// the shell or the command line ends the wait for a pipe or a terminal.
 pub(crate) fn read_file(path: &[u8]) -> io::Result<Bytes> {
     let fd = ponsh_sys::open(&c_string(path), ponsh_sys::OpenMode::Read)?;
     let mut contents = Bytes::new();
-    let result = read_into(fd, &mut contents, ponsh_sys::read);
+    let result = read_into(fd, &mut contents, ponsh_sys::read_or_give_up);
     ponsh_sys::close(fd);
     result.map(|()| contents)
 }
 
 /// Reads `fd` to its end with `read` and appends that to `output`.
-fn read_into(
+pub(crate) fn read_into(
     fd: Fd,
     output: &mut Bytes,
     read: fn(Fd, &mut [u8]) -> io::Result<usize>,

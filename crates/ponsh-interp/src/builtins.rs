@@ -1103,10 +1103,10 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         candidates.chain([name.clone()]).find(is_file)
     };
     let text = path.as_ref().map(|path| crate::exec::read_file(path));
-    shell.end_if_told();
     let text = match text {
         Some(Ok(text)) => text,
         Some(Err(error)) => {
+            shell.end_if_given_up(&error)?;
             shell.report(format_args!("{}: {}", lossy(name), describe(&error)));
             return Ok(1);
         }
@@ -1269,6 +1269,7 @@ fn trap(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     }
     shell.debug_armed = shell.traps.contains_key("DEBUG");
     shell.arm_ending_signals();
+    shell.heed_interrupts();
     Ok(status)
 }
 

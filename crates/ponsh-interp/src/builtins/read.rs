@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::usage;
 use crate::escape;
-use crate::exec::read_until_error;
+use crate::exec::read_into;
 use crate::shell::{Exec, Shell};
 use crate::util::{Bytes, char_width, describe, lossy, parse_int};
 
@@ -601,11 +601,13 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let first = origin.unwrap_or(0);
 
     if limit == usize::MAX && callback.is_none() {
-        let (input, result) = read_until_error(fd);
-        shell.end_if_told();
-        let status = match result {
+        let mut input = Bytes::new();
+        let status = match read_into(fd, &mut input, ponsh_sys::read_or_give_up) {
             Ok(()) => 0,
-            Err(error) => unreadable(shell, fd, &error),
+            Err(error) => {
+                shell.end_if_given_up(&error)?;
+                unreadable(shell, fd, &error)
+            }
         };
         let lines = input.split_inclusive(|&byte| byte == delimiter).skip(skip);
         if origin.is_none() {

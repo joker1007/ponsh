@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ponsh_history::{Duplicates, Entry, History, Keeping, Stage};
 use ponsh_syntax::ast::{Arg, CommandKind};
+use ponsh_sys::Interrupts;
 
 use crate::exec::Extent;
 use crate::shell::{BASH_VERSION, Flow, JobsTold, Shell, TrapStatus};
@@ -136,6 +137,16 @@ impl Shell {
         let _ = self.run_pending_traps();
     }
 
+    /// Makes the interrupt key end what the shell itself waits for, such as the other end of a
+    /// pipe with a name, if it ends the command line that runs. With a trap it does not.
+    pub(crate) fn heed_interrupts(&self) {
+        ponsh_sys::set_interrupts(if self.line_runs && !self.traps.contains_key("INT") {
+            Interrupts::EndWaits
+        } else {
+            Interrupts::AreNoted
+        });
+    }
+
     /// Runs one command line that was typed. Returns whether the shell goes on.
     pub fn run_line(&mut self, source: &[u8]) -> ControlFlow<()> {
         if self.jobs_told == JobsTold::ByThisLine {
@@ -157,7 +168,12 @@ impl Shell {
         self.settle_signals();
         // Nor is what `fc` ran for a line that was kept out of the history.
         self.line.reran.clear();
-        match self.run_lines(source, Extent::TopLevel) {
+        self.line_runs = self.interactive;
+        self.heed_interrupts();
+        let result = self.run_lines(source, Extent::TopLevel);
+        self.line_runs = false;
+        self.heed_interrupts();
+        match result {
             Err(Flow::Exit) => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         }

@@ -213,7 +213,7 @@ impl Shell {
         self.own_fds.give_way(fd).map(drop)
     }
 
-    fn open_file(&mut self, path: &[u8], op: RedirectOp) -> Option<Fd> {
+    fn open_file(&mut self, path: &[u8], op: RedirectOp) -> Exec<Option<Fd>> {
         let mode = match op {
             RedirectOp::Input => OpenMode::Read,
             RedirectOp::Append | RedirectOp::AppendBoth => OpenMode::Append,
@@ -224,7 +224,7 @@ impl Shell {
         if op != RedirectOp::Input
             && let Some(fd) = self.open_captured(path)
         {
-            return Some(fd);
+            return Ok(Some(fd));
         }
         let protects = self.options.noclobber && op == RedirectOp::Output;
         if protects && std::fs::metadata(crate::util::os_str(path)).is_ok_and(|file| file.is_file())
@@ -233,15 +233,15 @@ impl Shell {
                 "{}: cannot overwrite existing file",
                 lossy(path)
             ));
-            return None;
+            return Ok(None);
         }
         match ponsh_sys::open(&c_string(path), mode) {
-            Ok(fd) => Some(fd),
+            Ok(fd) => Ok(Some(fd)),
             Err(error) => {
                 // A pipe with a name is waited for until somebody opens its other end.
-                self.end_if_told();
+                self.end_if_given_up(&error)?;
                 self.report(format_args!("{}: {}", lossy(path), describe(&error)));
-                None
+                Ok(None)
             }
         }
     }
@@ -338,7 +338,7 @@ impl Shell {
                     _ if op == RedirectOp::DupOutput && redirect.fd.is_none() => {
                         // `>&file` sends both standard output and standard error to the file.
                         op = RedirectOp::OutputBoth;
-                        match self.open_file(&text, op) {
+                        match self.open_file(&text, op)? {
                             Some(fd) => Source::Opened(fd),
                             None => return Ok(false),
                         }
@@ -349,7 +349,7 @@ impl Shell {
                     }
                 }
             }
-            _ => match self.open_file(&text, op) {
+            _ => match self.open_file(&text, op)? {
                 Some(fd) => Source::Opened(fd),
                 None => return Ok(false),
             },
