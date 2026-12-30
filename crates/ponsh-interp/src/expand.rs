@@ -57,6 +57,19 @@ impl Val {
     }
 }
 
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// The name in `part` if it is a variable written without braces, as in `$name`.
+fn bare_name<'c>(chunk: &'c Chunk, part: &WordPart) -> Option<&'c str> {
+    let WordPartKind::Param(param) = &part.kind else {
+        return None;
+    };
+    let written = part.span.bytes(&chunk.source).get(1)?;
+    (written.is_ascii_alphabetic() || *written == b'_').then(|| chunk.word(param.name))
+}
+
 fn is_literal(part: &WordPart) -> bool {
     matches!(part.kind, WordPartKind::Literal)
 }
@@ -298,8 +311,9 @@ impl Shell {
         let mut text = Bytes::new();
         // Whether nothing of the word precedes the text being collected.
         let mut first = true;
-        for unit in units {
-            match *unit {
+        let mut units = units.iter().copied().peekable();
+        while let Some(unit) = units.next() {
+            match unit {
                 Unit::Byte(byte) => text.push(byte),
                 Unit::Opaque(part) => {
                     if !text.is_empty() {
@@ -307,7 +321,23 @@ impl Shell {
                         text.clear();
                     }
                     first = false;
-                    self.part_into(cx, &word.parts[part], out)?;
+                    let part = &word.parts[part];
+                    // The braces are gone before names are read: in `$x{1,2}` they are
+                    // `x1` and `x2`.
+                    if let Some(name) = bare_name(cx.chunk, part)
+                        && let Some(&Unit::Byte(byte)) = units.peek()
+                        && is_name_byte(byte)
+                    {
+                        let mut name = name.to_owned();
+                        while let Some(Unit::Byte(byte)) = units
+                            .next_if(|unit| matches!(unit, Unit::Byte(byte) if is_name_byte(*byte)))
+                        {
+                            name.push(char::from(byte));
+                        }
+                        self.variable_into(cx, &name, out)?;
+                    } else {
+                        self.part_into(cx, part, out)?;
+                    }
                 }
             }
         }
@@ -760,6 +790,18 @@ impl Shell {
         }
     }
 
+    /// Expands the variable `name`, as in `$name`.
+    fn variable_into(&mut self, cx: Cx, name: &str, out: &mut Fields) -> Exec {
+        if let Some(value) = self.lookup(name) {
+            Self::emit(cx, &value, out);
+            return Ok(());
+        }
+        if self.options.nounset {
+            return self.fail_for(&ArithError::unset(name));
+        }
+        Ok(())
+    }
+
     fn param_into(&mut self, cx: Cx, param: &Param, out: &mut Fields) -> Exec {
         let name = cx.chunk.word(param.name);
         let plain = param.op.is_none() && !param.indirect && param.subscript.is_none();
@@ -769,15 +811,7 @@ impl Shell {
                 .first()
                 .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
         {
-            if let Some(value) = self.lookup(name) {
-                Self::emit(cx, &value, out);
-                return Ok(());
-            }
-            return if self.options.nounset {
-                self.fail_for(&ArithError::unset(name))
-            } else {
-                Ok(())
-            };
+            return self.variable_into(cx, name, out);
         }
         let value = self.param_value(cx, param, name)?;
         if self.options.nounset && self.lacks_value(cx, param, name, &value) {

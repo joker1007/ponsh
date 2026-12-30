@@ -108,3 +108,37 @@ a\ ->  a \
 "q" ->  " q "
  a 001 b c
 ## END
+
+#### the name of a variable goes on into what braces make of the word
+x1=a; x2=b; x=q
+echo $x{1,2} $x{1..2} $x{1,2}$x
+xac=Z; xbc=Y
+echo $x{a,b}c $x{,1} {a,$x}1
+for i in $x{1,2}; do echo "$i"; done
+list=($x{1,2}); echo "${#list[@]}"
+## STDOUT:
+a b a b aq bq
+Z Y q a a1 a
+a
+b
+2
+## END
+
+#### what cannot be part of a name does not go on into braces
+x1=a; x=q; set -- p
+echo ${x}{1,2} "$x"{1,2} $x"y"{1,2} $x{"1",-} $1{1,2} $x{1}
+## stdout: q1 q2 q1 q2 qy1 qy2 q1 q- p1 p2 q{1}
+
+#### braces around parts of names are left alone where they do not expand
+x1=a; x=q
+y=$x{1,2}; echo "$y" "$x{1,2}"
+[[ $x{1,2} == 'q{1,2}' ]] && echo same
+## STDOUT:
+q{1,2} q{1,2}
+same
+## END
+
+#### a name that braces complete is unset like any other
+( set -u; x=q; echo $x{1,2}; echo no ) 2> err
+grep -c 'x1: unbound variable' err
+## stdout: 1
