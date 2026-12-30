@@ -169,6 +169,3 @@ readonly x ... local x
 # An assignment in front of `let` hides what `let` assigns.
 x=a let
 
-# #20
-# `${x//*/-}` of an empty value is empty.
-//*/-

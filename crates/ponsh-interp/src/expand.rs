@@ -1012,11 +1012,21 @@ impl Shell {
                 };
                 // An empty pattern matches where the text starts or ends, and nowhere else.
                 let anchored = matches!(scope, ReplaceScope::Prefix | ReplaceScope::Suffix);
-                if pattern.is_empty() && !anchored {
+                if pattern.is_empty() && !anchored || matches!(value, Val::Scalar(None)) {
                     value
                 } else {
+                    // An empty match replaces nothing, except that a pattern which starts
+                    // with a star replaces an empty value.
+                    let starred = pattern.starts_with(b"*");
                     let pattern = Pattern::new(&pattern, self.match_options());
-                    value.map(|text| replace(text, &pattern, &replacement, *scope))
+                    value.map(|text| {
+                        let scope = if text.is_empty() && starred {
+                            ReplaceScope::Prefix
+                        } else {
+                            *scope
+                        };
+                        replace(text, &pattern, &replacement, scope)
+                    })
                 }
             }
             ParamOp::Substring { offset, length } => {

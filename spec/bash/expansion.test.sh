@@ -162,3 +162,28 @@ show "${@:0}"; show "${@: -3:2}"
 [zero][a][b]
 [zero][a]
 ## END
+
+#### a pattern that starts with a star replaces an empty value
+x=
+echo "[${x/*/-}][${x//*/-}][${x/#*/-}][${x/%*/-}]"
+echo "[${x//**/-}][${x//*/<&>}][${x//*}]"
+echo "[${x//?/-}][${x//a/-}][${x//*a/-}][${x//"*"/-}][${x//\*/-}]"
+echo "[${x///-}][${x/#/-}][${x/%/-}]"
+set -- '' a ''; echo "${@//*/-}"
+list=('' b); echo "${list[@]/*/-}"
+shopt -s extglob
+echo "[${x//*(a)/-}][${x//+(a)/-}]"
+## STDOUT:
+[-][-][-][-]
+[-][<>][]
+[][][][][]
+[][-][-]
+- - -
+- -
+[-][]
+## END
+
+#### replacing in a variable that is not set gives nothing
+unset x; list=(a)
+echo "[${x//*/-}][${x/#/-}][${x/%/-}][${1/#/-}][${list[5]/#/-}]"
+## stdout: [][][][][]
