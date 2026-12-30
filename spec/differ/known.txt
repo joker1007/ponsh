@@ -119,10 +119,6 @@ set -u ... GROUPS
 # `read` empties its variable also when the input is closed.
 read ... <&-
 
-# #16
-# The DEBUG trap runs less often than in bash, as for the conditions of loops.
-stdout: DEBUG
-
 # #23
 # {v}>&- without a number in v is no error.
 {v}>&-

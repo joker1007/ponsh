@@ -109,6 +109,24 @@ pub fn command_as_bash(command: &Command, heredocs: &[HereDoc], source: &[u8]) -
     Printer::new(source, heredocs).whole(&Node::leaf(command, Stderr::Apart))
 }
 
+/// Writes `command` as `BASH_COMMAND` of bash has it: of a `for`, a `select` and a `case` that
+/// is what comes before the body, and of other commands all.
+///
+/// # Panics
+///
+/// As [`and_or_as_bash`].
+#[must_use]
+pub fn head_as_bash(command: &Command, heredocs: &[HereDoc], source: &[u8]) -> Vec<u8> {
+    let mut printer = Printer::new(source, heredocs);
+    match &command.kind {
+        CommandKind::For(head) => printer.for_head("for ", head),
+        CommandKind::Select(head) => printer.for_head("select ", head),
+        CommandKind::Case(head) => printer.case_head(head),
+        _ => return command_as_bash(command, heredocs, source),
+    }
+    printer.out
+}
+
 /// What stands between two commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Joint {
@@ -617,6 +635,12 @@ impl<'a> Printer<'a> {
     }
 
     fn for_command(&mut self, keyword: &str, command: &ForCommand) {
+        self.for_head(keyword, command);
+        self.push(";");
+        self.body(&command.body);
+    }
+
+    fn for_head(&mut self, keyword: &str, command: &ForCommand) {
         self.push(keyword);
         self.text(command.variable);
         self.push(" in ");
@@ -631,8 +655,6 @@ impl<'a> Printer<'a> {
             }
             None => self.push("\"$@\""),
         }
-        self.push(";");
-        self.body(&command.body);
     }
 
     /// The body of a loop that is counted, from `do` to `done`.
@@ -646,10 +668,14 @@ impl<'a> Printer<'a> {
         self.line("done");
     }
 
-    fn case_command(&mut self, command: &CaseCommand) {
+    fn case_head(&mut self, command: &CaseCommand) {
         self.push("case ");
         self.text(command.subject.span);
         self.push(" in ");
+    }
+
+    fn case_command(&mut self, command: &CaseCommand) {
+        self.case_head(command);
         self.indentation += STEP;
         for arm in &command.arms {
             self.line("");

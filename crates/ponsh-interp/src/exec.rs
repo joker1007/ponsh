@@ -15,7 +15,7 @@ use ponsh_pattern::Pattern;
 use ponsh_syntax::ast::{
     AndOr, AndOrList, Arg, AssignValue, Assignment, CaseTerminator, Command, CommandKind, Coproc,
     ForCommand, ListItem, Pipe, Pipeline, ProcessDirection, Redirect, RedirectFd, RedirectOp,
-    RedirectTarget, SimpleCommand, TimeFormat, WordPartKind,
+    RedirectTarget, SimpleCommand, TimeFormat, Word, WordPartKind,
 };
 use ponsh_syntax::{ParseOptions, Script};
 use ponsh_sys::{Fd, Fork, Strings, Who};
@@ -24,7 +24,7 @@ use crate::builtins;
 use crate::capture::Started;
 use crate::jobs::{Ground, Launch};
 use crate::redirect::FIRST_PRIVATE_FD;
-use crate::shell::{Chunk, Exec, Flow, Function, Position, Ran, Shell, TrapStatus};
+use crate::shell::{Chunk, Exec, Flow, Function, Interrupted, Position, Ran, Shell, TrapStatus};
 use crate::util::{Bytes, c_string, describe, lossy, parse_int};
 use crate::vars::{Hidden, Value};
 
@@ -346,41 +346,47 @@ impl Shell {
         }
     }
 
-    /// Runs the command of a trap that comes in front of or after `interrupted`, which
-    /// `BASH_COMMAND` is meanwhile, and in which `exit` gives the status `found`. The status is
+    /// Runs `command`, that of the trap `name`, in front of or after `interrupted`, which
+    /// `BASH_COMMAND` is meanwhile. An `exit` in it gives the status `found`. The status is
     /// afterwards what it was before.
-    fn run_trap_command(&mut self, command: &[u8], interrupted: Bytes, found: TrapStatus) -> Exec {
+    fn run_trap_command(
+        &mut self,
+        name: &'static str,
+        command: &[u8],
+        interrupted: Interrupted,
+        found: TrapStatus,
+    ) -> Exec {
         let status = self.status;
         let lines_before = self.line_number() - 1;
-        self.trap_command = Some(interrupted);
-        self.trap_running = true;
+        let outer = self.trap_command.replace(interrupted);
+        self.running_traps.push(name);
         let around = std::mem::replace(&mut self.trap_status, found);
         let result = self.run_any_lines(command, Extent::Nested, lines_before);
         self.trap_status = around;
         let result = result.map(|_| ());
-        self.trap_running = false;
-        self.trap_command = None;
+        self.running_traps.pop();
+        self.trap_command = outer;
         if result.is_ok() {
             self.status = status;
         }
         result
     }
 
-    /// Runs the trap of the condition `name`, if one is set and no trap is running.
-    pub(crate) fn run_trap(&mut self, name: &str) -> Exec {
-        if self.trap_running {
+    /// Runs the trap of the condition `name`, if one is set and it is not running, for
+    /// `interrupted`.
+    fn run_trap(&mut self, name: &'static str, interrupted: Interrupted) -> Exec {
+        if self.running_traps.contains(&name) {
             return Ok(());
         }
         match self.traps.get(name).cloned() {
             Some(command) => {
-                let interrupted = self.current_command();
                 // As in bash, `exit` in the trap `DEBUG` gives the status of that trap.
                 let found = if name == "DEBUG" {
                     TrapStatus::None
                 } else {
                     TrapStatus::Passing(self.status)
                 };
-                self.run_trap_command(&command, interrupted, found)
+                self.run_trap_command(name, &command, interrupted, found)
             }
             None => Ok(()),
         }
@@ -393,10 +399,15 @@ impl Shell {
         let Some(command) = self.traps.get("RETURN").cloned() else {
             return result;
         };
-        if self.trap_running {
+        // As in bash, a function that the trap `DEBUG` calls does not run this one.
+        if self
+            .running_traps
+            .iter()
+            .any(|name| matches!(*name, "RETURN" | "DEBUG"))
+        {
             return result;
         }
-        let interrupted = self.current_command();
+        let interrupted = self.interrupted(None);
         let status = self.status;
         match result {
             Ok(_) => {
@@ -408,7 +419,7 @@ impl Shell {
             Err(_) => return result,
         }
         let found = TrapStatus::Passing(self.status);
-        self.run_trap_command(&command, interrupted, found)?;
+        self.run_trap_command("RETURN", &command, interrupted, found)?;
         self.status = status;
         result
     }
@@ -428,7 +439,10 @@ impl Shell {
             };
             let status = self.status;
             let around = std::mem::replace(&mut self.trap_status, TrapStatus::Passing(status));
+            let outer = self.trap_command.clone();
+            self.trap_command = Some(self.interrupted(None));
             let result = self.run_text(&command);
+            self.trap_command = outer;
             self.trap_status = around;
             result?;
             self.status = status;
@@ -487,6 +501,7 @@ impl Shell {
         }
         self.traps_armed = false;
         self.debug_armed = self.traps.contains_key("DEBUG");
+        self.debug_ran = false;
     }
 
     /// Ends a subshell with the status of what it ran.
@@ -511,10 +526,17 @@ impl Shell {
     }
 
     fn run_background(&mut self, chunk: &Chunk, list: &AndOrList) -> Exec {
+        if self.debug_armed && list.rest.is_empty() {
+            self.debug_parts(chunk, parts(&list.first))?;
+        }
         let mut launch = self.launch(Ground::Back);
         match self.fork_in(&mut launch)? {
             Fork::Child => {
                 self.enter_subshell();
+                self.debug_ran = self.debug_armed
+                    && list.rest.is_empty()
+                    && (!list.first.rest.is_empty()
+                        || matches!(list.first.first.kind, CommandKind::Simple(_)));
                 // A background command does not take the input of the script or the terminal
                 // away from the shell. One that was given input for the commands around it
                 // may read that, and job control stops what reads the terminal.
@@ -653,7 +675,7 @@ impl Shell {
         if pipeline.rest.is_empty() && (from_alias || passes_status_on(first)) {
             return Ok(());
         }
-        self.heed_failure(trap)
+        self.heed_failure(chunk, trap)
     }
 
     /// Whether there is an `ERR` trap for the command that starts now.
@@ -668,10 +690,10 @@ impl Shell {
     /// Does what a command calls for that has failed, unless its status is tested: runs the
     /// `ERR` trap, and ends the shell under `set -e`. A trap that the command itself has set
     /// is for the commands after it.
-    fn heed_failure(&mut self, trap: ErrTrap) -> Exec {
+    fn heed_failure(&mut self, chunk: &Chunk, trap: ErrTrap) -> Exec {
         if self.status != 0 && self.no_errexit == 0 {
             if trap == ErrTrap::Set {
-                self.run_trap("ERR")?;
+                self.run_trap("ERR", self.interrupted(Some(chunk)))?;
             }
             if self.options.errexit {
                 return Err(Flow::Exit);
@@ -680,14 +702,20 @@ impl Shell {
         Ok(())
     }
 
+    /// Whether the last command of a pipeline runs in the shell itself: with `lastpipe` and no
+    /// job control.
+    fn keeps_last_pipe(&self) -> bool {
+        self.shopts.lastpipe && !self.options.monitor
+    }
+
     fn run_pipes(&mut self, chunk: &Chunk, pipeline: &Pipeline) -> Exec {
-        let commands = std::iter::once(&pipeline.first)
-            .chain(pipeline.rest.iter().map(|(_, command)| command));
+        if self.debug_armed {
+            self.debug_pipeline(chunk, pipeline)?;
+        }
+        let in_shell = self.keeps_last_pipe();
         let mut launch = self.launch(Ground::Fore);
         let mut input: Option<Fd> = None;
-        // With lastpipe and no job control, the last command runs in the shell itself.
-        let in_shell = self.shopts.lastpipe && !self.options.monitor;
-        for (index, command) in commands.enumerate() {
+        for (index, command) in parts(pipeline).enumerate() {
             if in_shell && index == pipeline.rest.len() {
                 let result = self.run_last_pipe(chunk, command, input);
                 let mut statuses = self.wait_launch(launch, || pipeline_text(chunk, pipeline))?;
@@ -761,7 +789,9 @@ impl Shell {
                         ponsh_sys::close(write);
                     }
                     self.enter_subshell();
-                    self.replace_next = matches!(command.kind, CommandKind::Simple(_));
+                    let simple = matches!(command.kind, CommandKind::Simple(_));
+                    self.debug_ran = self.debug_armed && simple;
+                    self.replace_next = simple;
                     let result = self.run_as_process(chunk, command, source);
                     self.leave_subshell(result)
                 }
@@ -1003,7 +1033,7 @@ impl Shell {
                 self.restore(saved);
                 // No command in it has run that could have failed.
                 return if passes_status_on(&command.kind) {
-                    self.heed_failure(self.err_trap())
+                    self.heed_failure(chunk, self.err_trap())
                 } else {
                     Ok(())
                 };
@@ -1106,47 +1136,51 @@ impl Shell {
                 }
                 result
             }
-            CommandKind::For(command) => {
-                let values = match &command.words {
+            CommandKind::For(head) => {
+                self.locate(command);
+                let values = match &head.words {
                     Some(words) => self.expand_args(chunk, words)?,
                     None => self.positional.clone(),
                 };
-                let variable = chunk.word(command.variable);
+                let variable = chunk.word(head.variable);
                 let mut values = values.into_iter();
                 self.run_loop(|shell| {
                     let Some(value) = values.next() else {
                         return Ok(false);
                     };
+                    if shell.is_watched() {
+                        shell.announce(chunk, command)?;
+                    }
                     shell.assign(variable, None, value, false)?;
-                    shell.run_list(chunk, &command.body)?;
+                    shell.run_list(chunk, &head.body)?;
                     Ok(true)
                 })
             }
-            CommandKind::ArithFor(command) => {
+            CommandKind::ArithFor(head) => {
                 // An error in one of the expressions ends the loop, which has failed then.
-                if self.try_expand_arith(chunk, &command.init)?.is_none() {
+                if self.eval_loop_part(chunk, command, &head.init)?.is_none() {
                     return Ok(());
                 }
                 let mut first = true;
                 let mut failed = false;
                 let result = self.run_loop(|shell| {
                     let status = shell.status;
-                    if !first && shell.try_expand_arith(chunk, &command.update)?.is_none() {
+                    if !first
+                        && shell
+                            .eval_loop_part(chunk, command, &head.update)?
+                            .is_none()
+                    {
                         failed = true;
                         return Ok(false);
                     }
                     first = false;
-                    let wanted = if command.condition.parts.is_empty() {
-                        Some(1)
-                    } else {
-                        shell.try_expand_arith(chunk, &command.condition)?
-                    };
+                    let wanted = shell.eval_loop_part(chunk, command, &head.condition)?;
                     failed = wanted.is_none();
                     shell.status = status;
                     if wanted.unwrap_or(0) == 0 {
                         return Ok(false);
                     }
-                    shell.run_list(chunk, &command.body)?;
+                    shell.run_list(chunk, &head.body)?;
                     Ok(true)
                 });
                 if failed && result.is_ok() {
@@ -1154,14 +1188,18 @@ impl Shell {
                 }
                 result
             }
-            CommandKind::Case(command) => {
-                let subject = self.expand_string(chunk, &command.subject)?;
+            CommandKind::Case(head) => {
+                self.locate(command);
+                if self.is_watched() {
+                    self.announce(chunk, command)?;
+                }
+                let subject = self.expand_string(chunk, &head.subject)?;
                 let mut options = self.match_options();
                 options.ignore_case = self.shopts.nocasematch;
                 // The commands see the status from before; without any it is 0.
                 let mut status = 0;
                 let mut fall_through = false;
-                for arm in &command.arms {
+                for arm in &head.arms {
                     let mut matched = fall_through;
                     for pattern in &arm.patterns {
                         if matched {
@@ -1186,11 +1224,17 @@ impl Shell {
             }
             CommandKind::Cond(expression) => {
                 self.locate(command);
+                if self.is_watched() {
+                    self.announce(chunk, command)?;
+                }
                 self.status = self.eval_cond(chunk, expression)?.status();
                 Ok(())
             }
             CommandKind::Arith(expression) => {
                 self.locate(command);
+                if self.is_watched() {
+                    self.announce(chunk, command)?;
+                }
                 let value = self.try_expand_arith(chunk, expression)?;
                 self.status = i32::from(value.unwrap_or(0) == 0);
                 Ok(())
@@ -1218,7 +1262,13 @@ impl Shell {
                 self.status = 0;
                 Ok(())
             }
-            CommandKind::Select(select) => self.run_select(chunk, select),
+            CommandKind::Select(select) => {
+                self.locate(command);
+                if self.is_watched() {
+                    self.announce(chunk, command)?;
+                }
+                self.run_select(chunk, select)
+            }
             CommandKind::Coproc(coprocess) => self.run_coproc(chunk, command, coprocess),
         }
     }
@@ -1348,12 +1398,82 @@ impl Shell {
         }
     }
 
+    /// Whether something follows what the shell does: only then does a compound command, or
+    /// a round of a loop, say that it starts.
+    fn is_watched(&self) -> bool {
+        self.debug_armed
+    }
+
+    /// Runs the `DEBUG` trap in front of `command`, or of a round of it.
+    #[cold]
+    fn announce(&mut self, chunk: &Chunk, command: &Command) -> Exec {
+        self.locate(command);
+        self.run_trap("DEBUG", self.interrupted(Some(chunk)))
+    }
+
+    /// Evaluates `part`, one of the three expressions of `command`, a `for (( ))`. One that is
+    /// left out is true.
+    fn eval_loop_part(
+        &mut self,
+        chunk: &Chunk,
+        command: &Command,
+        part: &Word,
+    ) -> Exec<Option<i64>> {
+        self.locate(command);
+        if self.is_watched() {
+            self.announce_loop_part(chunk, part)?;
+        }
+        if part.parts.is_empty() {
+            return Ok(Some(1));
+        }
+        self.try_expand_arith(chunk, part)
+    }
+
+    /// Runs the `DEBUG` trap in front of `part`, an expression of a `for (( ))`.
+    #[cold]
+    fn announce_loop_part(&mut self, chunk: &Chunk, part: &Word) -> Exec {
+        let shown = match part.span.bytes(&chunk.source).trim_ascii_start() {
+            b"" => b"1",
+            shown => shown,
+        };
+        let interrupted = match &self.trap_command {
+            Some(outer) => outer.clone(),
+            None => Interrupted::Text([b"((", shown, b"))"].concat()),
+        };
+        self.run_trap("DEBUG", interrupted)
+    }
+
+    /// Runs the `DEBUG` trap for the commands of `pipeline` that processes are made for, if it
+    /// has not run for them.
+    #[cold]
+    fn debug_pipeline(&mut self, chunk: &Chunk, pipeline: &Pipeline) -> Exec {
+        if std::mem::take(&mut self.debug_ran) {
+            return Ok(());
+        }
+        // The last command runs the trap by itself if it runs in this shell.
+        let made = pipeline.rest.len() + usize::from(!self.keeps_last_pipe());
+        self.debug_parts(chunk, parts(pipeline).take(made))
+    }
+
+    /// Runs the `DEBUG` trap for those of `commands`, the parts of a pipeline or a command in
+    /// the background, that are simple ones. As in bash it runs in this shell, not in the
+    /// processes that are made for them; here it runs before any of these is made.
+    #[cold]
+    fn debug_parts<'a>(
+        &mut self,
+        chunk: &Chunk,
+        commands: impl Iterator<Item = &'a Command>,
+    ) -> Exec {
+        for command in commands {
+            if matches!(command.kind, CommandKind::Simple(_)) {
+                self.announce(chunk, command)?;
+            }
+        }
+        Ok(())
+    }
+
     fn run_simple(&mut self, chunk: &Chunk, command: &Command, simple: &SimpleCommand) -> Exec {
         self.locate(command);
-        if self.debug_armed {
-            self.run_trap("DEBUG")?;
-        }
-        self.substitution_status = None;
         // Only this command may take the place of the process, not one that it runs.
         let spawn = if std::mem::take(&mut self.replace_next) {
             Spawn::Replace
@@ -1377,6 +1497,10 @@ impl Shell {
             };
             return result.map(|_| ());
         }
+        if self.debug_armed && !std::mem::take(&mut self.debug_ran) {
+            self.announce(chunk, command)?;
+        }
+        self.substitution_status = None;
         let result = self.run_simple_inner(chunk, command, simple, spawn);
         self.ran = Ran::Command;
         result
@@ -1862,7 +1986,7 @@ impl Shell {
         let loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         self.call_lines.push(self.line_number());
         let hidden = self.hide_traps();
-        let debug = self.debug_armed.then(|| self.current_command());
+        let debug = self.debug_armed.then(|| self.interrupted(None));
         let position = self.position.replace(Position {
             source: Rc::clone(&function.chunk.source),
             offset: function.body.span.start,
@@ -1875,8 +1999,8 @@ impl Shell {
         self.call_stack.push(Rc::clone(function));
         // The trap runs for the call and once more in the function.
         let entered = match (debug, self.traps.get("DEBUG").cloned()) {
-            (Some(call), Some(trap)) if !self.trap_running => {
-                self.run_trap_command(&trap, call, TrapStatus::None)
+            (Some(call), Some(trap)) if !self.running_traps.contains(&"DEBUG") => {
+                self.run_trap_command("DEBUG", &trap, call, TrapStatus::None)
             }
             _ => Ok(()),
         };
@@ -2223,6 +2347,11 @@ fn passes_status_on(command: &CommandKind) -> bool {
             | CommandKind::Case(_)
             | CommandKind::Select(_)
     )
+}
+
+/// The commands of `pipeline`.
+fn parts(pipeline: &Pipeline) -> impl Iterator<Item = &Command> {
+    std::iter::once(&pipeline.first).chain(pipeline.rest.iter().map(|(_, command)| command))
 }
 
 /// Whether `pipeline` is one simple command and nothing else, so that a subshell made to
