@@ -337,11 +337,20 @@ fn listed_at(word: &[u8], length: usize) -> Option<Result<usize, ()>> {
 }
 
 /// Makes `list`, in the order of `dirs`, the current directory and the stack. Returns
-/// false after a report if the first of them cannot be entered.
-fn enter_listed(shell: &mut Shell, mut list: Vec<Bytes>) -> bool {
+/// false after a report, made in the name of `builtin`, if the first of them cannot be
+/// entered.
+fn enter_listed(shell: &mut Shell, builtin: &str, mut list: Vec<Bytes>) -> bool {
     let first = list.remove(0);
-    if first != current_dir(shell) && !change_dir(shell, &first, false) {
-        return false;
+    if first != current_dir(shell) {
+        if first.is_empty() {
+            shell.report(format_args!(
+                "{builtin}: the name of the directory is empty"
+            ));
+            return false;
+        }
+        if !change_dir(shell, &first, false) {
+            return false;
+        }
     }
     list.reverse();
     shell.dir_stack = list;
@@ -392,10 +401,7 @@ pub(super) fn pushd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         list.remove(0);
         list.reverse();
         shell.dir_stack = list;
-    } else if list[0].is_empty() {
-        shell.report(format_args!("pushd: the name of the directory is empty"));
-        return Ok(1);
-    } else if !enter_listed(shell, list) {
+    } else if !enter_listed(shell, "pushd", list) {
         return Ok(1);
     }
     Ok(show_stack(shell))
@@ -431,7 +437,7 @@ pub(super) fn popd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         }
     };
     list.remove(at);
-    if !enter_listed(shell, list) {
+    if !enter_listed(shell, "popd", list) {
         return Ok(1);
     }
     Ok(show_stack(shell))

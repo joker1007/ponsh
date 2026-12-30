@@ -82,3 +82,24 @@ pushd > /dev/null; echo "$? $PWD"
 0
 1 /tmp
 ## END
+
+#### popd does not go to an empty name
+cd /tmp
+pushd -n '' > /dev/null
+popd; echo "$? $PWD"
+popd +0; echo "$? $PWD"
+dirs -p
+## STDOUT:
+1 /tmp
+1 /tmp
+/tmp
+
+## END
+
+#### pushd +0 stays also if PWD is empty
+cd /tmp
+PWD=
+pushd +0 > /dev/null; echo $?
+## STDOUT:
+0
+## END
