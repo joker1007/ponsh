@@ -472,10 +472,7 @@ fn the_interrupt_key_leaves_a_select() {
 #[test]
 fn the_interrupt_key_ends_what_the_shell_itself_waits_for() {
     let home = home();
-    let made = Command::new("mkfifo")
-        .arg(home.path().join("pipe"))
-        .status();
-    assert!(made.expect("mkfifo runs").success());
+    unopened_pipe(home.path());
     let mut terminal = Terminal::start(home.path());
     for waiting in [
         ": < pipe",
@@ -501,6 +498,73 @@ fn the_interrupt_key_ends_what_the_shell_itself_waits_for() {
         }
     }
     assert!(!String::from_utf8_lossy(terminal.session.output()).contains("\r\nnot reached"));
+}
+
+/// Makes a pipe with the name `pipe` in `home`, which nobody opens the other end of.
+fn unopened_pipe(home: &Path) {
+    let made = Command::new("mkfifo").arg(home.join("pipe")).status();
+    assert!(made.expect("mkfifo runs").success());
+}
+
+#[test]
+fn the_interrupt_key_ends_a_wait_of_the_functions_the_shell_calls() {
+    let home = home();
+    unopened_pipe(home.path());
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("stuck() { printf '<%s>' up; : < ~/pipe; echo not reached; }\r");
+    terminal.expect(PROMPT);
+    let interrupt = |terminal: &mut Terminal| {
+        terminal.expect("<up>");
+        std::thread::sleep(Duration::from_millis(50));
+        terminal.send(CTRL_C);
+    };
+    // A widget: the line that is edited stays.
+    terminal.send("zle -N stuck; bindkey '^Xw' stuck\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo ab\x18w");
+    interrupt(&mut terminal);
+    terminal.run("c", "abc");
+    // A completion: only that is given up.
+    terminal.send("complete -F stuck tool; tool() { echo \"got $1\"; }\r");
+    terminal.expect(PROMPT);
+    terminal.send("tool x\t");
+    interrupt(&mut terminal);
+    terminal.run("y", "got xy");
+    // What runs before the prompt.
+    terminal.send("hook add precmd stuck\r");
+    interrupt(&mut terminal);
+    terminal.expect(PROMPT);
+    terminal.send("hook remove precmd stuck; echo alive\r");
+    terminal.expect("\r\nalive\r\n");
+    terminal.expect(PROMPT);
+    let output = String::from_utf8_lossy(terminal.session.output()).into_owned();
+    assert!(!output.contains("not reached\r\n"), "{output:?}");
+}
+
+#[test]
+fn the_interrupt_key_ends_a_wait_of_a_startup_file_and_of_a_command_string() {
+    let home = home();
+    unopened_pipe(home.path());
+    let stuck = "printf '<%s>' up; : < ~/pipe; echo not reached";
+    let mut terminal = Terminal::start_script(
+        home.path(),
+        &format!("ponsh --norc -i -c \"{stuck}\"; echo status:$?"),
+    );
+    terminal.expect("<up>");
+    std::thread::sleep(Duration::from_millis(50));
+    terminal.send(CTRL_C);
+    terminal.expect("status:130\r\n");
+    std::fs::write(home.path().join(".ponshrc"), stuck).expect("the scratch directory is ours");
+    let mut terminal = Terminal::spawn(home.path(), &[], {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ponsh"));
+        command.arg("-i");
+        command
+    });
+    terminal.expect("<up>");
+    std::thread::sleep(Duration::from_millis(50));
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    terminal.run("echo alive", "alive");
 }
 
 #[test]

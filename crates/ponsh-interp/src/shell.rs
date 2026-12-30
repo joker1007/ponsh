@@ -418,8 +418,8 @@ pub struct Shell {
     pub(crate) traps_armed: bool,
     /// Whether signals that would end the shell are caught, for the `EXIT` trap to run first.
     pub(crate) ending_armed: bool,
-    /// Whether this is an interactive shell that runs a command line, which the interrupt key
-    /// ends.
+    /// Whether this is an interactive shell that runs commands, which the interrupt key ends.
+    /// [`Shell::interruptible`] says so.
     pub(crate) line_runs: bool,
     /// Where `getopts` stopped: the value of `OPTIND` and the offset in that word.
     pub(crate) getopts_state: (usize, usize),

@@ -164,7 +164,8 @@ impl Shell {
     ///
     /// How far an error reaches that abandons a command line is a matter of `extent`.
     pub(crate) fn run_lines(&mut self, source: &[u8], extent: Extent) -> Exec {
-        self.run_any_lines(source, extent, 0).map(|_| ())
+        self.interruptible(|shell| shell.run_any_lines(source, extent, 0))
+            .map(|_| ())
     }
 
     /// Does what [`Shell::run_lines`] does, and returns whether there was anything to run.
