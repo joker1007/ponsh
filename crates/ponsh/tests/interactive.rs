@@ -1613,6 +1613,69 @@ fn the_interrupt_key_ends_all_that_a_shell_for_one_command_runs() {
 }
 
 #[test]
+fn an_interrupt_that_comes_while_a_program_is_started_ends_the_program() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    // The signal is there before the program has the terminal, as when the key is hit at
+    // that moment: only the shell gets it.
+    for slow in [
+        "sleep 30 $(kill -INT $$)",
+        // This one is started by a copy of the shell, which looks into the redirection.
+        "sleep 30 $(kill -INT $$) > $(echo /dev/null)",
+    ] {
+        terminal.send(&format!("{slow}; echo not reached\r"));
+        terminal.expect(PROMPT);
+        // It ends one line, and is not kept for the next.
+        terminal.run("echo status:$?", "status:130");
+    }
+    // Programs that share the group of the shell are no exception.
+    for slow in [
+        "echo $(kill -INT $$) $(sleep 30)",
+        "set +m; sleep 30 $(kill -INT $$)",
+    ] {
+        terminal.send(&format!("{slow}; echo not reached\r"));
+        terminal.expect(PROMPT);
+        terminal.run("echo status:$?", "status:130");
+    }
+    terminal.send("set -m\r");
+    terminal.expect(PROMPT);
+    // One that is trapped is for the trap, once the program has ended.
+    terminal.send("trap 'echo trapped' INT\r");
+    terminal.expect(PROMPT);
+    terminal.run(
+        "sleep 0.1 $(kill -INT $$); echo status:$?",
+        "trapped\r\nstatus:0",
+    );
+    assert!(!String::from_utf8_lossy(terminal.session.output()).contains("\nnot reached"));
+}
+
+#[test]
+fn an_interrupt_between_two_lines_does_not_reach_what_the_shell_runs_next() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    // What comes right before a prompt sets it apart from the line that defines it.
+    let prompt = "\x1b[?2004h\r[branch]> ";
+    // The first of these prompts interrupts the shell while it is made.
+    terminal.send(
+        "p() { [ -e seen ] || { : > seen; kill -INT $$; }; (echo branch); }; \
+         trap '(echo bye > bye)' EXIT; PS1='[$(p)]> '\r",
+    );
+    terminal.expect(prompt);
+    terminal.send("\r");
+    terminal.expect(prompt);
+    // Nor what is run at the end, with nothing but a signal since the last line.
+    terminal.send("rm seen\r");
+    terminal.expect(prompt);
+    terminal.send(CTRL_D);
+    terminal.expect("exit");
+    let begun = std::time::Instant::now();
+    while !home.path().join("bye").exists() {
+        assert!(begun.elapsed() < TIMEOUT, "the trap did not run");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn a_missing_parameter_ends_the_shell_under_errexit() {
     let home = home();
     let script = "ponsh --norc -ic 'set -e; echo ${missing?not there} || true\necho unreached'; echo \"status:$?\"";

@@ -481,6 +481,11 @@ impl Shell {
         };
         let pid = ponsh_sys::spawn(path, args, environment, &setup)?;
         launch.started(pid);
+        // A program in a group of its own gets the interrupt handed on with the terminal.
+        // One that shares the group of the shell missed what came before it was there.
+        if !launch.grouped && self.is_interrupted() {
+            let _ = ponsh_sys::kill(pid, ponsh_sys::SIGINT);
+        }
         Ok(pid)
     }
 
@@ -491,8 +496,21 @@ impl Shell {
         }
         // While the shell still counts as interactive: that is what holds signals back.
         self.release_signals(group);
+        // One that came before that was only taken note of, and is meant for this process
+        // too.
+        if self.is_interrupted() {
+            let _ = ponsh_sys::kill(ponsh_sys::pid(), ponsh_sys::SIGINT);
+        }
         self.interactive = false;
         self.terminal = None;
+    }
+
+    /// Whether the interrupt key was hit and has not ended the command line yet. Never if
+    /// there is a trap for it, which then runs in place of that.
+    fn is_interrupted(&self) -> bool {
+        self.interactive
+            && ponsh_sys::is_pending(ponsh_sys::SIGINT)
+            && !self.traps.contains_key("INT")
     }
 
     /// Gives the signals an interactive shell holds back their usual meaning, for a
@@ -676,6 +694,11 @@ impl Shell {
         let terminal = self.terminal.filter(|_| job.group.is_some());
         if let (Some(terminal), Some(group)) = (terminal, job.group) {
             let _ = ponsh_sys::set_foreground_group(terminal, group);
+            // From here on the interrupt key reaches the job. Hit before, while the job
+            // was started, it reached the shell alone, and the job would run on.
+            if self.is_interrupted() {
+                let _ = ponsh_sys::kill(-group, ponsh_sys::SIGINT);
+            }
         }
         let grouped = job.group.is_some();
         for process in &mut job.processes {
@@ -726,6 +749,11 @@ impl Shell {
                 }
                 // The interrupt key ends the whole command line, not the one program.
                 if self.interactive && signal == ponsh_sys::SIGINT {
+                    // The shell may have got the signal as well, which must not end the
+                    // next line too.
+                    if self.is_interrupted() {
+                        ponsh_sys::forget_pending(signal);
+                    }
                     self.status = 128 + signal;
                     return Err(Flow::Interrupt);
                 }

@@ -1266,6 +1266,16 @@ pub fn is_pending(signal: i32) -> bool {
         .is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
+/// Forgets that the caught signal `signal` has arrived.
+pub fn forget_pending(signal: i32) {
+    let flag = usize::try_from(signal)
+        .ok()
+        .and_then(|index| PENDING.get(index));
+    if let Some(flag) = flag {
+        flag.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Whether `signal` does what the system has it do by default: it is neither caught nor
 /// ignored.
 #[must_use]
