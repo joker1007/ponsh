@@ -193,3 +193,55 @@ printf '%s\n' 'f() {' '  . ./show' '}' 'f' '. ./show' > main.sh
 2 NULL
 1
 ## END
+
+#### a list cannot be assigned to an element
+a=(1 2)
+a[1]=(x); echo not reached
+echo $?
+a[1]+=(x); echo not reached
+echo $?
+declare a[1]=(x); echo not reached
+echo $?
+declare -A m
+m[k]=(x); echo not reached
+echo $?
+eval 'a[1]=(x)'; echo $?
+echo "${a[@]}"
+## STDOUT:
+1
+1
+1
+1
+1
+1 2
+## END
+
+#### a subscript below the start ends the line
+a[-1]=y; echo not reached
+echo $?
+a=(5 6)
+a=(1 [-7]=x 3); echo not reached
+echo $? "${a[@]}"
+declare b=([-1]=x); echo not reached
+echo $?
+## STDOUT:
+1
+1 1
+1
+## END
+
+#### a list for an associative array with a word that has no key
+declare -A m
+m=([a]=1 b); echo not reached
+echo $?; declare -p m
+declare -A n=([a]=1 b); echo not reached
+echo $?; declare -p n
+m=([]=1); echo not reached
+echo $?
+## STDOUT:
+1
+declare -A m=([a]="1" )
+1
+declare -A n=([a]="1" )
+1
+## END

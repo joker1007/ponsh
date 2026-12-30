@@ -188,8 +188,33 @@ pub(crate) fn quote_traced(text: &[u8]) -> Bytes {
     }
 }
 
+/// Whether `text` has a control character or a byte that is not part of a character.
+pub(crate) fn has_unprintable(text: &[u8]) -> bool {
+    text.iter().any(u8::is_ascii_control) || std::str::from_utf8(text).is_err()
+}
+
+/// Quotes `text` as `$'...'`, also the bytes in it that are not part of a character.
+pub(crate) fn quote_bytes(text: &[u8]) -> Bytes {
+    let mut out = b"$'".to_vec();
+    for chunk in text.utf8_chunks() {
+        push_ansi_c(&mut out, chunk.valid().as_bytes());
+        for byte in chunk.invalid() {
+            out.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
 fn quote_ansi_c(text: &[u8]) -> Bytes {
     let mut out = b"$'".to_vec();
+    push_ansi_c(&mut out, text);
+    out.push(b'\'');
+    out
+}
+
+/// Writes `text` as it stands inside `$'...'`.
+fn push_ansi_c(out: &mut Bytes, text: &[u8]) {
     for &byte in text {
         match byte {
             0x07 => out.extend_from_slice(b"\\a"),
@@ -207,8 +232,6 @@ fn quote_ansi_c(text: &[u8]) -> Bytes {
             byte => out.push(byte),
         }
     }
-    out.push(b'\'');
-    out
 }
 
 /// Quotes `text` the way `printf %q` does: a backslash before each special character. It reads

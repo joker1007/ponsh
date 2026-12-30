@@ -31,9 +31,31 @@ pub(crate) struct Var {
     pub(crate) nameref: bool,
     pub(crate) lower: bool,
     pub(crate) upper: bool,
+    /// Declared as an associative array and not given a value since. `declare -p` tells it
+    /// from one that was assigned an empty list.
+    pub(crate) bare: bool,
 }
 
 impl Var {
+    /// The letters of the attributes, in the order in which bash shows them.
+    pub(crate) fn letters(&self) -> Bytes {
+        let letters = [
+            (matches!(self.value, Some(Value::Indexed(_))), b'a'),
+            (matches!(self.value, Some(Value::Assoc(_))), b'A'),
+            (self.integer, b'i'),
+            (self.nameref, b'n'),
+            (self.readonly, b'r'),
+            (self.exported, b'x'),
+            (self.lower, b'l'),
+            (self.upper, b'u'),
+        ];
+        letters
+            .iter()
+            .filter(|(set, _)| *set)
+            .map(|&(_, letter)| letter)
+            .collect()
+    }
+
     /// The value as a string: an array stands for its element zero.
     pub(crate) fn scalar(&self) -> Option<&[u8]> {
         match self.value.as_ref()? {

@@ -108,22 +108,11 @@ message: let
 
 # ==== What is to be fixed. The numbers are those of the issues on GitHub. ====
 
-# #21
-# Text with control characters: `declare -p` does not quote it with $'...'.
-stdout: $( ... declare -p x
-stdout: \tb' ... declare -p x
-stdout: \tb' ... declare -p a
-
 # #24
 # `read` into a readonly variable gives up the line, and `getopts` writes to it.
 readonly x ... read
 readonly x ... getopts
 readonly x ... declare
-
-# #21
-# What a subscript below the start leaves as the status, and what still runs after it, differ in
-# a loop and after `!`.
-a[-1]=
 
 # #24
 # A `local` of the name of a readonly variable hides it.

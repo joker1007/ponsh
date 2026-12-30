@@ -1236,20 +1236,6 @@ impl Shell {
             let array = self.computed(&name).is_some_and(Computed::is_array);
             return if array { b"a".to_vec() } else { Bytes::new() };
         };
-        let flags = [
-            (matches!(var.value, Some(Value::Indexed(_))), b'a'),
-            (matches!(var.value, Some(Value::Assoc(_))), b'A'),
-            (var.integer, b'i'),
-            (var.lower, b'l'),
-            (var.nameref, b'n'),
-            (var.readonly, b'r'),
-            (var.upper, b'u'),
-            (var.exported, b'x'),
-        ];
-        flags
-            .iter()
-            .filter(|(set, _)| *set)
-            .map(|&(_, flag)| flag)
-            .collect()
+        var.letters()
     }
 }

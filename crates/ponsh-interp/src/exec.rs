@@ -1156,6 +1156,17 @@ impl Shell {
                     Fork::Child => {
                         self.enter_subshell();
                         let result = self.run_list(chunk, list);
+                        // As in bash, the `!` of a subshell that is nothing else also turns
+                        // around an error that gives up the line.
+                        if result == Err(Flow::Abort)
+                            && !self.options.errexit
+                            && self.status != 0
+                            && let [item] = list.as_slice()
+                            && item.list.rest.is_empty()
+                            && item.list.first.negated
+                        {
+                            self.status = 0;
+                        }
                         self.leave_subshell(result)
                     }
                     Fork::Parent(_) => {
@@ -1412,7 +1423,12 @@ impl Shell {
                 value,
                 assign.append,
             ),
-            Rhs::Array(items) => self.assign_array(assign.name, items, assign.append),
+            Rhs::Array(items) => self.assign_array(
+                assign.name,
+                assign.subscript.as_deref(),
+                items,
+                assign.append,
+            ),
         }
     }
 
@@ -1429,6 +1445,15 @@ impl Shell {
                     return Err(flow);
                 }
             };
+            if let Some(subscript) = &assign.subscript {
+                // The command runs without it.
+                self.report(format_args!(
+                    "`{}[{}]': not a valid identifier",
+                    assign.name,
+                    lossy(subscript)
+                ));
+                continue;
+            }
             // Through a name reference, it is the variable that this stands for.
             let name = self.resolve(assign.name).into_owned();
             let outer = self.vars.get(&name).cloned();
@@ -2473,16 +2498,24 @@ impl Shell {
         }
     }
 
-    /// Replaces the array `name` with `items`, or appends them.
+    /// Replaces the array `name` with `items`, or appends them. An element `subscript` of it
+    /// cannot take them, which is an error. After one in an item, those before it are there.
     pub(crate) fn assign_array(
         &mut self,
         name: &str,
+        subscript: Option<&[u8]>,
         items: Vec<(Option<Bytes>, Bytes)>,
         append: bool,
     ) -> Result<(), ArithError> {
         let name = self.resolve(name).into_owned();
         if self.vars.get(&name).is_some_and(|var| var.readonly) {
             return Err(ArithError::new(format!("{name}: readonly variable")));
+        }
+        if let Some(subscript) = subscript {
+            return Err(ArithError::new(format!(
+                "{name}[{}]: cannot assign list to array member",
+                lossy(subscript)
+            )));
         }
         if let Some(computed) = self.computed(&name).filter(|found| found.is_array()) {
             return self.assign_computed_elements(computed, items);
@@ -2494,38 +2527,46 @@ impl Shell {
         if associative {
             let mut pairs = Vec::with_capacity(items.len());
             let keyed = items.iter().any(|(key, _)| key.is_some());
+            let mut wrong = None;
             let mut items = items.into_iter();
             while let Some((key, value)) = items.next() {
-                match key {
-                    Some(key) => pairs.push((key, value)),
+                let (key, value) = match key {
+                    Some(key) => (key, value),
                     // Without keys, the words are keys and values in turn.
-                    None if !keyed => {
-                        pairs.push((value, items.next().map_or_default(|(_, value)| value)));
-                    }
+                    None if !keyed => (value, items.next().map_or_default(|(_, value)| value)),
                     None => {
-                        return Err(ArithError::new(format!(
+                        wrong = Some(format!(
                             "{name}: {}: must use subscript when assigning associative array",
                             lossy(&value)
-                        )));
+                        ));
+                        break;
                     }
+                };
+                if key.is_empty() {
+                    wrong = Some(format!("[]={}: bad array subscript", lossy(&value)));
+                    break;
                 }
+                pairs.push((key, value));
             }
-            if let Some(Value::Assoc(elements)) = &mut self.vars.entry(&name).value {
+            let var = self.vars.entry(&name);
+            var.bare = false;
+            if let Some(Value::Assoc(elements)) = &mut var.value {
                 if !append {
                     elements.clear();
                 }
                 elements.extend(pairs);
             }
-            return Ok(());
+            return wrong.map_or(Ok(()), |wrong| Err(ArithError::new(wrong)));
         }
         let mut indexed = Vec::with_capacity(items.len());
-        let mut keys = Vec::with_capacity(items.len());
         for (key, value) in items {
-            keys.push(match key {
-                Some(key) => Some(arith::eval_text(&key, self)?),
+            let index = match &key {
+                Some(key) => Some(arith::eval_text(key, self)?),
                 None => None,
-            });
-            indexed.push(value);
+            };
+            // The text of a subscript is needed for the error of a negative one only.
+            let text = key.filter(|_| index.is_some_and(|index| index < 0));
+            indexed.push((index, text, value));
         }
         let var = self.vars.entry(&name);
         let mut elements = match var.value.take() {
@@ -2533,17 +2574,34 @@ impl Shell {
             Some(Value::Scalar(text)) if append => std::iter::once((0, text)).collect(),
             _ => std::collections::BTreeMap::new(),
         };
+        let mut wrong = Ok(());
         let mut next = elements
             .keys()
             .next_back()
             .map_or(0, |&top| top.saturating_add(1));
-        for (key, value) in keys.into_iter().zip(indexed) {
-            let index = key.unwrap_or(next);
+        for (index, text, value) in indexed {
+            let mut index = index.unwrap_or(next);
+            if index < 0 {
+                // It counts back from one past the last element there is by now.
+                let end = elements
+                    .keys()
+                    .next_back()
+                    .map_or(0, |top| top.saturating_add(1));
+                index = index.saturating_add(end);
+            }
+            if index < 0 {
+                wrong = Err(ArithError::new(format!(
+                    "[{}]={}: bad array subscript",
+                    lossy(&text.unwrap_or_default()),
+                    lossy(&value)
+                )));
+                break;
+            }
             elements.insert(index, value);
             next = index.saturating_add(1);
         }
         var.value = Some(Value::Indexed(elements));
-        Ok(())
+        wrong
     }
 }
 

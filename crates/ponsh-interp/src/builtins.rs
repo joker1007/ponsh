@@ -765,8 +765,12 @@ const SHOPT_OPTIONS: &[&str] = &[
     "nullglob",
 ];
 
-/// A value as `set` and `declare -p` print it inside double quotes.
+/// A value as `declare -p` prints it: inside double quotes, or as `$'...'` if something in it
+/// cannot be shown.
 pub(crate) fn double_quoted(text: &[u8]) -> Bytes {
+    if escape::has_unprintable(text) {
+        return escape::quote_bytes(text);
+    }
     let mut out = Bytes::with_capacity(text.len() + 2);
     out.push(b'"');
     for &byte in text {
@@ -777,6 +781,22 @@ pub(crate) fn double_quoted(text: &[u8]) -> Bytes {
     }
     out.push(b'"');
     out
+}
+
+/// The key of an associative array as `declare -p` prints it: quoted only if it has to be.
+fn quoted_key(key: &[u8]) -> Bytes {
+    let special = |(at, byte): (usize, &u8)| match byte {
+        b'#' => at == 0,
+        // Here it can stand for a home directory.
+        b'~' => at == 0 || matches!(key[at - 1], b':' | b'='),
+        byte => b" !\"$&'()*;<>?[\\]^`{|}".contains(byte),
+    };
+    // A lone @ would stand for all elements.
+    if key == b"@" || key.iter().enumerate().any(special) || escape::has_unprintable(key) {
+        double_quoted(key)
+    } else {
+        key.to_vec()
+    }
 }
 
 /// A value as it can be read back, quoted only if it has to be.
@@ -2265,23 +2285,7 @@ fn declare_functions(
 
 /// The line `declare -p` prints for a variable.
 pub(crate) fn declaration(name: &str, var: &Var) -> Bytes {
-    let mut flags = String::new();
-    let letters = [
-        (matches!(var.value, Some(Value::Indexed(_))), 'a'),
-        (matches!(var.value, Some(Value::Assoc(_))), 'A'),
-        (var.integer, 'i'),
-        (var.lower, 'l'),
-        (var.nameref, 'n'),
-        (var.readonly, 'r'),
-        (var.upper, 'u'),
-        (var.exported, 'x'),
-    ];
-    flags.extend(
-        letters
-            .iter()
-            .filter(|(set, _)| *set)
-            .map(|&(_, letter)| letter),
-    );
+    let mut flags = lossy(&var.letters()).into_owned();
     if flags.is_empty() {
         flags.push('-');
     }
@@ -2303,11 +2307,12 @@ pub(crate) fn declaration(name: &str, var: &Var) -> Bytes {
             }
             line.push(b')');
         }
+        Some(Value::Assoc(elements)) if var.bare && elements.is_empty() => {}
         Some(Value::Assoc(elements)) => {
             line.extend_from_slice(b"=(");
             for (key, value) in elements {
                 line.push(b'[');
-                line.extend_from_slice(&shell_quoted(key));
+                line.extend_from_slice(&quoted_key(key));
                 line.extend_from_slice(b"]=");
                 line.extend_from_slice(&double_quoted(value));
                 line.push(b' ');
@@ -2652,6 +2657,7 @@ fn declare_variable(
     }
     if set.associative && !matches!(var.value, Some(Value::Assoc(_))) {
         var.value = Some(Value::Assoc(std::collections::BTreeMap::new()));
+        var.bare = true;
     } else if set.indexed && !matches!(var.value, Some(Value::Indexed(_))) {
         let elements = match var.value.take() {
             Some(Value::Scalar(text)) => std::iter::once((0, text)).collect(),
@@ -2666,6 +2672,7 @@ fn declare_variable(
     var.exported = (var.exported || set.exported) && !clear.exported;
     let nameref = var.nameref;
     shell.vars.exports_changed();
+    let list = matches!(operand.value, Some(Rhs::Array(_)));
     let mut assigns = true;
     let assigned = match operand.value.take() {
         None => Ok(()),
@@ -2677,10 +2684,14 @@ fn declare_variable(
         Some(Rhs::Scalar(value)) => {
             shell.try_assign(name, operand.subscript.as_deref(), value, operand.append)
         }
-        Some(Rhs::Array(items)) => shell.assign_array(name, items, operand.append),
+        Some(Rhs::Array(items)) => {
+            let subscript = operand.subscript.as_deref();
+            shell.assign_array(name, subscript, items, operand.append)
+        }
     };
     if let Err(error) = assigned {
-        if error.is_unset() {
+        // One in a list ends the line, as without the builtin.
+        if list || error.is_unset() {
             return shell.fail_for(&error);
         }
         shell.report(format_args!("{}: {error}", lossy(command)));
