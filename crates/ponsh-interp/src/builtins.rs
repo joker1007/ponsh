@@ -8,7 +8,7 @@
 use ponsh_expand::arith::{self, ArithError};
 
 use crate::escape::{self, Dialect};
-use crate::exec::{Assign, Rhs};
+use crate::exec::{Assign, Extent, Rhs};
 use crate::interactive::CommandSearch;
 use crate::jobs::Ground;
 use crate::shell::{Exec, Flow, Shell, TrapStatus};
@@ -1179,7 +1179,7 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         .then(|| shell.traps.remove("DEBUG"))
         .flatten();
     shell.debug_armed = shell.traps.contains_key("DEBUG");
-    let ran = shell.nested(|shell| shell.run_builtin_lines(&text, 0));
+    let ran = shell.nested(|shell| shell.run_any_lines(&text, Extent::Builtin, 0));
     if let Some(command) = debug_trap {
         shell.traps.entry("DEBUG".to_owned()).or_insert(command);
     }
@@ -1388,14 +1388,15 @@ impl Default for GetoptsState {
 
 /// Notes that the next option is at `offset` in the word `index`, which `OPTIND` is to name in
 /// the place of `optind`.
-fn leave_getopts(shell: &mut Shell, optind: usize, index: usize, offset: usize) {
+fn leave_getopts(shell: &mut Shell, optind: usize, index: usize, offset: usize) -> Exec {
     let value = int_bytes(i64::try_from(index).unwrap_or(i64::MAX));
     let done = shell.set_or_report("OPTIND", value);
     shell.getopts_state = GetoptsState {
-        optind: if done { index } else { optind },
+        optind: if done == Ok(true) { index } else { optind },
         index,
         offset,
     };
+    done.map(|_| ())
 }
 
 fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
@@ -1429,8 +1430,8 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         };
     let finish = |shell: &mut Shell, index: usize| {
         let _ = shell.unset("OPTARG", None);
-        leave_getopts(shell, optind, index, 0);
-        shell.set_or_report(&name, b"?".to_vec());
+        leave_getopts(shell, optind, index, 0)?;
+        shell.set_or_report(&name, b"?".to_vec())?;
         Ok(1)
     };
     let Some(word) = words.get(index - 1) else {
@@ -1486,7 +1487,7 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     }
     match argument {
         Some(argument) => {
-            shell.set_or_report("OPTARG", argument);
+            shell.set_or_report("OPTARG", argument)?;
         }
         None => {
             let _ = shell.unset("OPTARG", None);
@@ -1496,8 +1497,8 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         index += 1;
         offset = 0;
     }
-    leave_getopts(shell, optind, index, offset);
-    Ok(if shell.set_or_report(&name, result) {
+    leave_getopts(shell, optind, index, offset)?;
+    Ok(if shell.set_or_report(&name, result)? {
         0
     } else {
         2
@@ -1751,7 +1752,10 @@ fn command(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         if words.is_empty() {
             return Ok(0);
         }
-        shell.run_argv(words)?;
+        let around = std::mem::replace(&mut shell.refusals_pass, true);
+        let ran = shell.run_argv(words);
+        shell.refusals_pass = around;
+        ran?;
         return Ok(shell.status);
     }
     let mut status = 1;
@@ -2726,16 +2730,34 @@ fn declare_variable(
     let alters = |kind: Attributes| {
         kind.indexed || kind.associative || kind.integer || kind.lower || kind.upper || kind.nameref
     };
-    let altered = !matches!(command, b"export" | b"readonly") && (alters(set) || alters(clear));
+    let changes = !matches!(command, b"export" | b"readonly");
+    let altered = changes && (alters(set) || alters(clear));
+    // As in bash, only without an attribute for the value is it refused like a plain assignment.
+    let is_plain = !(set.indexed
+        || set.associative
+        || set.integer
+        || clear.integer
+        || set.lower
+        || clear.lower
+        || set.upper
+        || clear.upper);
     if var.readonly && (operand.value.is_some() || clear.readonly || altered) {
         if matches!(operand.value, Some(Rhs::Array(_))) {
-            let error = ArithError::refused(format!("{name}: readonly variable"));
-            return shell.fail_for(&error);
+            shell.report(format_args!("{name}: readonly variable"));
+            if is_plain {
+                shell.refuse()?;
+            }
+            shell.status = 1;
+            return Err(Flow::Abort);
         }
         shell.report(format_args!(
             "{}: {name}: readonly variable",
             lossy(command)
         ));
+        // As in bash, `declare` and its like fail as any other command does.
+        if operand.value.is_some() && is_plain && !changes {
+            shell.refuse()?;
+        }
         return Ok(false);
     }
     if set.associative && !matches!(var.value, Some(Value::Assoc(_))) {
@@ -2765,6 +2787,9 @@ fn declare_variable(
             shell.vars.entry(name).value = Some(Value::Scalar(value));
             Ok(())
         }
+        Some(Rhs::Scalar(_)) if operand.subscript.as_ref().is_some_and(Vec::is_empty) => Err(
+            ArithError::refused(format!("{name}[]: bad array subscript")),
+        ),
         Some(Rhs::Scalar(value)) => {
             shell.try_assign(name, operand.subscript.as_deref(), value, operand.append)
         }
@@ -2779,6 +2804,9 @@ fn declare_variable(
             return shell.fail_for(&error);
         }
         shell.report(format_args!("{}: {error}", lossy(command)));
+        if error.is_refused() {
+            shell.refuse()?;
+        }
         assigns = false;
     }
     if name == "OPTIND" && (assigned_anew || !matches!(command, b"export" | b"readonly")) {

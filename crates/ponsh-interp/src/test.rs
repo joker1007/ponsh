@@ -250,7 +250,7 @@ impl Shell {
                         Pattern::new(&pattern, options).matches(&left) != (operator == b"!=")
                     }
                     b"=~" => {
-                        return Ok(self.regex_test(&left, &right.regex()));
+                        return self.regex_test(&left, &right.regex());
                     }
                     b"<" => left < right.text,
                     b">" => left > right.text,
@@ -273,7 +273,7 @@ impl Shell {
 
     /// Matches `text` against the extended regular expression `regex` and sets
     /// `BASH_REMATCH` to what matched.
-    fn regex_test(&mut self, text: &[u8], regex: &[u8]) -> Verdict {
+    fn regex_test(&mut self, text: &[u8], regex: &[u8]) -> Exec<Verdict> {
         let case = if self.shopts.nocasematch {
             Case::Insensitive
         } else {
@@ -281,18 +281,18 @@ impl Shell {
         };
         let Some(compiled) = Regex::new(&c_string(regex), case) else {
             self.report(format_args!("{}: invalid regular expression", lossy(regex)));
-            return Verdict::Invalid;
+            return Ok(Verdict::Invalid);
         };
         let Some(groups) = compiled.captures(&c_string(text)) else {
-            self.set_array("BASH_REMATCH", std::iter::empty());
-            return Verdict::Fails;
+            self.set_array("BASH_REMATCH", std::iter::empty())?;
+            return Ok(Verdict::Fails);
         };
         let matched = groups.into_iter().map(|group| match group {
             Some((start, end)) => text.get(start..end).unwrap_or_default().to_vec(),
             None => Bytes::new(),
         });
-        self.set_array("BASH_REMATCH", matched.collect::<Vec<Bytes>>());
-        Verdict::Holds
+        self.set_array("BASH_REMATCH", matched.collect::<Vec<Bytes>>())?;
+        Ok(Verdict::Holds)
     }
 }
 

@@ -244,7 +244,7 @@ pub(super) fn compgen(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         if !is_name(&variable) {
             return usage(shell, args, "not a valid identifier");
         }
-        if !shell.set_array(&lossy(&variable), reply.words) {
+        if !shell.set_array(&lossy(&variable), reply.words)? {
             return Ok(1);
         }
         return Ok(status);

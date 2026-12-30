@@ -33,8 +33,8 @@ pub(crate) enum Flow {
     Exit,
     /// An error that abandons the command line being run; the shell goes on with the next.
     Abort,
-    /// An assignment that cannot be made, under `set -e`. It abandons the command line as
-    /// `Abort` does, and then the shell ends.
+    /// Something was refused under `set -e`, as an assignment that cannot be made. It ends the
+    /// shell, also where the status is tested; see [`Shell::refuse`].
     Refused,
     /// The interrupt key, which abandons all of the text that the shell was given, whatever
     /// it was running.
@@ -414,8 +414,8 @@ pub struct Shell {
     pub(crate) subshell_depth: u32,
     /// How many enclosing constructs test the status, which keeps `set -e` from acting.
     pub(crate) no_errexit: u32,
-    /// Whether the innermost `eval` or `.` being run was started where its status is tested.
-    pub(crate) tested_text: bool,
+    /// Whether `set -e` does not end the shell for what is refused; see [`Shell::refuse`].
+    pub(crate) refusals_pass: bool,
     /// The functions being run, innermost last.
     pub(crate) call_stack: Vec<Rc<Function>>,
     /// Whether a trap for a signal is set, so that arrived signals have to be looked for.
@@ -561,7 +561,7 @@ impl Shell {
             call_lines: Vec::new(),
             subshell_depth: 0,
             no_errexit: 0,
-            tested_text: false,
+            refusals_pass: false,
             call_stack: Vec::new(),
             traps_armed: false,
             ending_armed: false,
@@ -736,11 +736,31 @@ impl Shell {
             self.report(format_args!("{error}"));
             return Err(self.end_for_unset());
         }
-        let flow = self.fail(format_args!("{error}"));
-        if error.is_refused() && self.options.errexit && !self.interactive {
+        self.report(format_args!("{error}"));
+        if error.is_refused() {
+            self.refuse()?;
+        }
+        self.status = 1;
+        Err(Flow::Abort)
+    }
+
+    /// Has a command fail that could not assign to a variable, or for which `${!name}` leads to
+    /// nothing, after a report. What else becomes of the command is up to the caller. Under `set -e`
+    /// this ends the shell, as in bash, also where the status of the command is tested. The
+    /// exceptions are a command behind `command`, and the text of `eval` or of a file that is
+    /// read if the status of that is tested: what fails there is a command like any other.
+    ///
+    /// The shell ends with the status that `$?` has at that point, if that is not 0. So the caller
+    /// must not have set the status for the failure.
+    pub(crate) fn refuse(&mut self) -> Exec {
+        if self.options.errexit && !self.refusals_pass {
+            if self.status == 0 {
+                self.status = 1;
+            }
             return Err(Flow::Refused);
         }
-        flow
+        self.status = 1;
+        Ok(())
     }
 
     /// The field separators in effect.
@@ -1119,6 +1139,11 @@ impl Shell {
             Some(subscript) => Some(self.key(&name, subscript)?),
             None => None,
         };
+        if matches!(&key, Some(Key::Text(key)) if key.is_empty()) {
+            return Err(ArithError::refused(format!(
+                "{name}[]: bad array subscript"
+            )));
+        }
         let integer = self.vars.get(&name).is_some_and(|var| var.integer);
         let mut value = self.convert(&name, value)?;
         let allexport = self.options.allexport;
@@ -1216,16 +1241,20 @@ impl Shell {
             return self.fail_for(&error);
         }
         self.report(format_args!("{error}"));
+        self.refuse()?;
         Ok(false)
     }
 
     /// Sets the scalar variable `name`, reporting an error. Returns whether it was set.
-    pub(crate) fn set_or_report(&mut self, name: &str, value: impl Into<Bytes>) -> bool {
-        let done = self.try_assign(name, None, value.into(), false);
-        if let Err(error) = &done {
-            self.report(format_args!("{error}"));
+    pub(crate) fn set_or_report(&mut self, name: &str, value: impl Into<Bytes>) -> Exec<bool> {
+        let Err(error) = self.try_assign(name, None, value.into(), false) else {
+            return Ok(true);
+        };
+        self.report(format_args!("{error}"));
+        if error.is_refused() {
+            self.refuse()?;
         }
-        done.is_ok()
+        Ok(false)
     }
 
     /// Sets the scalar variable `name`, ignoring an error: for variables the shell maintains.
@@ -1239,17 +1268,18 @@ impl Shell {
         &mut self,
         name: &str,
         values: impl IntoIterator<Item = Bytes>,
-    ) -> bool {
+    ) -> Exec<bool> {
         if self.computed(name).is_some_and(Computed::is_array) {
-            return true;
+            return Ok(true);
         }
         let var = self.vars.entry(name);
         if var.readonly {
             self.report(format_args!("{name}: readonly variable"));
-            return false;
+            self.refuse()?;
+            return Ok(false);
         }
         var.value = Some(Value::Indexed((0..).zip(values).collect()));
-        true
+        Ok(true)
     }
 
     /// Removes the variable `name`, or its element `subscript`. An error is that the variable is

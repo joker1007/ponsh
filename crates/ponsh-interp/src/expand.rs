@@ -634,6 +634,9 @@ impl Shell {
                 return self.fail_for(&error);
             }
             self.report(format_args!("{}: {error}", lossy(text).trim()));
+            if error.is_refused() {
+                self.refuse()?;
+            }
             self.status = 1;
             Ok(None)
         })
@@ -787,17 +790,12 @@ impl Shell {
         }
     }
 
-    /// Reports that `${!name}` leads to no parameter. Unlike for other mistakes in
-    /// expansions, `set -e` then ends the shell, even where the status is tested; only an
-    /// `eval` or `.` whose own status is tested goes on with its next line.
+    /// Reports that `${!name}` leads to no parameter. Unlike other mistakes in expansions, this is
+    /// a refusal: see [`Shell::refuse`].
     fn fail_indirect<T>(&mut self, message: std::fmt::Arguments<'_>) -> Exec<T> {
         self.report(message);
-        self.status = 1;
-        Err(if self.options.errexit && !self.tested_text {
-            Flow::Exit
-        } else {
-            Flow::Abort
-        })
+        self.refuse()?;
+        Err(Flow::Abort)
     }
 
     fn param_value(&mut self, cx: Cx, param: &Param, name: &str) -> Exec<Val> {

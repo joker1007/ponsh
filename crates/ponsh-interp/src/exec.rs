@@ -126,9 +126,12 @@ pub(crate) struct AliasExpansion {
 pub(crate) enum Extent {
     /// A script or a line that was typed: the next line runs.
     TopLevel,
-    /// The text of `eval`, `.` or a trap: the next line of it runs, and after it what the
-    /// builtin or the trap is a part of. In a subshell the error ends the subshell.
+    /// The text of a trap or the like: the next line of it runs, and after it what the
+    /// trap is a part of. In a subshell the error ends the subshell.
     Nested,
+    /// The text of `eval` or `.`, which is as `Nested`; see [`Shell::refuse`] for the
+    /// difference.
+    Builtin,
     /// What an alias stands for: it is a part of the line that has the alias.
     Alias,
 }
@@ -177,6 +180,11 @@ impl Shell {
         lines_before: i64,
     ) -> Exec<bool> {
         let source: Rc<[u8]> = Rc::from(source);
+        let refusals_passed = self.refusals_pass;
+        if extent == Extent::Builtin {
+            self.refusals_pass = self.no_errexit > 0;
+        }
+        let nested = matches!(extent, Extent::Nested | Extent::Builtin);
         let saved = self.position.replace(Position {
             source: Rc::clone(&source),
             offset: 0,
@@ -209,13 +217,8 @@ impl Shell {
                         Err(Flow::Abort | Flow::AbortAll) if extent == Extent::TopLevel => {}
                         // The rest is still searched for errors, but the caller stops.
                         Err(Flow::Abort) if self.options.noexec => result = Err(Flow::Abort),
-                        // Where the status is tested, that of the text is, and not this one.
-                        Err(Flow::Refused)
-                            if extent == Extent::Nested
-                                && !self.subshell
-                                && self.no_errexit > 0 => {}
                         // An error ends a subshell, and otherwise the line of the text.
-                        Err(Flow::Abort) if extent == Extent::Nested && !self.subshell => {}
+                        Err(Flow::Abort) if nested && !self.subshell => {}
                         Err(flow) => {
                             result = Err(flow);
                             break;
@@ -237,6 +240,14 @@ impl Shell {
             }
         }
         self.position = saved;
+        // A subshell that ends in the text runs its trap for EXIT as a part of that, as in bash.
+        let ends = matches!(
+            result,
+            Err(Flow::Abort | Flow::AbortAll | Flow::Exit | Flow::Refused)
+        );
+        if !(self.subshell && ends) {
+            self.refusals_pass = refusals_passed;
+        }
         result.map(|()| any)
     }
 
@@ -266,18 +277,10 @@ impl Shell {
     /// lines are numbered from that of the builtin.
     pub(crate) fn run_as_builtin(&mut self, source: &[u8]) -> Exec {
         let lines_before = self.line_number() - 1;
-        if !self.nested(|shell| shell.run_builtin_lines(source, lines_before))? {
+        if !self.nested(|shell| shell.run_any_lines(source, Extent::Builtin, lines_before))? {
             self.status = 0;
         }
         Ok(())
-    }
-
-    /// Does what [`Shell::run_any_lines`] does for the text of `eval` or `.`.
-    pub(crate) fn run_builtin_lines(&mut self, source: &[u8], lines_before: i64) -> Exec<bool> {
-        let outer = std::mem::replace(&mut self.tested_text, self.no_errexit > 0);
-        let result = self.run_any_lines(source, Extent::Nested, lines_before);
-        self.tested_text = outer;
-        result
     }
 
     /// Runs `source` as a script and returns the exit status.
@@ -327,7 +330,7 @@ impl Shell {
             } else {
                 self.run_lines(&command, Extent::Nested)
             };
-            if result != Err(Flow::Exit) {
+            if !matches!(result, Err(Flow::Exit | Flow::Refused)) {
                 self.status = status;
             }
         }
@@ -996,21 +999,11 @@ impl Shell {
             shell.run_list(chunk, &command.body)?;
             Ok(true)
         })?;
-        if refused {
-            return self.fail_loop(chunk);
-        }
-        if ended {
+        // As in bash, a refused assignment is no failure that the `ERR` trap hears of.
+        if ended || refused {
             self.status = 1;
         }
         Ok(())
-    }
-
-    /// Ends a loop whose variable could not be assigned: no command in it has failed, but the
-    /// loop itself has.
-    fn fail_loop(&mut self, chunk: &Chunk) -> Exec {
-        self.status = 1;
-        let trap = self.err_trap();
-        self.heed_failure(chunk, trap)
     }
 
     /// `coproc`: starts `coprocess` in the background with a pipe to its input and one from
@@ -1053,7 +1046,7 @@ impl Shell {
                     moved
                 };
                 let fds = [away(from_read), away(to_write)];
-                self.set_array(name, fds.map(|fd| fd.to_string().into_bytes()));
+                self.set_array(name, fds.map(|fd| fd.to_string().into_bytes()))?;
                 self.set(&format!("{name}_PID"), pid.to_string());
                 self.coprocesses.push(crate::shell::Coprocess {
                     pid,
@@ -1266,11 +1259,11 @@ impl Shell {
                     shell.run_list(chunk, &head.body)?;
                     Ok(true)
                 })?;
+                // As in bash, this is no failure that the `ERR` trap hears of.
                 if refused {
-                    self.fail_loop(chunk)
-                } else {
-                    Ok(())
+                    self.status = 1;
                 }
+                Ok(())
             }
             CommandKind::ArithFor(head) => {
                 // An error in one of the expressions ends the loop, which has failed then.
@@ -1517,16 +1510,22 @@ impl Shell {
             }
             match applied {
                 Ok(()) => {
-                    self.vars.set_exported(&name, true);
-                    self.vars.entry(&name).temporary = Temporary::Untouched;
+                    let var = self.vars.entry(&name);
+                    var.exported = true;
+                    var.temporary = Temporary::Untouched;
+                    self.vars.exports_changed();
                 }
                 // The command runs without it.
                 Err(error) => {
-                    if error.is_refused() && self.options.errexit && !self.interactive {
-                        self.pop_temporary(hidden);
-                        return self.fail_for(&error);
-                    }
                     self.report(format_args!("{error}"));
+                    if error.is_refused() {
+                        let status = self.status;
+                        if let Err(flow) = self.refuse() {
+                            self.pop_temporary(hidden);
+                            return Err(flow);
+                        }
+                        self.status = status;
+                    }
                     if self.vars.get(&name).is_some_and(|var| var.readonly) {
                         // It is as it was, so there is nothing to put back.
                         continue;
@@ -2047,8 +2046,7 @@ impl Shell {
                 |shell, chunk, all| shell.redirect(chunk, all, Some(&mut saved)),
             );
             let result = match redirected {
-                Ok(true) => builtins::declare(self, &args[before..], declared, &mut hidden)
-                    .map(|status| self.status = status),
+                Ok(true) => self.run_declaration(args.split_at(before), declared, &mut hidden),
                 Ok(false) => Ok(()),
                 Err(flow) => Err(flow),
             };
@@ -2092,6 +2090,22 @@ impl Shell {
         self.run_external(chunk, command, simple, &args, hidden, spawn)
     }
 
+    /// Runs a declaration builtin, whose name comes first in `args`, behind `words`: none, or
+    /// `command` and `builtin` with their options.
+    fn run_declaration(
+        &mut self,
+        (words, args): (&[Bytes], &[Bytes]),
+        declared: Vec<(usize, Assign)>,
+        hidden: &mut Hidden,
+    ) -> Exec {
+        let around = self.refusals_pass;
+        self.refusals_pass |= words.iter().any(|word| word == b"command");
+        let status = builtins::declare(self, args, declared, hidden);
+        self.refusals_pass = around;
+        self.status = status?;
+        Ok(())
+    }
+
     /// Runs a command that has no words: its assignments and redirections.
     fn run_assignments(
         &mut self,
@@ -2107,6 +2121,12 @@ impl Shell {
             let assign = self.eval_assignment(chunk, assignment)?;
             if !array && self.options.xtrace {
                 self.trace_assignment(chunk, assignment, Some(&assign.value));
+            }
+            let subscript = assignment.subscript.as_ref();
+            if !array && subscript.is_some_and(|subscript| subscript.parts.is_empty()) {
+                let name = chunk.word(assignment.name);
+                let error = ArithError::refused(format!("{name}[]: bad array subscript"));
+                return self.fail_for(&error);
             }
             if let Err(error) = self.apply_assign(assign) {
                 return self.fail_for(&error);

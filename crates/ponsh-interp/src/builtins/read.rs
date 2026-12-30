@@ -467,7 +467,7 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         }
     };
     if let Some(array) = &options.array {
-        if !shell.set_array(array, split(line, usize::MAX)) {
+        if !shell.set_array(array, split(line, usize::MAX))? {
             return Ok(1);
         }
     } else if names.is_empty() {
@@ -600,6 +600,7 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let name = shell.resolve(&name).into_owned();
     if shell.vars.is_readonly(&name) {
         shell.report(format_args!("{name}: readonly variable"));
+        shell.refuse()?;
         return Ok(1);
     }
     let trimmed = |line: &[u8]| match line.strip_suffix(&[delimiter]) {
@@ -607,7 +608,7 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         _ => line.to_vec(),
     };
     if origin.is_none() || shell.vars.get(&name).is_none() {
-        shell.set_array(&name, []);
+        shell.set_array(&name, [])?;
     }
     let first = origin.unwrap_or(0);
 
@@ -622,7 +623,7 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         };
         let lines = input.split_inclusive(|&byte| byte == delimiter).skip(skip);
         if origin.is_none() {
-            shell.set_array(&name, lines.map(trimmed));
+            shell.set_array(&name, lines.map(trimmed))?;
             return Ok(status);
         }
         for (read, line) in lines.enumerate() {

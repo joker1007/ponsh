@@ -303,3 +303,43 @@ set -e
 x=$((1 / 0)); echo not reached
 echo on
 ## stdout: on
+
+#### under set -e, a refused list ends the line if the builtin gives an attribute for values
+for script in 'readonly -a x=(1)' 'declare -a x=(1)' 'declare -A x=([a]=1)' 'typeset -i x=(1)' 'declare +i x=(1)' 'export -a x=(1)' 'declare -l x=(1)' \
+  'readonly x=(1)' 'declare x=(1)' 'declare +a x=(1)' 'declare -rx x=(1)' 'readonly -a y=([-5]=1)'; do
+  printf '%s\n' 'set -e; readonly x=a' "$script || echo or" 'echo "on $?"' 'if '"$script; then echo no; fi" 'echo end' > script
+  "$BASH" script 2> /dev/null; echo "$script: $?"
+done
+printf '%s\n' 'set -e; readonly x=a' 'eval "readonly -a x=(1); echo no" || echo or' 'echo on' 'eval "readonly -a x=(1)"' 'echo no' > script
+"$BASH" script 2> /dev/null; echo $?
+## STDOUT:
+on 1
+end
+readonly -a x=(1): 0
+on 1
+end
+declare -a x=(1): 0
+on 1
+end
+declare -A x=([a]=1): 0
+on 1
+end
+typeset -i x=(1): 0
+on 1
+end
+declare +i x=(1): 0
+on 1
+end
+export -a x=(1): 0
+on 1
+end
+declare -l x=(1): 0
+readonly x=(1): 1
+declare x=(1): 1
+declare +a x=(1): 1
+declare -rx x=(1): 1
+readonly -a y=([-5]=1): 1
+or
+on
+1
+## END

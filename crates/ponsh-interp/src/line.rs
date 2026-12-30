@@ -281,7 +281,7 @@ impl Shell {
     fn hooks_from_outside(&mut self, hook: Hook, args: &[Bytes]) -> ControlFlow<(), i32> {
         match self.run_hook(hook, args) {
             Ok(status) => ControlFlow::Continue(status),
-            Err(Flow::Exit) => ControlFlow::Break(()),
+            Err(Flow::Exit | Flow::Refused) => ControlFlow::Break(()),
             Err(_) => ControlFlow::Continue(1),
         }
     }
@@ -432,7 +432,10 @@ impl Shell {
         });
         // A widget that fails has done what it could. One that ends the shell ends the
         // line, and the shell with it.
-        let ended = matches!(self.run_action(name, &action, Vec::new()), Err(Flow::Exit));
+        let ended = matches!(
+            self.run_action(name, &action, Vec::new()),
+            Err(Flow::Exit | Flow::Refused)
+        );
         if !ended {
             self.status = status;
         }
