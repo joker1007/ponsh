@@ -115,10 +115,6 @@ set -u ... BASH_EXECUTION_STRING
 set -u ... DIRSTACK
 set -u ... GROUPS
 
-# #20
-# $'...' inside "${x:+...}" stands for itself.
-"${x:+$'
-
 # #23
 # `read` empties its variable also when the input is closed.
 read ... <&-

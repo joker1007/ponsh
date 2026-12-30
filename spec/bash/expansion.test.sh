@@ -315,3 +315,33 @@ echo "${x#'}'}" "${x%'}'}" "${x/'}'/<}" "${list[0]#'}'}" "${list[@]/'}'/'}}'}"
 ## STDOUT:
 a} }a <a} b }}b
 ## END
+
+#### dollar quotes in the word of a test inside double quotes
+x=1; unset y
+echo "${x:+$'a\tb'}" "${y:-$'a\tb'}" "${y-$'<\x41>'}" "${x:+$"a b"}"
+echo "${y:=$'a\tb'}" "$y"; unset y
+( : "${y:?$'a\tb'}" ) 2>&1 | sed 's/.*y: //'
+echo "${x:+<$'a'"$'b'"$'c'>}" "${x:+${x:+$'a\tb'}}"
+echo pre"${x:+$'a
+b'}"post
+## STDOUT:
+a	b a	b <A> a b
+a	b a	b
+a	b
+<a$'b'c> a	b
+prea
+bpost
+## END
+
+#### dollar quotes stand for themselves elsewhere inside double quotes
+x=1
+echo "$'a\tb'" "${x:+\$'b'}" "${x:+a$ }" "${x:+'$'}" "${x:+'$'a'$'}"
+echo "${x:+'q' $'\x41'}" "${x:+\' $'\x41'}" "${x:+'${x:+$'\x41'}'}"
+cat <<END
+${x:+$'\x41'} ${y:-$'\x41'} $'\x41'
+END
+## STDOUT:
+$'a\tb' $'b' a$  '$' '$'a'$'
+'q' A \' A '$'\x41''
+$'\x41' $'\x41' $'\x41'
+## END

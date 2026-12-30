@@ -177,11 +177,22 @@ pub(crate) enum Mode {
 pub(crate) enum Quoting {
     /// They quote, as outside double quotes.
     Open,
-    /// The expansion is in double quotes: a single quote stands for itself.
+    /// The expansion is in double quotes: a single quote stands for itself, and `$'...'` and
+    /// `$"..."` quote.
     Double,
     /// The expansion is in the body of a here-document, or between single quotes that stand
-    /// for themselves.
+    /// for themselves: `$'` stands for itself too.
     Text,
+}
+
+impl Quoting {
+    /// What quotes mean between two single quotes of a place with this quoting.
+    fn in_single(self) -> Quoting {
+        match self {
+            Quoting::Open => Quoting::Open,
+            Quoting::Double | Quoting::Text => Quoting::Text,
+        }
+    }
 }
 
 /// What ends an arithmetic expression.
@@ -827,6 +838,8 @@ impl Parser<'_> {
             }
         };
 
+        // Whether an odd number of single quotes that stand for themselves came before.
+        let mut single = false;
         while let Some(byte) = self.cur() {
             let start = self.pos;
             match mode {
@@ -925,6 +938,13 @@ impl Parser<'_> {
                 Mode::HereDoc => {}
             }
 
+            let in_double = matches!(
+                mode,
+                Mode::Param {
+                    quoting: Quoting::Double,
+                    ..
+                }
+            );
             let quotes = matches!(
                 mode,
                 Mode::Normal
@@ -940,6 +960,10 @@ impl Parser<'_> {
                 // break joins the next line. Printing it back would need that line break.
                 b'\\' if mode == Mode::Normal && self.pos + 1 == self.bytes.len() => {
                     return self.unterminated(start, "backslash escape");
+                }
+                b'\\' if in_double && self.at(1) == Some(b'\'') => {
+                    self.pos += 2;
+                    continue;
                 }
                 b'\\' => match self.backslash(mode) {
                     Backslash::Continuation => {
@@ -965,7 +989,20 @@ impl Parser<'_> {
                     self.pos += 1;
                     Some(WordPartKind::DoubleQuoted(self.double_quoted(start)?))
                 }
-                b'$' => self.dollar(mode, quotes)?,
+                b'\'' if in_double => {
+                    single = !single;
+                    None
+                }
+                b'$' => {
+                    let quoting = match mode {
+                        Mode::DoubleQuote => Quoting::Double,
+                        Mode::HereDoc => Quoting::Text,
+                        Mode::Param { quoting, .. } if single => quoting.in_single(),
+                        Mode::Param { quoting, .. } => quoting,
+                        Mode::Normal | Mode::Regex | Mode::Arith(_) => Quoting::Open,
+                    };
+                    self.dollar(quoting, quotes || in_double && !single)?
+                }
                 b'`' => {
                     let mut index = start + 1;
                     loop {
@@ -1067,14 +1104,8 @@ impl Parser<'_> {
     }
 
     /// Lexes what follows a `$`. Returns `None`, without moving, when the dollar is literal.
-    fn dollar(&mut self, mode: Mode, quotes: bool) -> Result<Option<WordPartKind>> {
+    fn dollar(&mut self, quoting: Quoting, quotes: bool) -> Result<Option<WordPartKind>> {
         let start = self.pos;
-        let quoting = match mode {
-            Mode::DoubleQuote => Quoting::Double,
-            Mode::HereDoc => Quoting::Text,
-            Mode::Param { quoting, .. } => quoting,
-            Mode::Normal | Mode::Regex | Mode::Arith(_) => Quoting::Open,
-        };
         Ok(Some(match self.at(1) {
             Some(b'\'') if quotes => {
                 let mut index = start + 2;
@@ -1158,19 +1189,22 @@ impl Parser<'_> {
     ///
     /// Returns the offset after the closing brace.
     fn closing_brace(&self, from: usize, quoting: Quoting) -> Option<usize> {
-        // The expansions around the one being read, and what quotes mean in each.
+        // The expansions around the one being read, and what quotes mean in each. Between two
+        // single quotes that stand for themselves, `Double` is `Text` for the time being.
         let mut outer = Vec::new();
-        let mut current = self.operand_quoting(from, quoting);
+        let mut current = (self.operand_quoting(from, quoting), false);
         let mut index = from;
         loop {
             match self.byte(index)? {
                 b'}' => match outer.pop() {
-                    Some(quoting) => current = quoting,
+                    Some(around) => current = around,
                     None => return Some(index + 1),
                 },
                 b'$' if self.byte(index + 1) == Some(b'{') => {
                     outer.push(current);
-                    current = self.operand_quoting(index + 2, current);
+                    let (quoting, single) = current;
+                    let quoting = if single { quoting.in_single() } else { quoting };
+                    current = (self.operand_quoting(index + 2, quoting), false);
                     index += 1;
                 }
                 b'\\' => index += 1,
@@ -1178,10 +1212,15 @@ impl Parser<'_> {
                     index = self.skip_parens(index + 2)?;
                 }
                 b'$' if self.byte(index + 1) == Some(b'$') => index += 1,
-                b'$' if current == Quoting::Open && self.byte(index + 1) == Some(b'\'') => {
+                b'$' if matches!(current, (Quoting::Open | Quoting::Double, false))
+                    && self.byte(index + 1) == Some(b'\'') =>
+                {
                     index = self.skip_ansi_c(index + 2)?;
                 }
-                b'\'' if current == Quoting::Open => index = self.skip_quoted(index + 1, b'\'')?,
+                b'\'' if current.0 == Quoting::Open => {
+                    index = self.skip_quoted(index + 1, b'\'')?;
+                }
+                b'\'' => current.1 = !current.1,
                 quote @ (b'"' | b'`') => index = self.skip_quoted(index + 1, quote)?,
                 _ => {}
             }
