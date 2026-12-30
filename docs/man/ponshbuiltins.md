@@ -492,8 +492,8 @@ prints what is remembered and `-p` says where a name is.
 help [-dms] [pattern ...]
 ```
 
-Prints how the builtins are called whose name is *pattern*, or starts with it, and what
-this page says of them. `-s` prints the usage alone, `-d` one sentence, and `-m` what
+Prints how the builtins are called whose name is *pattern*, or starts with it, or else
+matches it, and what this page says of them. It fails if there is none for any *pattern*. `-s` prints the usage alone, `-d` one sentence, and `-m` what
 looks like a page of a manual. Without a pattern the usage of all is printed.
 
 ## `history`

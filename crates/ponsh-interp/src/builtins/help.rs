@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+use ponsh_pattern::Pattern;
+
 use super::{print, usage};
 use crate::shell::{Exec, Shell};
 use crate::util::{Bytes, lossy};
@@ -260,7 +262,6 @@ pub(super) fn help(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     }
     let topics: Vec<_> = topics.iter().map(|topic| lossy(topic)).collect();
     let mut out = String::new();
-    let mut status = 0;
     if topics.is_empty() {
         for (_, usage) in USAGE {
             out.push_str(usage);
@@ -277,13 +278,22 @@ pub(super) fn help(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             found = starting.collect();
         }
         if found.is_empty() {
-            shell.report(format_args!("help: no help topics match `{topic}'"));
-            status = 1;
+            let pattern = Pattern::new(topic.as_bytes(), shell.match_options());
+            let matching = USAGE
+                .iter()
+                .filter(|(name, _)| pattern.matches(name.as_bytes()));
+            found = matching.collect();
         }
         for (name, usage) in found {
             push_topic(&mut out, name, usage, form);
         }
     }
-    let printed = print(shell, out.as_bytes());
-    Ok(if printed == 0 { status } else { printed })
+    // One that matches nothing is passed over if another one does.
+    if out.is_empty()
+        && let Some(topic) = topics.last()
+    {
+        shell.report(format_args!("help: no help topics match `{topic}'"));
+        return Ok(1);
+    }
+    Ok(print(shell, out.as_bytes()))
 }

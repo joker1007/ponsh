@@ -530,7 +530,8 @@ help [\-dms] [pattern ...]
 .EE
 .PP
 Prints how the builtins are called whose name is \f[I]pattern\f[R], or
-starts with it, and what this page says of them.
+starts with it, or else matches it, and what this page says of them.
+It fails if there is none for any \f[I]pattern\f[R].
 \f[B]\-s\f[R] prints the usage alone, \f[B]\-d\f[R] one sentence, and
 \f[B]\-m\f[R] what looks like a page of a manual.
 Without a pattern the usage of all is printed.

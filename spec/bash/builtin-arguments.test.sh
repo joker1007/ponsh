@@ -575,3 +575,18 @@ f ()
     time -p -p d
 }
 ## END
+
+#### help takes patterns and passes over what matches nothing
+help -s 'c?' 'pus[h]d' | grep -o '^[a-z]*:'
+help -s nosuch cd 2>&1 | grep -o '^[a-z]*:'
+help -d nosuch cd >/dev/null 2>&1; echo $?
+help -d cd 'zz*' >/dev/null 2>&1; echo $?
+help 'zz*' nosuch >/dev/null 2>&1; echo $?
+## STDOUT:
+cd:
+pushd:
+cd:
+0
+0
+1
+## END
