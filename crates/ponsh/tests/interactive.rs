@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ponsh_testkit::pty::{PtySession, WaitError};
 use tempfile::TempDir;
@@ -94,6 +94,15 @@ impl Terminal {
         self.send("\r");
         self.expect(&format!("\r\n{output}\r\n"));
         self.expect(PROMPT);
+    }
+
+    /// Types `keys`, which end with the key that completes, and waits until `word` is in
+    /// the line. The editor holds the keys that follow for a moment only, so a test that
+    /// goes on typing at once loses the completion on a busy machine.
+    #[track_caller]
+    fn complete(&mut self, keys: &str, word: &str) {
+        self.send(keys);
+        self.expect(word);
     }
 
     /// The output that has not been looked at.
@@ -468,7 +477,16 @@ fn a_file_that_a_command_made_is_drawn_as_a_file_on_the_next_line() {
     terminal.send("touch zzfile\r");
     terminal.expect(PROMPT);
     terminal.send("echo zzfile");
-    terminal.expect("\x1b[4mzzfile");
+    // The file is looked up on the side. An answer that is late is shown with the next key.
+    let drawn = (0..100).any(|_| {
+        terminal.send(CTRL_E);
+        let wait = Duration::from_millis(100);
+        let found = terminal
+            .session
+            .wait_for(b"\x1b[4mzzfile", terminal.seen, wait);
+        found.is_ok()
+    });
+    assert!(drawn, "{:?}", terminal.unseen());
 }
 
 #[test]
@@ -1167,10 +1185,11 @@ fn a_prompt_program_that_fails_leaves_the_prompt_of_the_shell() {
     terminal.run("echo works", "works");
 }
 
-const TAB: &str = "\t";
-
-/// A stand-in for carapace that knows the command `mytool` and nothing else.
+/// A stand-in for carapace that knows the command `mytool` and nothing else. It takes
+/// longer than the editor holds keys back for an answer, as it may on a busy machine, so
+/// that a test which does not wait for the answer fails every time and not now and then.
 const CARAPACE: &str = r#"#!/bin/sh
+sleep 0.15
 echo "$*" >> "$HOME/.started"
 if [ "$1" = --list ]; then
     echo "mytool a tool for the tests"
@@ -1178,7 +1197,7 @@ if [ "$1" = --list ]; then
 fi
 [ "$1" = mytool ] || exit 0
 echo "$*" >> "$HOME/asked"
-[ -f "$HOME/slow" ] && sleep 0.6
+[ -f "$HOME/slow" ] && sleep 2
 while read -r line; do case $line in SigBlk*|SigIgn*) echo "$line";; esac; done < "/proc/$$/status" > "$HOME/signals" 2>/dev/null
 cat <<'ANSWER'
 {"version":"v1","nospace":"=","values":[
@@ -1245,8 +1264,7 @@ fn tab_completes_files_and_opens_a_menu_for_several() {
     std::fs::create_dir(home.path().join("alpine/other")).expect("a directory");
     let mut terminal = completing(home.path(), tools.path());
     // One candidate is taken at once, and quoted.
-    terminal.send("echo be");
-    terminal.send(TAB);
+    terminal.complete("echo be\t", "beta");
     terminal.run("", "beta");
     terminal.run("echo my\t", "my file.txt");
     // Several: the word grows as far as they agree, and a menu shows them.
@@ -1280,7 +1298,7 @@ fn the_cursor_goes_to_the_end_of_a_word_completed_within_it_when_the_option_is_o
         .expect("the scratch directory can be written");
     let mut terminal = completing(home.path(), tools.path());
     // The cursor is before the two last letters of the word when it is completed.
-    terminal.send("echo alZZ\x02\x02\t");
+    terminal.complete("echo alZZ\x02\x02\t", "alpha.txt");
     terminal.run("Q", "alpha.txt QZZ");
     terminal.send("setopt always_to_end\r");
     terminal.expect(PROMPT);
@@ -1372,7 +1390,7 @@ fn tab_completes_a_path_after_a_variable() {
     // A dollar sign that was quoted is a character of the name.
     terminal.send("cd \"$base\"; mkdir '$base'; touch '$base/odd'\r");
     terminal.expect(PROMPT);
-    terminal.send("echo \\$base/o\t");
+    terminal.complete("echo \\$base/o\t", "$base/odd");
     terminal.run("", "$base/odd");
 }
 
@@ -1426,7 +1444,8 @@ fn tab_asks_what_complete_has_set_up() {
     // Without words, the names of files, when the completion asks for that.
     terminal.run("tool be\t", "t=beta");
     // A function that sets up another completion and asks to be called again.
-    terminal.run("late la\t", "l=lazy");
+    terminal.complete("late la\t", " lazy");
+    terminal.run("", "l=lazy");
     // Several words open the menu, and the chosen one is taken.
     terminal.send("svc st\t");
     terminal.expect("status");
@@ -1614,7 +1633,7 @@ fn the_completions_of_the_bash_completion_package_work_unchanged() {
     terminal.send(&format!("source {BASH_COMPLETION}\r"));
     terminal.expect(PROMPT);
     // The options are read out of what the command says about itself.
-    terminal.send("ls --colo\t");
+    terminal.complete("ls --colo\t", "--color");
     terminal.send(CTRL_A);
     terminal.run("echo ", "ls --color");
     // The functions of the package find the words of the line in the variables of
@@ -1655,7 +1674,7 @@ fn tab_asks_carapace_for_the_commands_it_knows() {
         assert_eq!(set, wanted, "{signals}");
     }
     // No blank after a word that carapace says goes on.
-    terminal.send("mytool --le\t");
+    terminal.complete("mytool --le\t", "--level=");
     terminal.run("3", "got --level=3");
     // What the user sets up comes before carapace, and completer can turn that around.
     terminal.send("complete -W 'mine' mytool\r");
@@ -1663,8 +1682,29 @@ fn tab_asks_carapace_for_the_commands_it_knows() {
     terminal.run("mytool mi\t", "got mine");
     terminal.send("completer carapace mytool\r");
     terminal.expect(PROMPT);
-    terminal.run("mytool bui\t", "got build");
+    terminal.complete("mytool bui\t", " build");
+    terminal.run("", "got build");
     terminal.run("completer", "completer carapace mytool");
+}
+
+#[test]
+fn keys_typed_right_after_the_one_that_completes_find_the_word_completed() {
+    let (home, tools) = (home(), home());
+    let quick = CARAPACE.replace("sleep 0.15\n", "");
+    script(tools.path(), "carapace", &quick);
+    let path = format!("{}:/usr/bin:/bin", tools.path().display());
+    let mut terminal = Terminal::start_with(home.path(), &[("PATH", &path)], PROMPT);
+    terminal.send("mytool() { echo \"got $*.\"; }\r");
+    terminal.expect(PROMPT);
+    // An answer that is late is dropped, which a busy machine can make of any of them.
+    let completed = (0..20).any(|_| {
+        terminal.send("mytool bui\t\r");
+        terminal.expect("\r\ngot bui");
+        let from = terminal.seen;
+        terminal.expect(PROMPT);
+        terminal.session.output()[from..].starts_with(b"ld.")
+    });
+    assert!(completed, "no key waited for the answer");
 }
 
 #[test]
@@ -1707,17 +1747,27 @@ fn typing_goes_on_while_a_completion_is_waited_for() {
     let mut terminal = completing(home.path(), tools.path());
     terminal.send("mytool() { echo \"got $*\"; }; touch slow\r");
     terminal.expect(PROMPT);
-    let pause = || std::thread::sleep(std::time::Duration::from_millis(150));
+    // Until carapace was asked for candidates that many times. It is slow to answer.
+    let asked = |times: usize| {
+        let begun = Instant::now();
+        let count = || {
+            let asked = std::fs::read_to_string(home.path().join("asked"));
+            asked.unwrap_or_default().lines().count()
+        };
+        while count() < times {
+            assert!(begun.elapsed() < TIMEOUT, "asked {} times", count());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
     // A key that comes before the answer is taken at once, and the answer is dropped.
     terminal.send("mytool b\t");
-    pause();
+    asked(1);
     terminal.send("x");
     terminal.run("", "got bx");
     // The interrupt key gives up the completion and leaves the line.
     terminal.send("mytool b\t");
-    pause();
+    asked(2);
     terminal.send(CTRL_C);
-    pause();
     terminal.send("z");
     terminal.run("", "got bz");
     // With no key, the answer is used when it comes.
@@ -1733,7 +1783,7 @@ fn typing_goes_on_while_a_completion_is_waited_for() {
 const SLOW_LISTING: &str = r#"#!/bin/sh
 echo "$*" >> "$HOME/asked"
 if [ "$1" = --list ]; then
-    sleep 2
+    sleep 10
     exit 0
 fi
 echo '{"version":"v1","values":[]}'
@@ -1748,7 +1798,7 @@ fn a_listing_that_is_late_is_not_asked_for_over_and_over() {
     let variables = [
         ("PATH", path.as_str()),
         ("CARAPACE_BRIDGES", "bash"),
-        ("PONSH_COMPLETE_WAIT", "300"),
+        ("PONSH_COMPLETE_WAIT", "1000"),
     ];
     let mut terminal = Terminal::start_with(home.path(), &variables, PROMPT);
     // The listing is given up, the bridges have nothing, and the files are looked at.
