@@ -134,9 +134,6 @@ ${!x}
 # ${@: -1} without arguments is not $0.
 ${@: -1}
 
-# `cd ''` succeeds.
-cd ''
-
 # Text with control characters: `trap` quotes it with $'...' and `declare -p` does not.
 trap ' ... \n ... trap
 stdout: $( ... declare -p x
