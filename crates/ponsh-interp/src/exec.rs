@@ -165,7 +165,7 @@ impl Shell {
                     any |= items > 1 || (items == 1 && self.ran != Ran::EmptyAlias);
                     match ran {
                         Ok(()) => {}
-                        Err(Flow::Abort | Flow::TooDeep) if extent == Extent::TopLevel => {}
+                        Err(Flow::Abort | Flow::AbortAll) if extent == Extent::TopLevel => {}
                         // The rest is still searched for errors, but the caller stops.
                         Err(Flow::Abort) if self.options.noexec => result = Err(Flow::Abort),
                         // An error ends a subshell, and otherwise the line of the text.
@@ -2128,7 +2128,7 @@ impl Shell {
                 lossy(&function.name)
             ));
             self.status = 1;
-            return Err(Flow::TooDeep);
+            return Err(Flow::AbortAll);
         }
         let args = std::mem::replace(&mut self.positional, args);
         let loop_depth = std::mem::replace(&mut self.loop_depth, 0);

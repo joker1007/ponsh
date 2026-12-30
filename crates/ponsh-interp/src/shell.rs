@@ -35,9 +35,10 @@ pub(crate) enum Flow {
     /// The interrupt key, which abandons all of the text that the shell was given, whatever
     /// it was running.
     Interrupt,
-    /// Too many calls within each other. It abandons the command line as `Abort` does, but
-    /// from within `eval` too: each level that went on would call as deep again.
-    TooDeep,
+    /// Abandons the command line as `Abort` does, but from within `eval` and `source` too:
+    /// there are too many calls within each other, and each level that went on would call as
+    /// deep again, or a builtin was given more arguments than it takes.
+    AbortAll,
 }
 
 /// The status that a trap being run found, which is what `exit` without a status gives there.
