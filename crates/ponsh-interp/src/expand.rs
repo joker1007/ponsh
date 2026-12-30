@@ -198,6 +198,18 @@ fn slice_list(items: Vec<Bytes>, offset: i64, length: Option<i64>) -> Vec<Bytes>
     items.into_iter().skip(start).take(end - start).collect()
 }
 
+/// How the errors of `param` name it: with its subscript, and with the `!` of a reference.
+fn shown_parameter(cx: Cx, param: &Param, name: &str) -> String {
+    let mark = if param.indirect { "!" } else { "" };
+    match &param.subscript {
+        Some(Subscript::Index(word)) => {
+            let index = lossy(word.span.bytes(&cx.chunk.source));
+            format!("{mark}{name}[{index}]")
+        }
+        _ => format!("{mark}{name}"),
+    }
+}
+
 impl Shell {
     /// How patterns are matched outside `[[ ]]`.
     pub(crate) fn match_options(&self) -> MatchOptions {
@@ -565,10 +577,10 @@ impl Shell {
             Err(error) => Err(error),
         };
         result.map(Some).or_else(|error| {
-            self.report(format_args!("{}: {error}", lossy(text).trim()));
             if error.is_unset() {
-                return Err(self.end_for_unset());
+                return self.fail_for(&error);
             }
+            self.report(format_args!("{}: {error}", lossy(text).trim()));
             self.status = 1;
             Ok(None)
         })
@@ -690,7 +702,7 @@ impl Shell {
                     };
                     match self.element(name, &key) {
                         Ok(value) => Val::Scalar(value),
-                        Err(message) => return self.fail(format_args!("{message}")),
+                        Err(error) => return self.fail_for(&error),
                     }
                 }
             },
@@ -717,7 +729,7 @@ impl Shell {
             Some("*") => self.base_value(cx, name, Some(&Subscript::Star)),
             Some(key) => match self.element(name, key.as_bytes()) {
                 Ok(value) => Ok(Val::Scalar(value)),
-                Err(message) => self.fail(format_args!("{message}")),
+                Err(error) => self.fail_for(&error),
             },
         }
     }
@@ -761,9 +773,17 @@ impl Shell {
                 Self::emit(cx, &value, out);
                 return Ok(());
             }
-            return self.unset_parameter(name);
+            return if self.options.nounset {
+                self.fail_for(&ArithError::unset(name))
+            } else {
+                Ok(())
+            };
         }
         let value = self.param_value(cx, param, name)?;
+        if self.options.nounset && self.lacks_value(param, name, &value) {
+            let shown = shown_parameter(cx, param, name);
+            return self.fail_for(&ArithError::unset(&shown));
+        }
         let value = match &param.op {
             None | Some(ParamOp::PrefixNames { .. }) => value,
             Some(op) => match self.apply_op(cx, param, name, value, op, out)? {
@@ -771,22 +791,28 @@ impl Shell {
                 None => return Ok(()),
             },
         };
-        self.emit_value(cx, name, value, out)
+        Self::emit_value(cx, value, out);
+        Ok(())
     }
 
-    /// What expanding an unset parameter without a default does: nothing, or an error under
-    /// `set -u`.
-    fn unset_parameter(&mut self, name: &str) -> Exec {
-        if !self.options.nounset {
-            return Ok(());
+    /// Whether `set -u` makes an error of expanding `param`, which stands for `value`.
+    fn lacks_value(&self, param: &Param, name: &str, value: &Val) -> bool {
+        match (&param.op, &param.subscript) {
+            (Some(ParamOp::Test { .. } | ParamOp::PrefixNames { .. }), _) => false,
+            // The length of an array, and of an element of one, is zero if nothing is there.
+            (Some(ParamOp::Length), Some(Subscript::Index(_))) if self.array(name).is_some() => {
+                false
+            }
+            (Some(ParamOp::Length), Some(Subscript::At | Subscript::Star)) => !self.has_value(name),
+            // Bash counts no characters if nothing has run in the background.
+            (Some(ParamOp::Length), None) if name == "!" => false,
+            _ => matches!(value, Val::Scalar(None)),
         }
-        self.report(format_args!("{name}: unbound variable"));
-        Err(self.end_for_unset())
     }
 
     /// How a parameter that has to be set and is not ends what runs: with the shell, or with
     /// the line in a shell that somebody types to and in a startup file.
-    fn end_for_unset(&mut self) -> Flow {
+    pub(crate) fn end_for_unset(&mut self) -> Flow {
         self.status = self.unbound_status();
         // Nor does a file that is read at the start keep the shell from what it was started for.
         let recovers = self.is_interactive() || self.startup_file.is_some();
@@ -797,9 +823,9 @@ impl Shell {
         }
     }
 
-    fn emit_value(&mut self, cx: Cx, name: &str, value: Val, out: &mut Fields) -> Exec {
+    fn emit_value(cx: Cx, value: Val, out: &mut Fields) {
         match value {
-            Val::Scalar(None) => self.unset_parameter(name)?,
+            Val::Scalar(None) => {}
             Val::Scalar(Some(text)) => Self::emit(cx, &text, out),
             Val::List { items, star } => {
                 let joined = |separator: Option<u8>| {
@@ -842,7 +868,6 @@ impl Shell {
                 }
             }
         }
-        Ok(())
     }
 
     /// Applies `op` to `value`. Returns the new value, or `None` if the result has already
