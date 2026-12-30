@@ -2355,6 +2355,13 @@ fn an_escape_right_before_the_sequence_of_a_key_does_not_break_that() {
     // What is pasted would run at its first line if its start were not seen.
     terminal.send("\x1b\x1b[200~echo p:$((1))\recho p:$((2))\x1b[201~");
     terminal.run("", "p:1\r\np:2");
+    // The start of the sequence of another key, which goes no further, is no better.
+    for start in ["\x1b[", "\x1bO", "\x1b[1;"] {
+        terminal.send(&format!(
+            "{start}\x1b[200~echo p:$((1))\recho p:$((2))\x1b[201~"
+        ));
+        terminal.run("", "p:1\r\np:2");
+    }
     // The same for an arrow: it is the key, and not the text `[D`.
     terminal.send("echo ac\x1b\x1b[Db\r");
     terminal.expect("\r\nabc\r\n");
