@@ -1,6 +1,8 @@
-//! The `help` builtin: how each builtin is called.
+//! The `help` builtin: how each builtin is called, and what it does.
 
-use super::print;
+use std::fmt::Write as _;
+
+use super::{print, usage};
 use crate::shell::{Exec, Shell};
 use crate::util::{Bytes, lossy};
 
@@ -136,19 +138,127 @@ const USAGE: &[(&str, &str)] = &[
     ("zsh-defer", "zsh-defer [-12] [-c command | name [arg ...]]"),
 ];
 
-/// `help [-dms] [pattern ...]`: prints how the builtins that match are called.
+/// The page of the manual that says what the builtins do. The descriptions are taken from it
+/// when they are asked for, so that there is one text to keep right.
+const MANUAL: &str = include_str!("../../../../docs/man/ponshbuiltins.md");
+
+/// What the manual says of the builtin `name`: the text below the lines of usage.
+fn manual_entry(name: &str) -> Option<&'static str> {
+    let entry = MANUAL.split("\n## ").skip(1).find_map(|entry| {
+        let (heading, body) = entry.split_once('\n')?;
+        // The code of the heading is what is between every other pair of backticks.
+        let mut names = heading.split('`').skip(1).step_by(2);
+        names.any(|found| found == name).then_some(body)
+    })?;
+    // The last entry of a section ends where the next section starts.
+    let entry = entry.split("\n# ").next()?;
+    let (_, below) = entry.split_once("```\n")?;
+    let (_, text) = below.split_once("```\n")?;
+    Some(text.trim_matches('\n'))
+}
+
+/// Adds a line of the manual to `out` as it reads without its markup.
+fn push_plain(out: &mut String, line: &str) {
+    for (index, piece) in line.split('`').enumerate() {
+        if index % 2 == 1 {
+            // Code is as it is written.
+            out.push_str(piece);
+            continue;
+        }
+        let mut rest = piece;
+        while let Some((before, link)) = rest.split_once("](") {
+            out.extend(before.chars().filter(|c| !matches!(c, '*' | '[')));
+            rest = link.split_once(')').map_or("", |(_, after)| after);
+        }
+        out.extend(rest.chars().filter(|&c| c != '*'));
+    }
+}
+
+/// Adds what the builtin `name` does to `out`, on lines that start with four blanks.
+fn push_description(out: &mut String, name: &str) {
+    let mut code = false;
+    for line in manual_entry(name).unwrap_or_default().lines() {
+        if line.starts_with("```") {
+            code = !code;
+        } else if line.is_empty() {
+            out.push('\n');
+        } else if code {
+            let _ = writeln!(out, "        {line}");
+        } else {
+            out.push_str("    ");
+            push_plain(out, line);
+            out.push('\n');
+        }
+    }
+}
+
+/// The first sentence of what the builtin `name` does.
+fn summary(name: &str) -> String {
+    let text = manual_entry(name).unwrap_or_default();
+    let paragraph = text.split("\n\n").next().unwrap_or_default();
+    let mut plain = String::new();
+    push_plain(&mut plain, &paragraph.replace('\n', " "));
+    if let Some(end) = plain.find(". ") {
+        plain.truncate(end + 1);
+    }
+    plain
+}
+
+/// How `help` writes about a builtin.
+#[derive(Clone, Copy)]
+enum Form {
+    /// The usage and the description.
+    Full,
+    /// `-d`: the name and one sentence.
+    Summary,
+    /// `-m`: like a page of a manual.
+    Page,
+    /// `-s`: the usage alone.
+    Usage,
+}
+
+/// Adds what `help` writes about the builtin `name` to `out`.
+fn push_topic(out: &mut String, name: &str, usage: &str, form: Form) {
+    let _ = match form {
+        Form::Usage | Form::Full => writeln!(out, "{name}: {usage}"),
+        Form::Summary => writeln!(out, "{name} - {}", summary(name)),
+        Form::Page => writeln!(
+            out,
+            "NAME\n    {name} - {}\n\nSYNOPSIS\n    {usage}\n\nDESCRIPTION",
+            summary(name)
+        ),
+    };
+    if matches!(form, Form::Full | Form::Page) {
+        push_description(out, name);
+    }
+    if matches!(form, Form::Page) {
+        out.push_str("\nSEE ALSO\n    ponshbuiltins(1)\n\n");
+    }
+}
+
+/// `help [-dms] [pattern ...]`: prints how the builtins that match are called and what they
+/// do.
 pub(super) fn help(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
-    let mut topics = args.iter().skip(1).map(|arg| lossy(arg)).peekable();
-    while topics
-        .peek()
-        .is_some_and(|arg| arg.len() > 1 && arg.starts_with('-') && arg != "--")
-    {
-        topics.next();
+    let mut form = Form::Full;
+    let mut topics = &args[1..];
+    while let Some((first, rest)) = topics.split_first() {
+        let Some(options) = first.strip_prefix(b"-").filter(|text| !text.is_empty()) else {
+            break;
+        };
+        topics = rest;
+        if options == b"-" {
+            break;
+        }
+        for option in options {
+            form = match option {
+                b'd' => Form::Summary,
+                b'm' => Form::Page,
+                b's' => Form::Usage,
+                _ => return usage(shell, args, "usage: help [-dms] [pattern ...]"),
+            };
+        }
     }
-    if topics.peek().is_some_and(|arg| arg == "--") {
-        topics.next();
-    }
-    let topics: Vec<_> = topics.collect();
+    let topics: Vec<_> = topics.iter().map(|topic| lossy(topic)).collect();
     let mut out = String::new();
     let mut status = 0;
     if topics.is_empty() {
@@ -171,10 +281,7 @@ pub(super) fn help(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             status = 1;
         }
         for (name, usage) in found {
-            out.push_str(name);
-            out.push_str(": ");
-            out.push_str(usage);
-            out.push('\n');
+            push_topic(&mut out, name, usage, form);
         }
     }
     let printed = print(shell, out.as_bytes());

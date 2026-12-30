@@ -17,8 +17,8 @@ not have; they change nothing for a script that was written for bash. The second
 those of bash, with the options that work here. Unless something else is said, the
 status is 0 for success, 1 for a failure and 2 for wrong usage.
 
-A line of usage for each is shown by `help`. For the builtins of bash it is the line
-that bash shows, with options that are not there; this page has those that are.
+`help` shows the text of this page, below a line of usage. For the builtins of bash it is
+the line that bash shows, with options that are not there; this page has those that are.
 
 # BUILTINS OF PONSH
 
@@ -486,10 +486,12 @@ prints what is remembered and `-p` says where a name is.
 ## `help`
 
 ```
-help [pattern ...]
+help [-dms] [pattern ...]
 ```
 
-Prints a line of usage for the builtins whose name is *pattern*, or starts with it.
+Prints how the builtins are called whose name is *pattern*, or starts with it, and what
+this page says of them. `-s` prints the usage alone, `-d` one sentence, and `-m` what
+looks like a page of a manual. Without a pattern the usage of all is printed.
 
 ## `history`
 

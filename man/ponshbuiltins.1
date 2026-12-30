@@ -11,7 +11,7 @@ The second has those of bash, with the options that work here.
 Unless something else is said, the status is 0 for success, 1 for a
 failure and 2 for wrong usage.
 .PP
-A line of usage for each is shown by \f[B]help\f[R].
+\f[B]help\f[R] shows the text of this page, below a line of usage.
 For the builtins of bash it is the line that bash shows, with options
 that are not there; this page has those that are.
 .SH BUILTINS OF PONSH
@@ -522,11 +522,14 @@ what is remembered and \f[B]\-p\f[R] says where a name is.
 .SS \f[B]help\f[R]
 .IP
 .EX
-help [pattern ...]
+help [\-dms] [pattern ...]
 .EE
 .PP
-Prints a line of usage for the builtins whose name is \f[I]pattern\f[R],
-or starts with it.
+Prints how the builtins are called whose name is \f[I]pattern\f[R], or
+starts with it, and what this page says of them.
+\f[B]\-s\f[R] prints the usage alone, \f[B]\-d\f[R] one sentence, and
+\f[B]\-m\f[R] what looks like a page of a manual.
+Without a pattern the usage of all is printed.
 .SS \f[B]history\f[R]
 .IP
 .EX
