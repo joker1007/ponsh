@@ -490,21 +490,7 @@ impl Shell {
     /// start as the environment of the process.
     #[must_use]
     pub fn new(name: Vec<u8>, args: Vec<Vec<u8>>) -> Self {
-        let mut vars = Vars::default();
-        let mut functions = Vec::new();
-        for (key, value) in std::env::vars_os() {
-            let key = key.into_vec();
-            // The way bash hands a function on to the shells it starts.
-            let function = key.strip_prefix(b"BASH_FUNC_");
-            if let Some(name) = function.and_then(|name| name.strip_suffix(b"%%")) {
-                functions.push((name.to_vec(), value.into_vec()));
-            } else if is_name(&key) {
-                let var = vars.entry(&String::from_utf8_lossy(&key));
-                var.value = Some(Value::Scalar(value.into_vec()));
-                var.exported = true;
-                vars.exports_changed();
-            }
-        }
+        let (vars, functions) = Self::read_environment();
         let pid = ponsh_sys::pid();
         let mut shell = Shell {
             vars,
@@ -592,6 +578,26 @@ impl Shell {
             shell.import_function(&name, &definition);
         }
         shell
+    }
+
+    /// The variables of the environment, and the names and definitions of the functions in it.
+    fn read_environment() -> (Vars, Vec<(Bytes, Bytes)>) {
+        let mut vars = Vars::default();
+        let mut functions = Vec::new();
+        for (key, value) in std::env::vars_os() {
+            let key = key.into_vec();
+            // The way bash hands a function on to the shells it starts.
+            let function = key.strip_prefix(b"BASH_FUNC_");
+            if let Some(name) = function.and_then(|name| name.strip_suffix(b"%%")) {
+                functions.push((name.to_vec(), value.into_vec()));
+            } else if is_name(&key) {
+                let var = vars.entry(&String::from_utf8_lossy(&key));
+                var.value = Some(Value::Scalar(value.into_vec()));
+                var.exported = true;
+                vars.exports_changed();
+            }
+        }
+        (vars, functions)
     }
 
     fn init_vars(&mut self) {
