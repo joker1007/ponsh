@@ -134,6 +134,8 @@ pub(crate) struct Parser<'s> {
     pub(crate) regex: bool,
     /// Inside an array literal.
     pub(crate) array: bool,
+    /// Inside the body of a here-document, but not in a command substitution of it.
+    pub(crate) in_heredoc: bool,
     pub(crate) extglob: bool,
     pub(crate) pending: Vec<PendingHereDoc>,
     pub(crate) heredocs: Vec<HereDoc>,
@@ -236,6 +238,7 @@ impl<'s> Parser<'s> {
             cond: false,
             regex: false,
             array: false,
+            in_heredoc: false,
             extglob: options.extglob,
             pending: Vec::new(),
             heredocs: Vec::new(),

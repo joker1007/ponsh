@@ -459,3 +459,16 @@ in f 1
 foo goo
 last
 ## END
+
+#### double quotes in an expansion of a here-document leave dollar quotes alone
+x=1; unset e
+cat <<END
+${e:-"${e:-$'b'}"} ${x:+"${x:+$'b'}"}
+$(echo "${e:-$'\x41'}")
+END
+echo "${e:-"${e:-$'\x41'}"}"
+## STDOUT:
+$'b' $'b'
+A
+A
+## END

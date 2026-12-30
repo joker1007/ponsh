@@ -995,8 +995,8 @@ impl Parser<'_> {
                 }
                 b'$' => {
                     let quoting = match mode {
-                        Mode::DoubleQuote => Quoting::Double,
-                        Mode::HereDoc => Quoting::Text,
+                        Mode::DoubleQuote if !self.in_heredoc => Quoting::Double,
+                        Mode::DoubleQuote | Mode::HereDoc => Quoting::Text,
                         Mode::Param { quoting, .. } if single => quoting.in_single(),
                         Mode::Param { quoting, .. } => quoting,
                         Mode::Normal | Mode::Regex | Mode::Arith(_) => Quoting::Open,
@@ -1300,6 +1300,7 @@ impl Parser<'_> {
             mem::take(&mut self.cond),
             mem::take(&mut self.regex),
             mem::take(&mut self.array),
+            mem::take(&mut self.in_heredoc),
         );
         let pending = mem::take(&mut self.pending);
         let position = (
@@ -1316,7 +1317,7 @@ impl Parser<'_> {
                 _ => parser.fail(token.span, ParseErrorKind::Unexpected("`)`")),
             }
         });
-        (self.cond, self.regex, self.array) = flags;
+        (self.cond, self.regex, self.array, self.in_heredoc) = flags;
         (self.position, self.redirect_target) = position;
         self.pending = pending;
         result
@@ -1542,7 +1543,10 @@ impl Parser<'_> {
                 };
                 Word { span, parts }
             } else {
-                self.within(body_start, body_end, |parser| parser.word(Mode::HereDoc))?
+                let around = mem::replace(&mut self.in_heredoc, true);
+                let body = self.within(body_start, body_end, |parser| parser.word(Mode::HereDoc));
+                self.in_heredoc = around;
+                body?
             };
             let heredoc = &mut self.heredocs[pending.index];
             heredoc.body = body;
