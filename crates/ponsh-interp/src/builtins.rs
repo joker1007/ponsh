@@ -8,7 +8,7 @@
 use crate::escape::{self, Dialect};
 use crate::exec::{Assign, Extent, Rhs};
 use crate::interactive::CommandSearch;
-use crate::shell::{Exec, Flow, Shell};
+use crate::shell::{Exec, Flow, Shell, TrapStatus};
 use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int};
 use crate::vars::{Hidden, Value, Var};
 use std::fmt::Write as _;
@@ -433,7 +433,11 @@ fn count_operand(shell: &Shell, args: &[Bytes], default: i64) -> Result<i64, i32
 }
 
 fn exit(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
-    let status = match count_operand(shell, args, i64::from(shell.status)) {
+    let last = match shell.trap_status {
+        TrapStatus::None => shell.status,
+        TrapStatus::Passing(status) | TrapStatus::Ending(status) => status,
+    };
+    let status = match count_operand(shell, args, i64::from(last)) {
         Ok(status) => (status & 0xff) as i32,
         Err(status) => status,
     };

@@ -110,14 +110,11 @@ read ... <&-
 # An assignment in front of `export` is gone after it.
 x=a export
 
-# The status of a script whose EXIT trap fails or calls `exit`.
-status: EXIT
-
 # The DEBUG trap runs less often than in bash, as for the conditions of loops.
 stdout: DEBUG
 
-# A trap for EXIT that a part of a pipeline sets decides its status.
-EXIT ... |
+# A signal that ends the shell does not run the trap for EXIT first.
+EXIT ... kill -s
 
 # ${!x} without a name in x is empty.
 ${!x}

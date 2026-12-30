@@ -23,7 +23,7 @@ use crate::builtins;
 use crate::capture::Started;
 use crate::jobs::{Ground, Launch, wait_for};
 use crate::redirect::FIRST_PRIVATE_FD;
-use crate::shell::{Chunk, Exec, Flow, Function, Position, Ran, Shell};
+use crate::shell::{Chunk, Exec, Flow, Function, Position, Ran, Shell, TrapStatus};
 use crate::util::{Bytes, c_string, describe, lossy, parse_int};
 use crate::vars::{Hidden, Value};
 
@@ -255,6 +255,7 @@ impl Shell {
             && !self.options.noexec
         {
             let status = self.status;
+            self.trap_status = TrapStatus::Ending(status);
             if self.run_text(&command) != Err(Flow::Exit) {
                 self.status = status;
             }
@@ -263,13 +264,16 @@ impl Shell {
     }
 
     /// Runs the command of a trap that comes in front of or after `interrupted`, which
-    /// `BASH_COMMAND` is meanwhile. The status is afterwards what it was before.
-    fn run_trap_command(&mut self, command: &[u8], interrupted: Bytes) -> Exec {
+    /// `BASH_COMMAND` is meanwhile, and in which `exit` gives the status `found`. The status is
+    /// afterwards what it was before.
+    fn run_trap_command(&mut self, command: &[u8], interrupted: Bytes, found: TrapStatus) -> Exec {
         let status = self.status;
         let lines_before = self.line_number() - 1;
         self.trap_command = Some(interrupted);
         self.trap_running = true;
+        let around = std::mem::replace(&mut self.trap_status, found);
         let result = self.run_any_lines(command, Extent::Nested, lines_before);
+        self.trap_status = around;
         let result = result.map(|_| ());
         self.trap_running = false;
         self.trap_command = None;
@@ -287,7 +291,13 @@ impl Shell {
         match self.traps.get(name).cloned() {
             Some(command) => {
                 let interrupted = self.current_command();
-                self.run_trap_command(&command, interrupted)
+                // As in bash, `exit` in the trap `DEBUG` gives the status of that trap.
+                let found = if name == "DEBUG" {
+                    TrapStatus::None
+                } else {
+                    TrapStatus::Passing(self.status)
+                };
+                self.run_trap_command(&command, interrupted, found)
             }
             None => Ok(()),
         }
@@ -314,7 +324,8 @@ impl Shell {
             Err(Flow::Return) => self.status = self.status_before_return,
             Err(_) => return result,
         }
-        self.run_trap_command(&command, interrupted)?;
+        let found = TrapStatus::Passing(self.status);
+        self.run_trap_command(&command, interrupted, found)?;
         self.status = status;
         result
     }
@@ -332,7 +343,10 @@ impl Shell {
                 continue;
             };
             let status = self.status;
-            self.run_text(&command)?;
+            let around = std::mem::replace(&mut self.trap_status, TrapStatus::Passing(status));
+            let result = self.run_text(&command);
+            self.trap_status = around;
+            result?;
             self.status = status;
         }
         Ok(())
@@ -349,6 +363,7 @@ impl Shell {
     pub(crate) fn enter_subshell(&mut self) {
         self.subshell = true;
         self.subshell_depth += 1;
+        self.trap_status = TrapStatus::None;
         if self.parent_traps.is_none() {
             self.parent_traps = Some(self.traps.clone());
         }
@@ -1749,7 +1764,9 @@ impl Shell {
         self.call_stack.push(Rc::clone(function));
         // The trap runs for the call and once more in the function.
         let entered = match (debug, self.traps.get("DEBUG").cloned()) {
-            (Some(call), Some(trap)) if !self.trap_running => self.run_trap_command(&trap, call),
+            (Some(call), Some(trap)) if !self.trap_running => {
+                self.run_trap_command(&trap, call, TrapStatus::None)
+            }
             _ => Ok(()),
         };
         let mut result = entered.and_then(|()| self.run_command(&function.chunk, &function.body));
