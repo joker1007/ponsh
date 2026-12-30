@@ -296,6 +296,9 @@ impl Shell {
     /// when they come from a file; this is the entry point that does the same.
     pub fn run_command_string(&mut self, source: &[u8]) -> i32 {
         self.command_string = true;
+        self.command_text = Some(source.to_vec());
+        // One that came with the environment is about another shell.
+        self.vars.remove("BASH_EXECUTION_STRING");
         self.run(source)
     }
 
@@ -2480,6 +2483,9 @@ impl Shell {
         let name = self.resolve(name).into_owned();
         if self.vars.get(&name).is_some_and(|var| var.readonly) {
             return Err(ArithError::new(format!("{name}: readonly variable")));
+        }
+        if let Some(computed) = self.computed(&name).filter(|found| found.is_array()) {
+            return self.assign_computed_elements(computed, items);
         }
         let associative = matches!(
             self.vars.get(&name).and_then(|var| var.value.as_ref()),

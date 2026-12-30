@@ -1,7 +1,7 @@
 //! The state of a shell and access to its variables.
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
@@ -15,6 +15,7 @@ use ponsh_syntax::ast::{Command, HereDoc, RedirectTarget};
 use ponsh_syntax::{ParseOptions, Span};
 use ponsh_sys::Pid;
 
+use crate::computed::Computed;
 use crate::jobs::Jobs;
 use crate::util::{Bytes, FastMap, int_bytes, is_name, lossy, parse_int};
 use crate::vars::{Value, Var, Vars};
@@ -480,6 +481,12 @@ pub struct Shell {
     pub(crate) pipestatus: Vec<i32>,
     /// Whether the shell runs the argument of `-c`.
     pub(crate) command_string: bool,
+    /// The argument of `-c`.
+    pub(crate) command_text: Option<Bytes>,
+    /// The arguments of the shell, once something has asked for them; see `computed`.
+    pub(crate) first_arguments: OnceCell<Vec<Bytes>>,
+    /// The computed variables that were unset.
+    pub(crate) forgotten: Vec<Computed>,
     /// The status of the last command substitution of the command being expanded.
     pub(crate) substitution_status: Option<i32>,
     /// Whether this process is a subshell of the shell that was started.
@@ -584,6 +591,9 @@ impl Shell {
             arith_cache: FastMap::default(),
             pipestatus: Vec::new(),
             command_string: false,
+            command_text: None,
+            first_arguments: OnceCell::new(),
+            forgotten: Vec::new(),
             substitution_status: None,
             subshell: false,
             login: false,
@@ -819,7 +829,10 @@ impl Shell {
             "BASH_LINENO" => self.innermost_frame()?.line,
             _ => {
                 let name = self.resolve(name);
-                let var = self.vars.get(&name)?;
+                let Some(var) = self.vars.get(&name) else {
+                    let values = self.computed_values(self.computed(&name)?);
+                    return values.into_iter().next().map(Cow::Owned);
+                };
                 return var.scalar().map(Cow::Borrowed);
             }
         };
@@ -950,7 +963,9 @@ impl Shell {
                     .map(|&status| int_bytes(i64::from(status)))
                     .collect(),
             ),
-            _ => None,
+            _ => self
+                .computed(name)
+                .map(|computed| self.computed_values(computed)),
         }
     }
 
@@ -1024,8 +1039,12 @@ impl Shell {
             let index = arith::eval_text(subscript, self)?;
             let found = usize::try_from(index)
                 .ok()
-                .and_then(|index| items.into_iter().nth(index));
-            return Ok(found);
+                // A negative index counts back from one past the last element.
+                .or_else(|| {
+                    let back = usize::try_from(index.unsigned_abs()).ok()?;
+                    items.len().checked_sub(back)
+                });
+            return Ok(found.and_then(|index| items.into_iter().nth(index)));
         }
         let name = self.resolve(name).into_owned();
         let key = self.key(&name, subscript)?;
@@ -1074,8 +1093,19 @@ impl Shell {
         append: bool,
     ) -> Result<(), ArithError> {
         let name = self.resolve(name).into_owned();
-        if self.vars.get(&name).is_some_and(|var| var.readonly) {
-            return Err(ArithError::new(format!("{name}: readonly variable")));
+        match self.vars.get(&name) {
+            Some(var) if var.readonly => {
+                return Err(ArithError::new(format!("{name}: readonly variable")));
+            }
+            Some(_) => {}
+            None => {
+                if let Some(computed) = self.computed(&name) {
+                    if computed.is_array() {
+                        return self.assign_computed(computed, subscript, value, append);
+                    }
+                    self.settle_computed(&name, computed);
+                }
+            }
         }
         let key = match subscript {
             Some(subscript) => Some(self.key(&name, subscript)?),
@@ -1162,6 +1192,9 @@ impl Shell {
 
     /// Replaces `name` with an indexed array of `values`.
     pub(crate) fn set_array(&mut self, name: &str, values: impl IntoIterator<Item = Bytes>) {
+        if self.computed(name).is_some_and(Computed::is_array) {
+            return;
+        }
         let elements = (0..).zip(values).collect();
         let var = self.vars.entry(name);
         if !var.readonly {
@@ -1178,6 +1211,7 @@ impl Shell {
             )));
         }
         let Some(subscript) = subscript else {
+            self.forget_computed(name)?;
             self.vars.unset(name);
             return Ok(());
         };

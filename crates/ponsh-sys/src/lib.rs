@@ -802,6 +802,37 @@ pub fn group_ids() -> (u32, u32) {
     unsafe { (libc::getgid(), libc::getegid()) }
 }
 
+/// The groups this process is in, with its real group first.
+#[must_use]
+pub fn groups() -> Vec<u32> {
+    let mut groups: Vec<libc::gid_t> = Vec::new();
+    loop {
+        // SAFETY: with a size of zero, getgroups writes nothing and returns how many there are.
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        groups.resize(usize::try_from(count).unwrap_or(0), 0);
+        let Ok(size) = c_int::try_from(groups.len()) else {
+            break;
+        };
+        // SAFETY: `groups` has room for `size` groups, and getgroups writes no more than that.
+        let count = unsafe { libc::getgroups(size, groups.as_mut_ptr()) };
+        if let Ok(count) = usize::try_from(count) {
+            groups.truncate(count);
+            break;
+        }
+        // It fails when there are more than a moment ago.
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) {
+            groups.clear();
+            break;
+        }
+    }
+    let (own, _) = group_ids();
+    match groups.iter().position(|&group| group == own) {
+        Some(place) => groups.swap(0, place),
+        None => groups.insert(0, own),
+    }
+    groups
+}
+
 /// Returns whether this process may access `path` in the given way.
 #[must_use]
 pub fn can_access(path: &CStr, access: Access) -> bool {

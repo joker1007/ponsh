@@ -108,13 +108,6 @@ message: let
 
 # ==== What is to be fixed. The numbers are those of the issues on GitHub. ====
 
-# #18
-# Variables that bash has and ponsh does not are unset, and so an error under `set -u`.
-set -u ... BASH_ARGV
-set -u ... BASH_EXECUTION_STRING
-set -u ... DIRSTACK
-set -u ... GROUPS
-
 # #21
 # Text with control characters: `declare -p` does not quote it with $'...'.
 stdout: $( ... declare -p x

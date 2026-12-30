@@ -12,6 +12,7 @@ use ponsh_syntax::ast::{
     WordPart, WordPartKind,
 };
 
+use crate::computed::Computed;
 use crate::escape::{self, Dialect};
 use crate::fields::{Field, Fields};
 use crate::interactive::Marks;
@@ -801,7 +802,9 @@ impl Shell {
 
     fn param_value(&mut self, cx: Cx, param: &Param, name: &str) -> Exec<Val> {
         if let Some(ParamOp::PrefixNames { at }) = &param.op {
-            let names = self.vars.names_with_prefix(name);
+            let mut names = self.vars.names_with_prefix(name);
+            names.extend(self.computed_names(name));
+            names.sort_unstable();
             return Ok(Val::List {
                 items: names
                     .into_iter()
@@ -1230,7 +1233,8 @@ impl Shell {
     pub(crate) fn attribute_flags(&self, name: &str) -> Bytes {
         let name = self.resolve(name);
         let Some(var) = self.vars.get(&name) else {
-            return Bytes::new();
+            let array = self.computed(&name).is_some_and(Computed::is_array);
+            return if array { b"a".to_vec() } else { Bytes::new() };
         };
         let flags = [
             (matches!(var.value, Some(Value::Indexed(_))), b'a'),

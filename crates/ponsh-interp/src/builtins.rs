@@ -18,6 +18,7 @@ use std::fmt::Write as _;
 
 mod complete;
 mod dirs;
+pub(crate) use dirs::listed as directory_stack;
 mod extra;
 pub(crate) use extra::ZSH_OPTIONS_ON;
 mod fc;
@@ -2473,6 +2474,11 @@ pub(crate) fn declare(
             for operand in &operands {
                 if let Some(var) = shell.vars.get(&operand.name) {
                     lines.push(declaration(&operand.name, var));
+                } else if let Some(computed) = shell.computed(&operand.name) {
+                    shell.settle_computed(&operand.name, computed);
+                    let var = shell.vars.get(&operand.name);
+                    lines.extend(var.map(|var| declaration(&operand.name, var)));
+                    shell.vars.remove(&operand.name);
                 } else {
                     shell.report(format_args!(
                         "{}: {}: not found",
@@ -2523,6 +2529,29 @@ pub(crate) fn declare(
             ));
             status = 1;
             continue;
+        }
+        if let Some(computed) = shell.computed(name) {
+            if local && !computed.can_be_local() {
+                shell.report(format_args!(
+                    "{}: {name}: variable may not be assigned value",
+                    lossy(command)
+                ));
+                status = 1;
+                continue;
+            }
+            if !local && computed.is_constant() && (set.readonly || !computed.is_array()) {
+                shell.settle_computed(name, computed);
+            } else if !local {
+                if let Some(Rhs::Scalar(value)) = operand.value {
+                    let subscript = operand.subscript.as_deref();
+                    if let Err(error) =
+                        shell.assign_computed(computed, subscript, value, operand.append)
+                    {
+                        return shell.fail_for(&error);
+                    }
+                }
+                continue;
+            }
         }
         let keeps = (set.exported || set.readonly) && !unexport;
         let array = matches!(operand.value, Some(Rhs::Array(_)));
