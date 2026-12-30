@@ -19,7 +19,7 @@ spec = target/release/ponsh-spec
 .PHONY: help release release-mit pgo install install-pgo \
 	install-man man man-check check fmt lint test spec spec-bash spec-completion spec-tools doc lean fuzz fuzz-diff \
 	bench bench-scripts bench-syscalls bench-interactive bench-summary \
-	bench-compare
+	bench-compare fail-calls
 
 help: ## this list
 	@awk -F ':.*## ' '/^[a-z-]+:.*## / { printf "  make %-18s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -64,6 +64,11 @@ lint: ## clippy, with warnings as errors
 # once; without the models they are skipped.
 test: ## the tests of every crate
 	cargo test --workspace
+
+# Not part of `make check`, which tries part of the refusals. Needs strace; without it no
+# call is made to fail.
+fail-calls: ## makes the system calls fail that are listed in tests/failures.rs
+	cargo test --package ponsh --test failures -- --include-ignored --nocapture
 
 doc: ## the documentation, with warnings as errors
 	RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
