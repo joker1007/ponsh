@@ -112,7 +112,7 @@ Measured on the author's machine against bash 5.3, zsh 5.9 and dash. The scripts
 | loop | 175 | 105 | 686 | 779 | 273 |
 | function calls | 193 | 138 | 681 | 1252 | 178 |
 | string operations | 276 | 176 | 994 | 803 | 492 |
-| word splitting | 148 | 99 | 505 | 77 | 162 |
+| word splitting | 148 | 99 | 505 | 360 | 162 |
 | glob | 82 | 68 | 380 | 468 | 299 |
 | `x=$(echo a)`, 2000 times | 3.1 | 2.3 | 757 | 580 | 360 |
 | `x=$(f a b)`, a function, 2000 times | 41 | 39 | 827 | 715 | 438 |
