@@ -1663,10 +1663,15 @@ pub fn read_once(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
 /// Returns the system's error, or one of the kind [`io::ErrorKind::Interrupted`] for such a
 /// signal.
 pub fn read_stored(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
-    if ending_signal().is_some() {
-        return Err(io::ErrorKind::Interrupted.into());
+    loop {
+        if ending_signal().is_some() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match read_now(fd, buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
     }
-    read_now(fd, buffer)
 }
 
 fn read_now(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {

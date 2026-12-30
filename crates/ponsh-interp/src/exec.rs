@@ -2410,11 +2410,11 @@ pub(crate) fn read_until_error(fd: Fd) -> (Bytes, io::Result<()>) {
     (output, result)
 }
 
-/// Like [`read_to_end`], for a file that is stored, which is read without ever waiting.
-pub(crate) fn read_stored_to_end(fd: Fd) -> Bytes {
+/// Like [`read_until_error`], for a file that is stored, which is read without ever waiting.
+pub(crate) fn read_stored_until_error(fd: Fd) -> (Bytes, io::Result<()>) {
     let mut output = Bytes::new();
-    let _ = read_into(fd, &mut output, ponsh_sys::read_stored);
-    output
+    let result = read_into(fd, &mut output, ponsh_sys::read_stored);
+    (output, result)
 }
 
 /// The contents of the file at `path`. Unlike with [`std::fs::read`], a signal that is to end
