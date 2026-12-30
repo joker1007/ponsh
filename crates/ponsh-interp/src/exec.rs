@@ -787,7 +787,20 @@ impl Shell {
 
     /// Runs `command`, the last of a pipeline, in the shell itself, reading from `input`.
     fn run_last_pipe(&mut self, chunk: &Chunk, command: &Command, input: Option<Fd>) -> Exec {
-        let saved = self.own_fds.copy(ponsh_sys::STDIN, SAVED_FDS_FROM).ok();
+        let saved = if ponsh_sys::is_open(ponsh_sys::STDIN) {
+            match self.own_fds.copy(ponsh_sys::STDIN, SAVED_FDS_FROM) {
+                Ok(saved) => Some(saved),
+                // Reading from the pipe anyway would lose the standard input for good.
+                Err(error) => {
+                    input.into_iter().for_each(ponsh_sys::close);
+                    self.report(format_args!("{}: {}", ponsh_sys::STDIN, describe(&error)));
+                    self.status = 1;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
         if let Some(input) = input {
             let _ = ponsh_sys::dup2(input, ponsh_sys::STDIN);
             ponsh_sys::close(input);
@@ -1895,7 +1908,11 @@ impl Shell {
             return Ok(output);
         }
         let (read, write) = self.pipe()?;
-        match self.fork()? {
+        let fork = self.fork().inspect_err(|_| {
+            ponsh_sys::close(read);
+            ponsh_sys::close(write);
+        })?;
+        match fork {
             Fork::Child => {
                 ponsh_sys::close(read);
                 let _ = ponsh_sys::dup2(write, ponsh_sys::STDOUT);
@@ -1964,12 +1981,16 @@ impl Shell {
         let path = self.expand_string(chunk, word)?;
         match ponsh_sys::open(&c_string(&path), ponsh_sys::OpenMode::Read) {
             Ok(fd) => {
-                let mut output = read_to_end(fd);
+                let (mut output, result) = read_until_error(fd);
                 ponsh_sys::close(fd);
                 self.end_if_told();
-                finish_substitution(&mut output);
                 self.status = 0;
-                self.substitution_status = Some(0);
+                if let Err(error) = result {
+                    self.report(format_args!("{}: {}", lossy(&path), describe(&error)));
+                    self.status = 1;
+                }
+                finish_substitution(&mut output);
+                self.substitution_status = Some(self.status);
                 Ok(Some(output))
             }
             Err(error) => {
@@ -1995,7 +2016,11 @@ impl Shell {
             ProcessDirection::In => (read, write, ponsh_sys::STDOUT),
             ProcessDirection::Out => (write, read, ponsh_sys::STDIN),
         };
-        match self.fork()? {
+        let fork = self.fork().inspect_err(|_| {
+            ponsh_sys::close(read);
+            ponsh_sys::close(write);
+        })?;
+        match fork {
             Fork::Child => {
                 ponsh_sys::close(ours);
                 let _ = ponsh_sys::dup2(theirs, their_target);
@@ -2375,16 +2400,21 @@ fn command_text(chunk: &Chunk, command: &Command) -> String {
 
 /// What can be read from `fd`, up to the end or an error.
 pub(crate) fn read_to_end(fd: Fd) -> Bytes {
-    let mut output = Bytes::new();
-    let _ = read_into(fd, &mut output, ponsh_sys::read);
-    output
+    read_until_error(fd).0
 }
 
-/// Like [`read_to_end`], for a file that is stored, which is read without ever waiting.
-pub(crate) fn read_stored_to_end(fd: Fd) -> Bytes {
+/// What can be read from `fd`, and the error that ended it before the end, if one did.
+pub(crate) fn read_until_error(fd: Fd) -> (Bytes, io::Result<()>) {
     let mut output = Bytes::new();
-    let _ = read_into(fd, &mut output, ponsh_sys::read_stored);
-    output
+    let result = read_into(fd, &mut output, ponsh_sys::read);
+    (output, result)
+}
+
+/// Like [`read_until_error`], for a file that is stored, which is read without ever waiting.
+pub(crate) fn read_stored_until_error(fd: Fd) -> (Bytes, io::Result<()>) {
+    let mut output = Bytes::new();
+    let result = read_into(fd, &mut output, ponsh_sys::read_stored);
+    (output, result)
 }
 
 /// The contents of the file at `path`. Unlike with [`std::fs::read`], a signal that is to end

@@ -40,6 +40,7 @@ zsh で使っていた機能と補完の水準を保ったまま、zsh より桁
 |---|---|
 | `make check` | 変更が通すべきもの (fmt、clippy、テスト、doc、man、spec) |
 | `make spec-bash` | 同じ spec を bash で流す。spec を足したら必ず通す |
+| `make fail-calls` | 短いコマンドの中で、決めた種類のシステムコールを順に失敗させる。リダイレクト、パイプ、fork、読み書きを変えたら流す。strace がないと何も試さずに通る |
 | `make fuzz-diff FUZZ_TIME=秒 JOBS=並列 [SEED=番号]` | 作ったスクリプトを bash と比べる。違いが見つかると失敗で終わる |
 | `make fuzz FUZZ_TIME=秒` | 構文解析器のファジング |
 | `make spec-tools` / `make spec-completion` | 外部ツールの初期化 / bash-completion のテスト (取得にネットワークが要る) |

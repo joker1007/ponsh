@@ -49,3 +49,62 @@ fn a_descriptor_of_the_shell_is_not_one_that_a_script_can_copy() {
     let script = "{ echo copied >&10; } 2>/dev/null 9>/dev/null || echo closed";
     assert_eq!(output(script), "closed\n");
 }
+
+#[test]
+fn a_file_that_cannot_be_read_to_its_end_is_an_error() {
+    // Other shells lose the lines without a word.
+    for command in ["mapfile x </", "mapfile -n 1 x </", "x=$(</)"] {
+        let script = format!("exec 2>message; {command}; echo $?; [ -s message ] && echo told");
+        assert_eq!(output(&script), "1\ntold\n", "{command}");
+    }
+}
+
+#[test]
+fn a_descriptor_whose_number_no_variable_takes_is_closed() {
+    for redirect in ["{r}>out", "{r}<&0", "{a[z]}>out"] {
+        let script = format!(
+            "exec 2>/dev/null; readonly r=1; z=1/0; before=(/proc/$$/fd/*)
+            eval 'exec {redirect}'
+            eval 'true {redirect}'
+            after=(/proc/$$/fd/*); echo \"${{before[*]##*/}}\"; echo \"${{after[*]##*/}}\""
+        );
+        let output = output(&script);
+        let (before, after) = output.trim_end().split_once('\n').expect("two lines");
+        assert_eq!(before, after, "{redirect}");
+    }
+}
+
+/// What the shell has open after `command` ran with only `limit` descriptors, and what it
+/// had open before.
+fn left_open(limit: u32, command: &str) -> (String, String) {
+    let script = format!(
+        "exec 2>/dev/null; before=(/proc/$$/fd/*); ulimit -Sn {limit}; {command}; ulimit -Sn 64
+        after=(/proc/$$/fd/*); echo \"${{before[*]##*/}}\"; echo \"${{after[*]##*/}}\""
+    );
+    let output = output(&script);
+    let (before, after) = output.trim_end().split_once('\n').expect("two lines");
+    (before.to_owned(), after.to_owned())
+}
+
+#[test]
+fn a_redirection_that_cannot_be_undone_later_leaves_nothing_open() {
+    // There is a number for the file, but none for the copy of what it takes the place of.
+    for command in [
+        "echo a >out",
+        "echo a >out >out",
+        "echo a &>out",
+        "read -r x <<<a",
+        "true 99999999999>out",
+    ] {
+        let (before, after) = left_open(10, command);
+        assert_eq!(before, after, "{command}");
+    }
+}
+
+#[test]
+fn a_pipeline_whose_end_the_shell_cannot_run_leaves_the_input_alone() {
+    let script = "shopt -s lastpipe; exec </dev/null 2>/dev/null; ulimit -Sn 10
+        echo a | read -r x; status=$?; ulimit -Sn 64
+        [ /proc/$$/fd/0 -ef /dev/null ] && echo \"kept $status\"";
+    assert_eq!(output(script), "kept 1\n");
+}

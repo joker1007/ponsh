@@ -19,6 +19,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # Without it the tests that count processes or make system calls fail are skipped.
+      - run: sudo apt-get update && sudo apt-get install --yes strace
       - run: cargo test --workspace --all-features
       - run: cargo doc --workspace --no-deps
         env:

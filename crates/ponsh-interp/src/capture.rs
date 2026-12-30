@@ -16,7 +16,7 @@ use ponsh_syntax::ast::{
 use ponsh_sys::{Fd, Strings};
 
 use crate::builtins;
-use crate::exec::{read_stored_to_end, read_to_end};
+use crate::exec::{read_stored_until_error, read_to_end};
 use crate::jobs::Launch;
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Chunk, Exec, Flow, Function, Shell};
@@ -230,7 +230,8 @@ impl Shell {
         })
     }
 
-    /// Puts standard output back, and returns what was written to the file in its place.
+    /// Puts standard output back, and returns what was written to the file in its place. If
+    /// that cannot be read, the status is that of a failure, after a message.
     fn close_capture(&mut self, capture: &Capture) -> Bytes {
         match capture.kept {
             Some(kept) => {
@@ -240,13 +241,17 @@ impl Shell {
             None => ponsh_sys::close(ponsh_sys::STDOUT),
         }
         let file = self.own_fds.now(capture.file);
-        let output = match ponsh_sys::rewind(file) {
-            Ok(()) => read_stored_to_end(file),
-            Err(_) => Bytes::new(),
+        let (output, result) = match ponsh_sys::rewind(file) {
+            Ok(()) => read_stored_until_error(file),
+            Err(error) => (Bytes::new(), Err(error)),
         };
         self.own_fds.close(capture.file);
         // The output was not read then, and no command is to run without it.
         self.end_if_told();
+        if let Err(error) = result {
+            self.report(format_args!("command substitution: {}", describe(&error)));
+            self.status = 1;
+        }
         output
     }
 
