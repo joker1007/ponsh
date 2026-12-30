@@ -146,11 +146,6 @@ trap 'trap
 # `trap` lists the signals after DEBUG and the like.
 USR1 ... DEBUG\ntrap
 
-# A regular expression that is wrong gives 1 in place of 2.
-=~ ?
-=~ *
-=~ $x
-
 # `unset` of an element makes the array.
 unset 'a[0]'
 

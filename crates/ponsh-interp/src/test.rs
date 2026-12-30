@@ -11,6 +11,36 @@ use ponsh_sys::{Access, Case, Regex};
 use crate::shell::{Chunk, Exec, Shell};
 use crate::util::{Bytes, c_string, lossy, os_str, parse_int};
 
+/// What the expression of `[[ ]]`, or a part of it, comes to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Holds,
+    Fails,
+    /// A regular expression in it is wrong. It counts as failing, with a status of its own.
+    Invalid,
+}
+
+impl Verdict {
+    /// The status that `[[ ]]` gives for it.
+    pub(crate) fn status(self) -> i32 {
+        match self {
+            Verdict::Holds => 0,
+            Verdict::Fails => 1,
+            Verdict::Invalid => 2,
+        }
+    }
+}
+
+impl From<bool> for Verdict {
+    fn from(holds: bool) -> Self {
+        if holds {
+            Verdict::Holds
+        } else {
+            Verdict::Fails
+        }
+    }
+}
+
 /// Returns whether `path` is a regular file this process may execute.
 pub(crate) fn is_executable_file(path: &[u8]) -> bool {
     fs::metadata(os_str(path)).is_ok_and(|file| file.is_file())
@@ -141,16 +171,30 @@ impl Shell {
     }
 
     /// Evaluates the expression of `[[ ]]`.
-    pub(crate) fn eval_cond(&mut self, chunk: &Chunk, expression: &CondExpr) -> Exec<bool> {
-        Ok(match expression {
+    pub(crate) fn eval_cond(&mut self, chunk: &Chunk, expression: &CondExpr) -> Exec<Verdict> {
+        let holds = match expression {
+            // The part that decides gives the verdict.
             CondExpr::Or(left, right) => {
-                self.eval_cond(chunk, left)? || self.eval_cond(chunk, right)?
+                return match self.eval_cond(chunk, left)? {
+                    Verdict::Holds => Ok(Verdict::Holds),
+                    Verdict::Fails | Verdict::Invalid => self.eval_cond(chunk, right),
+                };
             }
             CondExpr::And(left, right) => {
-                self.eval_cond(chunk, left)? && self.eval_cond(chunk, right)?
+                return match self.eval_cond(chunk, left)? {
+                    Verdict::Holds => self.eval_cond(chunk, right),
+                    failed => Ok(failed),
+                };
             }
-            CondExpr::Not(inner) => !self.eval_cond(chunk, inner)?,
-            CondExpr::Group(inner) => self.eval_cond(chunk, inner)?,
+            CondExpr::Not(inner) => {
+                // Two in a row cancel out, and so keep what tells a wrong regular expression
+                // from one that does not match.
+                if let CondExpr::Not(twice) = &**inner {
+                    return self.eval_cond(chunk, twice);
+                }
+                self.eval_cond(chunk, inner)? != Verdict::Holds
+            }
+            CondExpr::Group(inner) => return self.eval_cond(chunk, inner),
             CondExpr::Word(word) => !self.expand_string(chunk, word)?.is_empty(),
             CondExpr::Unary(operator, word) => {
                 let operator = chunk.word(*operator).as_bytes();
@@ -176,7 +220,7 @@ impl Shell {
                     }
                     b"=~" => {
                         let regex = self.expand_regex(chunk, right)?;
-                        self.regex_test(&left, &regex)
+                        return Ok(self.regex_test(&left, &regex));
                     }
                     b"<" => left < self.expand_string(chunk, right)?,
                     b">" => left > self.expand_string(chunk, right)?,
@@ -188,21 +232,22 @@ impl Shell {
                         let right = self.expand_string(chunk, right)?;
                         // With an error in either the comparison does not hold.
                         let Some(left) = self.try_arith(&left)? else {
-                            return Ok(false);
+                            return Ok(Verdict::Fails);
                         };
                         let Some(right) = self.try_arith(&right)? else {
-                            return Ok(false);
+                            return Ok(Verdict::Fails);
                         };
                         compare_numbers(operator, left, right)
                     }
                 }
             }
-        })
+        };
+        Ok(holds.into())
     }
 
     /// Matches `text` against the extended regular expression `regex` and sets
     /// `BASH_REMATCH` to what matched.
-    fn regex_test(&mut self, text: &[u8], regex: &[u8]) -> bool {
+    fn regex_test(&mut self, text: &[u8], regex: &[u8]) -> Verdict {
         let case = if self.shopts.nocasematch {
             Case::Insensitive
         } else {
@@ -210,18 +255,18 @@ impl Shell {
         };
         let Some(compiled) = Regex::new(&c_string(regex), case) else {
             self.report(format_args!("{}: invalid regular expression", lossy(regex)));
-            return false;
+            return Verdict::Invalid;
         };
         let Some(groups) = compiled.captures(&c_string(text)) else {
             self.set_array("BASH_REMATCH", std::iter::empty());
-            return false;
+            return Verdict::Fails;
         };
         let matched = groups.into_iter().map(|group| match group {
             Some((start, end)) => text.get(start..end).unwrap_or_default().to_vec(),
             None => Bytes::new(),
         });
         self.set_array("BASH_REMATCH", matched.collect::<Vec<Bytes>>());
-        true
+        Verdict::Holds
     }
 }
 
