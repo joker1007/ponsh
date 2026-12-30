@@ -3115,4 +3115,8 @@ fn finish_substitution(output: &mut Bytes) {
         .rposition(|&byte| byte != b'\n')
         .map_or(0, |last| last + 1);
     output.truncate(end);
+    // It may be kept for long. A few bytes more are not worth the call.
+    if output.capacity() - end > 4096 {
+        output.shrink_to_fit();
+    }
 }

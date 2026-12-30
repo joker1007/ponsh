@@ -412,6 +412,23 @@ pub(crate) fn print(shell: &Shell, text: &[u8]) -> i32 {
     }
 }
 
+/// The text that a builtin adds its output to, for [`print_added`]: what a command substitution
+/// has collected so far, or nothing. This way the output is not built and then copied.
+fn printed(shell: &Shell) -> Bytes {
+    let mut captured = shell.captured.borrow_mut();
+    captured.as_mut().map_or_else(Bytes::new, std::mem::take)
+}
+
+/// Does what [`print`] does, for a builtin that has added its output to what [`printed`] gave.
+fn print_added(shell: &Shell, text: Bytes) -> i32 {
+    if let Some(captured) = shell.captured.borrow_mut().as_mut() {
+        debug_assert!(captured.is_empty(), "something was printed in between");
+        *captured = text;
+        return 0;
+    }
+    print(shell, &text)
+}
+
 /// Reports a usage error of the builtin `args[0]` and returns the status for it.
 fn usage(shell: &Shell, args: &[Bytes], message: &str) -> Exec<i32> {
     shell.report(format_args!("{}: {message}", lossy(&args[0])));
@@ -446,7 +463,8 @@ fn echo(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         }
         words = rest;
     }
-    let mut line = Bytes::new();
+    let mut line = printed(shell);
+    line.reserve(words.iter().map(|word| word.len() + 1).sum());
     for (index, word) in words.iter().enumerate() {
         if index > 0 {
             line.push(b' ');
@@ -455,7 +473,7 @@ fn echo(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             let (text, stopped) = escape::unescape(word, Dialect::Echo);
             line.extend_from_slice(&text);
             if stopped {
-                return Ok(print(shell, &line));
+                return Ok(print_added(shell, line));
             }
         } else {
             line.extend_from_slice(word);
@@ -464,7 +482,7 @@ fn echo(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     if newline {
         line.push(b'\n');
     }
-    Ok(print(shell, &line))
+    Ok(print_added(shell, line))
 }
 
 /// The number a builtin was given as its optional argument, or `None` after a report if it
