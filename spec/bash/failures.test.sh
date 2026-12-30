@@ -36,3 +36,20 @@ echo "$y"
 ## STDOUT:
 aa
 ## END
+
+#### read and mapfile say that there is nothing to read from
+told() { "$@" 2>&1 >/dev/null | { read -r line && echo told; }; }
+f() { read -r x </; }; f 2>/dev/null; echo $?; told f
+f() { read -r x; }; f <&- 2>/dev/null; echo $?; told f <&-
+f() { read -r -u 7 x; }; f 2>/dev/null; echo $?; told f
+f() { mapfile -u 7 x; }; f 2>/dev/null; echo $?; told f
+## STDOUT:
+1
+told
+1
+told
+1
+told
+1
+told
+## END

@@ -1977,12 +1977,16 @@ impl Shell {
         let path = self.expand_string(chunk, word)?;
         match ponsh_sys::open(&c_string(&path), ponsh_sys::OpenMode::Read) {
             Ok(fd) => {
-                let mut output = read_to_end(fd);
+                let (mut output, result) = read_until_error(fd);
                 ponsh_sys::close(fd);
                 self.end_if_told();
-                finish_substitution(&mut output);
                 self.status = 0;
-                self.substitution_status = Some(0);
+                if let Err(error) = result {
+                    self.report(format_args!("{}: {}", lossy(&path), describe(&error)));
+                    self.status = 1;
+                }
+                finish_substitution(&mut output);
+                self.substitution_status = Some(self.status);
                 Ok(Some(output))
             }
             Err(error) => {
@@ -2388,9 +2392,14 @@ fn command_text(chunk: &Chunk, command: &Command) -> String {
 
 /// What can be read from `fd`, up to the end or an error.
 pub(crate) fn read_to_end(fd: Fd) -> Bytes {
+    read_until_error(fd).0
+}
+
+/// What can be read from `fd`, and the error that ended it before the end, if one did.
+pub(crate) fn read_until_error(fd: Fd) -> (Bytes, io::Result<()>) {
     let mut output = Bytes::new();
-    let _ = read_into(fd, &mut output, ponsh_sys::read);
-    output
+    let result = read_into(fd, &mut output, ponsh_sys::read);
+    (output, result)
 }
 
 /// Like [`read_to_end`], for a file that is stored, which is read without ever waiting.

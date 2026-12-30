@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use super::usage;
 use crate::escape;
-use crate::exec::read_to_end;
+use crate::exec::read_until_error;
 use crate::shell::{Exec, Shell};
-use crate::util::{Bytes, char_width, lossy, parse_int};
+use crate::util::{Bytes, char_width, describe, lossy, parse_int};
 
 /// Splits a line that `read` took into at most `count` fields. `escaped` marks the bytes
 /// that a backslash protected, which never separate fields. The last field gets what is
@@ -408,7 +408,11 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 status = 128 + ponsh_sys::SIGALRM;
                 break;
             }
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(error) => {
+                shell.report(format_args!("read: {}: {}", options.fd, describe(&error)));
+                break;
+            }
         };
         if backslash {
             backslash = false;
@@ -463,8 +467,13 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     Ok(status)
 }
 
-/// The next line of `input` with the delimiter that ends it, or `None` at the end.
-fn next_line(shell: &mut Shell, input: &mut Input, delimiter: u8) -> Exec<Option<Bytes>> {
+/// The next line of `input` with the delimiter that ends it, or `None` at the end. The
+/// inner error is that of reading.
+fn next_line(
+    shell: &mut Shell,
+    input: &mut Input,
+    delimiter: u8,
+) -> Exec<io::Result<Option<Bytes>>> {
     let mut line = Bytes::new();
     loop {
         match input.next() {
@@ -475,10 +484,17 @@ fn next_line(shell: &mut Shell, input: &mut Input, delimiter: u8) -> Exec<Option
                 }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => shell.run_pending_traps()?,
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(error) => return Ok(Err(error)),
         }
     }
-    Ok((!line.is_empty()).then_some(line))
+    Ok(Ok((!line.is_empty()).then_some(line)))
+}
+
+/// Says that `mapfile` could not read `fd` to its end, and returns its status then.
+fn unreadable(shell: &mut Shell, fd: Fd, error: &io::Error) -> i32 {
+    shell.report(format_args!("mapfile: {fd}: {}", describe(error)));
+    1
 }
 
 #[expect(
@@ -548,30 +564,38 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let first = origin.unwrap_or(0);
 
     if limit == usize::MAX && callback.is_none() {
-        let input = read_to_end(fd);
+        let (input, result) = read_until_error(fd);
         shell.end_if_told();
+        let status = match result {
+            Ok(()) => 0,
+            Err(error) => unreadable(shell, fd, &error),
+        };
         let lines = input.split_inclusive(|&byte| byte == delimiter).skip(skip);
         if origin.is_none() {
             shell.set_array(&name, lines.map(trimmed));
-            return Ok(0);
+            return Ok(status);
         }
         for (read, line) in lines.enumerate() {
             let subscript = (first + read).to_string();
             shell.assign(&name, Some(subscript.as_bytes()), trimmed(line), false)?;
         }
-        return Ok(0);
+        return Ok(status);
     }
 
     // The lines after the last one are for others, and a callback sees each as it comes.
     let mut input = Input::of(fd, None);
     for _ in 0..skip {
-        if next_line(shell, &mut input, delimiter)?.is_none() {
-            break;
+        match next_line(shell, &mut input, delimiter)? {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(error) => return Ok(unreadable(shell, fd, &error)),
         }
     }
     for read in 0..limit {
-        let Some(line) = next_line(shell, &mut input, delimiter)? else {
-            break;
+        let line = match next_line(shell, &mut input, delimiter)? {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(error) => return Ok(unreadable(shell, fd, &error)),
         };
         let line = trimmed(&line);
         let subscript = (first + read).to_string();

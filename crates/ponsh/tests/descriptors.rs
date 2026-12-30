@@ -50,6 +50,15 @@ fn a_descriptor_of_the_shell_is_not_one_that_a_script_can_copy() {
     assert_eq!(output(script), "closed\n");
 }
 
+#[test]
+fn a_file_that_cannot_be_read_to_its_end_is_an_error() {
+    // Other shells lose the lines without a word.
+    for command in ["mapfile x </", "mapfile -n 1 x </", "x=$(</)"] {
+        let script = format!("exec 2>message; {command}; echo $?; [ -s message ] && echo told");
+        assert_eq!(output(&script), "1\ntold\n", "{command}");
+    }
+}
+
 /// What the shell has open after `command` ran with only `limit` descriptors, and what it
 /// had open before.
 fn left_open(limit: u32, command: &str) -> (String, String) {
