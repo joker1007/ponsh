@@ -556,7 +556,7 @@ impl Shell {
                 match known {
                     Some((name, _)) => self.option_by_name(name),
                     // Letters of bash that have no effect.
-                    None if b"hBbPkpt".contains(letter) => return Ok(()),
+                    None if b"hbPkpt".contains(letter) => return Ok(()),
                     None => None,
                 }
             }
@@ -576,6 +576,7 @@ impl Shell {
         let options = &mut self.options;
         Some(match name {
             "allexport" => &mut options.allexport,
+            "braceexpand" => &mut options.braceexpand,
             "errexit" => &mut options.errexit,
             "errtrace" => &mut options.errtrace,
             "functrace" => &mut options.functrace,
@@ -598,6 +599,7 @@ impl Shell {
         let options = &self.options;
         let acting = [
             ("allexport", options.allexport),
+            ("braceexpand", options.braceexpand),
             ("errexit", options.errexit),
             ("errtrace", options.errtrace),
             ("functrace", options.functrace),
@@ -677,6 +679,7 @@ impl Shell {
 /// The names of the options of `set -o`, with the letter of each that has one.
 const SET_OPTIONS: &[(&str, Option<u8>)] = &[
     ("allexport", Some(b'a')),
+    ("braceexpand", Some(b'B')),
     ("errexit", Some(b'e')),
     ("errtrace", Some(b'E')),
     ("functrace", Some(b'T')),
@@ -694,7 +697,6 @@ const SET_OPTIONS: &[(&str, Option<u8>)] = &[
 
 /// Options of `set` that bash has and that are kept without effect, with how they start.
 pub(crate) const OTHER_SET_OPTIONS: &[(&str, bool)] = &[
-    ("braceexpand", true),
     ("emacs", false),
     ("hashall", true),
     ("ignoreeof", false),

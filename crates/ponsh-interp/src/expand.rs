@@ -269,10 +269,9 @@ impl Shell {
             assignment: false,
         };
         let mut fields = Fields::new(true);
-        let braces = word
-            .parts
-            .iter()
-            .any(|part| is_literal(part) && source[part.span.range()].contains(&b'{'));
+        let has_brace =
+            |part: &WordPart| is_literal(part) && source[part.span.range()].contains(&b'{');
+        let braces = self.options.braceexpand && word.parts.iter().any(has_brace);
         let alternatives = if braces {
             Self::brace_words(cx, word)
         } else {

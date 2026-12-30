@@ -124,6 +124,10 @@ Some have a letter: \f[B]set \-e\f[R] and \f[B]set +e\f[R].
 \f[B]allexport\f[R]: \f[B]\-a\f[R]: every variable that is assigned is
 exported.
 .IP \(bu 2
+\f[B]braceexpand\f[R]: \f[B]\-B\f[R]: words such as \f[B]{a,b}\f[R] and
+\f[B]{1..3}\f[R] are expanded.
+On from the start.
+.IP \(bu 2
 \f[B]errexit\f[R]: \f[B]\-e\f[R]: the shell exits when a command fails,
 except where its status is tested.
 .IP \(bu 2
@@ -169,8 +173,6 @@ after the value of \f[B]PS4\f[R], which is not expanded.
 .SS Without effect
 These options of bash are taken and listed, so that scripts go on, but
 change nothing:
-.IP \(bu 2
-\f[B]braceexpand\f[R]: Braces are always expanded.
 .IP \(bu 2
 \f[B]emacs\f[R]: The line editor always has the keys of emacs.
 .IP \(bu 2

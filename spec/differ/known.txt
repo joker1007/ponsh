@@ -168,4 +168,3 @@ readonly x ... local x
 # #22
 # An assignment in front of `let` hides what `let` assigns.
 x=a let
-

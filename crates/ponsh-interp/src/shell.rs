@@ -209,6 +209,8 @@ pub(crate) struct Coprocess {
 )]
 pub(crate) struct Options {
     pub(crate) allexport: bool,
+    /// Braces are expanded.
+    pub(crate) braceexpand: bool,
     pub(crate) errexit: bool,
     /// Functions and subshells take over the trap for `ERR`.
     pub(crate) errtrace: bool,
@@ -447,7 +449,10 @@ impl Shell {
             input_given: false,
             last_background: None,
             pid,
-            options: Options::default(),
+            options: Options {
+                braceexpand: true,
+                ..Options::default()
+            },
             shopts: Shopts::default(),
             traps: BTreeMap::new(),
             own_fds: crate::redirect::OwnFds::default(),
@@ -1117,7 +1122,7 @@ impl Shell {
             (options.nounset, b'u'),
             (options.verbose, b'v'),
             (options.xtrace, b'x'),
-            (true, b'B'),
+            (options.braceexpand, b'B'),
             (options.noclobber, b'C'),
             (options.errtrace, b'E'),
             (options.histexpand, b'H'),

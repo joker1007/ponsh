@@ -187,3 +187,46 @@ echo "[${x//*(a)/-}][${x//+(a)/-}]"
 unset x; list=(a)
 echo "[${x//*/-}][${x/#/-}][${x/%/-}][${1/#/-}][${list[5]/#/-}]"
 ## stdout: [][][][][]
+
+#### set +B turns brace expansion off
+echo {a,b}; set +B; echo {a,b} {1..3} x{1,2}
+f() { set -B; echo {a,b}; set +B; echo {a,b}; }; f
+set -o braceexpand; echo {a,b}; set +o braceexpand; echo {a,b}
+x=q; echo $x{1,2}
+list=({a,b}); echo "${#list[@]}"
+for i in {a,b}; do echo "$i"; done
+echo $(set -B; echo {a,b}) {a,b}
+eval 'set -B; echo {a,b}'
+## STDOUT:
+a b
+{a,b} {1..3} x{1,2}
+a b
+{a,b}
+a b
+{a,b}
+q{1,2}
+1
+{a,b}
+a b {a,b}
+a b
+## END
+
+#### the state of brace expansion shows, and local - puts it back
+show() { case $- in *B*) printf 'B ';; *) printf -- '- ';; esac; [[ -o braceexpand ]] && printf on || printf off; echo " $SHELLOPTS" | grep -c braceexpand; }
+show; set +B; show; set +o | grep braceexpand; set -B
+f() { local -; set +B; echo {a,b}; }
+f; echo {a,b}
+## STDOUT:
+B on1
+- off0
+set +o braceexpand
+{a,b}
+a b
+## END
+
+#### the shell starts without brace expansion if asked
+/proc/$$/exe +B -c 'echo {a,b}'; /proc/$$/exe +o braceexpand -c 'echo {a,b}'
+## STDOUT:
+{a,b}
+{a,b}
+## END

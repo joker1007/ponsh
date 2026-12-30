@@ -89,6 +89,8 @@ The shell cannot do this. Turning it off is taken, and asking for it is refused.
 letter: `set -e` and `set +e`. `set -o` alone lists all of them.
 
 - `allexport`: `-a`: every variable that is assigned is exported.
+- `braceexpand`: `-B`: words such as `{a,b}` and `{1..3}` are expanded. On from the
+  start.
 - `errexit`: `-e`: the shell exits when a command fails, except where its status is
   tested.
 - `errtrace`: `-E`: functions and subshells take over the trap for `ERR`.
@@ -114,7 +116,6 @@ letter: `set -e` and `set +e`. `set -o` alone lists all of them.
 
 These options of bash are taken and listed, so that scripts go on, but change nothing:
 
-- `braceexpand`: Braces are always expanded.
 - `emacs`: The line editor always has the keys of emacs.
 - `hashall`: Where commands are is always remembered.
 - `ignoreeof`: Control-D on an empty line ends the shell.
