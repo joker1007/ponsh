@@ -1908,7 +1908,11 @@ impl Shell {
             return Ok(output);
         }
         let (read, write) = self.pipe()?;
-        match self.fork()? {
+        let fork = self.fork().inspect_err(|_| {
+            ponsh_sys::close(read);
+            ponsh_sys::close(write);
+        })?;
+        match fork {
             Fork::Child => {
                 ponsh_sys::close(read);
                 let _ = ponsh_sys::dup2(write, ponsh_sys::STDOUT);
@@ -2012,7 +2016,11 @@ impl Shell {
             ProcessDirection::In => (read, write, ponsh_sys::STDOUT),
             ProcessDirection::Out => (write, read, ponsh_sys::STDIN),
         };
-        match self.fork()? {
+        let fork = self.fork().inspect_err(|_| {
+            ponsh_sys::close(read);
+            ponsh_sys::close(write);
+        })?;
+        match fork {
             Fork::Child => {
                 ponsh_sys::close(ours);
                 let _ = ponsh_sys::dup2(theirs, their_target);
