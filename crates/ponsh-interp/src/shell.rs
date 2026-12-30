@@ -271,6 +271,9 @@ pub struct Shell {
     pub(crate) name: Bytes,
     /// `$?`.
     pub(crate) status: i32,
+    /// Whether the commands that run were given input of their own, by a redirection or a
+    /// pipe, that those in the background may read.
+    pub(crate) input_given: bool,
     /// `$!`.
     pub(crate) last_background: Option<Pid>,
     /// `$$`: the process that started as this shell, even inside a subshell.
@@ -425,6 +428,7 @@ impl Shell {
             status_before_return: 0,
             name,
             status: 0,
+            input_given: false,
             last_background: None,
             pid,
             options: Options::default(),

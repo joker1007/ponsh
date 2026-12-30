@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use ponsh_pattern::Pattern;
 use ponsh_syntax::ast::{
     AndOr, AndOrList, Arg, AssignValue, Assignment, CaseTerminator, Command, CommandKind, Coproc,
-    ForCommand, ListItem, Pipe, Pipeline, ProcessDirection, RedirectOp, RedirectTarget,
-    SimpleCommand, TimeFormat, WordPartKind,
+    ForCommand, ListItem, Pipe, Pipeline, ProcessDirection, Redirect, RedirectFd, RedirectOp,
+    RedirectTarget, SimpleCommand, TimeFormat, WordPartKind,
 };
 use ponsh_syntax::{ParseOptions, Script};
 use ponsh_sys::{Fd, Fork, Strings, Who};
@@ -57,6 +57,15 @@ pub(crate) enum Rhs {
 enum ErrTrap {
     Set,
     Unset,
+}
+
+/// Where a process that is made for one command gets its standard input from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Input {
+    /// The command in front of it in a pipeline, or the shell a coprocess belongs to.
+    Pipe,
+    /// The shell that made it.
+    Inherited,
 }
 
 /// A command in which aliases were replaced by what they stand for.
@@ -404,10 +413,13 @@ impl Shell {
         match self.fork_in(&mut launch)? {
             Fork::Child => {
                 self.enter_subshell();
-                // A background command does not read the terminal the shell reads, unless
-                // job control is there to stop it when it tries.
-                if launch.group().is_none()
+                // A background command does not take the input of the script or the terminal
+                // away from the shell. One that was given input for the commands around it
+                // may read that, and job control stops what reads the terminal.
+                if !launch.is_job()
+                    && !self.input_given
                     && let Ok(null) = ponsh_sys::open(c"/dev/null", ponsh_sys::OpenMode::Read)
+                    && null != ponsh_sys::STDIN
                 {
                     let _ = ponsh_sys::dup2(null, ponsh_sys::STDIN);
                     ponsh_sys::close(null);
@@ -421,7 +433,7 @@ impl Shell {
                     && list.first.rest.is_empty()
                     && matches!(list.first.first.kind, CommandKind::Subshell(_));
                 let result = if lone || subshell {
-                    self.run_command(chunk, &list.first.first)
+                    self.run_as_process(chunk, &list.first.first, Input::Inherited)
                 } else {
                     self.run_and_or(chunk, list)
                 };
@@ -627,6 +639,11 @@ impl Shell {
                 // What was wrong with its redirections has been said.
                 Some((Fork::Child, Started::Refused)) => ponsh_sys::exit(1),
                 Some((Fork::Child, _)) => {
+                    let source = if input.is_some() {
+                        Input::Pipe
+                    } else {
+                        Input::Inherited
+                    };
                     if let Some(input) = input {
                         let _ = ponsh_sys::dup2(input, ponsh_sys::STDIN);
                         ponsh_sys::close(input);
@@ -641,7 +658,7 @@ impl Shell {
                     }
                     self.enter_subshell();
                     self.replace_next = matches!(command.kind, CommandKind::Simple(_));
-                    let result = self.run_command(chunk, command);
+                    let result = self.run_as_process(chunk, command, source);
                     self.leave_subshell(result)
                 }
                 Some((Fork::Parent(_), _)) | None => {
@@ -785,7 +802,7 @@ impl Shell {
                 let _ = ponsh_sys::dup2(from_write, ponsh_sys::STDOUT);
                 all.into_iter().for_each(ponsh_sys::close);
                 self.enter_subshell();
-                let result = self.run_command(chunk, &coprocess.body);
+                let result = self.run_as_process(chunk, &coprocess.body, Input::Pipe);
                 self.leave_subshell(result)
             }
             Fork::Parent(pid) => {
@@ -826,7 +843,34 @@ impl Shell {
         result
     }
 
+    /// Runs `command`, which this process was made for: a part of a pipeline, a coprocess, or
+    /// all of a command in the background.
+    fn run_as_process(&mut self, chunk: &Chunk, command: &Command, input: Input) -> Exec {
+        self.input_given = input == Input::Pipe
+            || if matches!(command.kind, CommandKind::Subshell(_)) {
+                gives_input(&command.redirects)
+            } else {
+                self.input_given
+            };
+        self.run_with_redirects(chunk, command)
+    }
+
     fn run_redirected(&mut self, chunk: &Chunk, command: &Command) -> Exec {
+        match &command.kind {
+            CommandKind::Simple(simple) => return self.run_simple(chunk, command, simple),
+            CommandKind::Subshell(_) => {}
+            _ if command.redirects.is_empty() => return self.run_compound(chunk, command),
+            _ => {}
+        }
+        // Without a redirection of its own that gives it input, a subshell does not pass on
+        // what the commands around it were given, nor does a command with other redirections.
+        let around = std::mem::replace(&mut self.input_given, gives_input(&command.redirects));
+        let result = self.run_with_redirects(chunk, command);
+        self.input_given = around;
+        result
+    }
+
+    fn run_with_redirects(&mut self, chunk: &Chunk, command: &Command) -> Exec {
         if let CommandKind::Simple(simple) = &command.kind {
             return self.run_simple(chunk, command, simple);
         }
@@ -1989,6 +2033,20 @@ fn sorted(environment: &Strings) -> Vec<&[u8]> {
     let mut strings: Vec<&[u8]> = environment.slices().collect();
     strings.sort_unstable();
     strings
+}
+
+/// Whether `redirects` give a command input to read. As in bash, one that opens a file for
+/// reading does whatever its descriptor is, and a copy only if it is the standard input.
+fn gives_input(redirects: &[Redirect]) -> bool {
+    redirects.iter().any(|redirect| match redirect.op {
+        RedirectOp::Input
+        | RedirectOp::ReadWrite
+        | RedirectOp::HereString
+        | RedirectOp::HereDoc
+        | RedirectOp::HereDocStripTabs => !matches!(redirect.fd, Some(RedirectFd::Variable(_))),
+        RedirectOp::DupInput => matches!(redirect.fd, None | Some(RedirectFd::Number(0))),
+        _ => false,
+    })
 }
 
 /// Whether the status of `command` is that of a command in it. Whatever a failure there

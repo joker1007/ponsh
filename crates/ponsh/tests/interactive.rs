@@ -249,6 +249,25 @@ fn a_program_is_stopped_and_continued() {
 }
 
 #[test]
+fn a_background_job_that_reads_the_terminal_is_stopped() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("cat &\r");
+    terminal.expect("[1] ");
+    terminal.expect(PROMPT);
+    std::thread::sleep(Duration::from_millis(300));
+    terminal.send("jobs\r");
+    terminal.expect("Stopped");
+    terminal.expect(PROMPT);
+    terminal.send("fg\r");
+    terminal.expect("cat\r\n");
+    terminal.send("through cat\r");
+    terminal.expect("through cat\r\nthrough cat\r\n");
+    terminal.send(CTRL_D);
+    terminal.expect(PROMPT);
+}
+
+#[test]
 fn a_background_job_is_announced_and_waited_for() {
     let home = home();
     let mut terminal = Terminal::start(home.path());
