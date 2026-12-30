@@ -599,6 +599,16 @@ impl Shell {
         Err(Flow::Abort)
     }
 
+    /// Reports `error`, and abandons what runs because of it: the command line, or the shell if
+    /// it is for want of a value under `set -u`.
+    pub(crate) fn fail_for<T>(&mut self, error: &ArithError) -> Exec<T> {
+        if error.is_unset() {
+            self.report(format_args!("{error}"));
+            return Err(self.end_for_unset());
+        }
+        self.fail(format_args!("{error}"))
+    }
+
     /// The field separators in effect.
     pub(crate) fn ifs(&mut self) -> Rc<Ifs> {
         let stamp = self.vars.watched_changes();
@@ -820,6 +830,15 @@ impl Shell {
         }
     }
 
+    /// Whether the variable `name` has a value, be it an array without elements.
+    pub(crate) fn has_value(&self, name: &str) -> bool {
+        self.vars
+            .get(&self.resolve(name))
+            .is_some_and(|var| var.value.is_some())
+            || self.dynamic_array(name).is_some()
+            || self.lookup(name).is_some()
+    }
+
     /// The indices of the indexed array `name`, in order; `None` if it is not one.
     pub(crate) fn indexed_keys(&self, name: &str) -> Option<Vec<i64>> {
         let name = self.resolve(name);
@@ -848,7 +867,7 @@ impl Shell {
     }
 
     /// Turns the text of a subscript into the key it names in `name`.
-    fn key(&mut self, name: &str, subscript: &[u8]) -> Result<Key, String> {
+    fn key(&mut self, name: &str, subscript: &[u8]) -> Result<Key, ArithError> {
         let (associative, top) = match self.vars.get(name).and_then(|var| var.value.as_ref()) {
             Some(Value::Assoc(_)) => (true, None),
             Some(Value::Indexed(elements)) => (false, elements.keys().next_back().copied()),
@@ -857,14 +876,17 @@ impl Shell {
         if associative {
             return Ok(Key::Text(subscript.to_vec()));
         }
-        let index = arith::eval_text(subscript, self).map_err(|error| error.to_string())?;
+        let index = arith::eval_text(subscript, self)?;
         if index >= 0 {
             return Ok(Key::Index(index));
         }
         // A negative index counts back from one past the last element.
         match top.and_then(|top| top.checked_add(index + 1)) {
             Some(index) if index >= 0 => Ok(Key::Index(index)),
-            _ => Err(format!("{name}[{}]: bad array subscript", lossy(subscript))),
+            _ => Err(ArithError::new(format!(
+                "{name}[{}]: bad array subscript",
+                lossy(subscript)
+            ))),
         }
     }
 
@@ -873,9 +895,9 @@ impl Shell {
         &mut self,
         name: &str,
         subscript: &[u8],
-    ) -> Result<Option<Bytes>, String> {
+    ) -> Result<Option<Bytes>, ArithError> {
         if let Some(items) = self.dynamic_array(name) {
-            let index = arith::eval_text(subscript, self).map_err(|error| error.to_string())?;
+            let index = arith::eval_text(subscript, self)?;
             let found = usize::try_from(index)
                 .ok()
                 .and_then(|index| items.into_iter().nth(index));
@@ -895,13 +917,13 @@ impl Shell {
     }
 
     /// Applies the attributes of `var` to a value about to be assigned to it.
-    fn convert(&mut self, name: &str, value: Bytes) -> Result<Bytes, String> {
+    fn convert(&mut self, name: &str, value: Bytes) -> Result<Bytes, ArithError> {
         let (integer, lower, upper) = match self.vars.get(name) {
             Some(var) => (var.integer, var.lower, var.upper),
             None => return Ok(value),
         };
         if integer {
-            let number = arith::eval_text(&value, self).map_err(|error| error.to_string())?;
+            let number = arith::eval_text(&value, self)?;
             return Ok(int_bytes(number));
         }
         if lower || upper {
@@ -918,17 +940,18 @@ impl Shell {
 
     /// Assigns `value` to `name` or to its element `subscript`, or appends it.
     ///
-    /// Returns the message of the error if the assignment is not allowed.
+    /// An error is that the assignment is not allowed, or one in an expression: a subscript, or
+    /// the value of an integer variable.
     pub(crate) fn try_assign(
         &mut self,
         name: &str,
         subscript: Option<&[u8]>,
         value: Bytes,
         append: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), ArithError> {
         let name = self.resolve(name).into_owned();
         if self.vars.get(&name).is_some_and(|var| var.readonly) {
-            return Err(format!("{name}: readonly variable"));
+            return Err(ArithError::new(format!("{name}: readonly variable")));
         }
         let key = match subscript {
             Some(subscript) => Some(self.key(&name, subscript)?),
@@ -1004,7 +1027,7 @@ impl Shell {
     ) -> Exec {
         match self.try_assign(name, subscript, value, append) {
             Ok(()) => Ok(()),
-            Err(message) => self.fail(format_args!("{message}")),
+            Err(error) => self.fail_for(&error),
         }
     }
 
@@ -1022,10 +1045,13 @@ impl Shell {
         }
     }
 
-    /// Removes the variable `name`. Returns the message of the error if it is read-only.
-    pub(crate) fn unset(&mut self, name: &str, subscript: Option<&[u8]>) -> Result<(), String> {
+    /// Removes the variable `name`, or its element `subscript`. An error is that the variable is
+    /// read-only, or one in the expression of the subscript.
+    pub(crate) fn unset(&mut self, name: &str, subscript: Option<&[u8]>) -> Result<(), ArithError> {
         if self.vars.get(name).is_some_and(|var| var.readonly) {
-            return Err(format!("{name}: cannot unset: readonly variable"));
+            return Err(ArithError::new(format!(
+                "{name}: cannot unset: readonly variable"
+            )));
         }
         let Some(subscript) = subscript else {
             self.vars.unset(name);
@@ -1033,6 +1059,10 @@ impl Shell {
         };
         if matches!(subscript, b"@" | b"*") {
             self.vars.unset(name);
+            return Ok(());
+        }
+        if self.vars.get(name).is_none_or(|var| var.value.is_none()) {
+            // There is nothing that the subscript would be one of.
             return Ok(());
         }
         let key = self.key(name, subscript)?;
@@ -1052,11 +1082,15 @@ impl Shell {
     }
 
     /// The status the shell exits with when an expansion fails for want of a value. As in
-    /// bash, it differs for a command string.
+    /// bash, it differs for a command string, but not under `set -e`.
     pub(crate) fn unbound_status(&self) -> i32 {
         if let TrapStatus::Ending(status) = self.trap_status {
             status
-        } else if self.command_string && !self.subshell && !self.interactive {
+        } else if self.command_string
+            && !self.subshell
+            && !self.interactive
+            && !self.options.errexit
+        {
             127
         } else {
             1
@@ -1094,10 +1128,11 @@ impl Shell {
 impl arith::Env for Shell {
     fn get(&mut self, name: &str, subscript: Option<&[u8]>) -> Result<Option<Vec<u8>>, ArithError> {
         let value = match subscript {
-            Some(subscript) => self.element(name, subscript).map_err(ArithError::new)?,
+            Some(subscript) => self.element(name, subscript)?,
             None => self.lookup(name).map(Cow::into_owned),
         };
-        if value.is_none() && self.options.nounset {
+        // An element that is not set is zero, as long as the array has a value.
+        if value.is_none() && self.options.nounset && !self.has_value(name) {
             return Err(ArithError::unset(name));
         }
         Ok(value)
@@ -1105,6 +1140,5 @@ impl arith::Env for Shell {
 
     fn set(&mut self, name: &str, subscript: Option<&[u8]>, value: i64) -> Result<(), ArithError> {
         self.try_assign(name, subscript, int_bytes(value), false)
-            .map_err(ArithError::new)
     }
 }

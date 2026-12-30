@@ -5,6 +5,8 @@
     reason = "every builtin has the one signature, whether or not it can stop the shell"
 )]
 
+use ponsh_expand::arith::{self, ArithError};
+
 use crate::escape::{self, Dialect};
 use crate::exec::{Assign, Extent, Rhs};
 use crate::interactive::CommandSearch;
@@ -989,8 +991,11 @@ fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         } else {
             shell.unset(variable, subscript.map(str::as_bytes))
         };
-        if let Err(message) = removed {
-            shell.report(format_args!("unset: {message}"));
+        if let Err(error) = removed {
+            if error.is_unset() {
+                return shell.fail_for(&error);
+            }
+            shell.report(format_args!("unset: {error}"));
             status = 1;
         }
         let may_be_function = !existed && !variables && !references;
@@ -1003,7 +1008,11 @@ fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 
 /// Removes what the reference `name` stands for, or the element `subscript` of it. A
 /// reference to nothing is itself removed.
-fn unset_referent(shell: &mut Shell, name: &str, subscript: Option<&str>) -> Result<(), String> {
+fn unset_referent(
+    shell: &mut Shell,
+    name: &str,
+    subscript: Option<&str>,
+) -> Result<(), ArithError> {
     let target = shell.resolve(name).into_owned();
     // It may lead to an element of an array, which is no name.
     let element = shell
@@ -2479,11 +2488,12 @@ pub(crate) fn declare(
             evaluate_operand(shell, &mut operand, integer, associative);
             shell.vars.swap_global(name);
         }
-        if !declare_variable(shell, command, &mut operand, set, clear) {
-            status = 1;
-        }
+        let declared = declare_variable(shell, command, &mut operand, set, clear);
         if swapped {
             shell.vars.swap_global(name);
+        }
+        if !declared? {
+            status = 1;
         }
     }
     Ok(status)
@@ -2494,7 +2504,7 @@ pub(crate) fn declare(
 /// error stays, and is reported where it is used.
 fn evaluate_operand(shell: &mut Shell, operand: &mut Operand, integer: bool, associative: bool) {
     let mut evaluate = |text: &mut Bytes| {
-        if let Ok(number) = ponsh_expand::arith::eval_text(text, shell) {
+        if let Ok(number) = arith::eval_text(text, shell) {
             *text = int_bytes(number);
         }
     };
@@ -2518,14 +2528,15 @@ fn evaluate_operand(shell: &mut Shell, operand: &mut Operand, integer: bool, ass
 }
 
 /// Declares `operand` with the attributes of `set` and without those of `clear`, and gives it
-/// its value. Returns whether that worked.
+/// its value. Returns whether that worked. A value or a subscript with a variable that has no
+/// value ends the shell under `set -u`.
 fn declare_variable(
     shell: &mut Shell,
     command: &[u8],
     operand: &mut Operand,
     set: Attributes,
     clear: Attributes,
-) -> bool {
+) -> Exec<bool> {
     let name = &*operand.name;
     let var = shell.vars.entry(name);
     if var.readonly && (operand.value.is_some() || clear.readonly) {
@@ -2533,7 +2544,7 @@ fn declare_variable(
             "{}: {name}: readonly variable",
             lossy(command)
         ));
-        return false;
+        return Ok(false);
     }
     if set.associative && !matches!(var.value, Some(Value::Assoc(_))) {
         var.value = Some(Value::Assoc(std::collections::BTreeMap::new()));
@@ -2564,14 +2575,17 @@ fn declare_variable(
         }
         Some(Rhs::Array(items)) => shell.assign_array(name, items, operand.append),
     };
-    if let Err(message) = assigned {
-        shell.report(format_args!("{}: {message}", lossy(command)));
+    if let Err(error) = assigned {
+        if error.is_unset() {
+            return shell.fail_for(&error);
+        }
+        shell.report(format_args!("{}: {error}", lossy(command)));
         assigns = false;
     }
     if set.readonly {
         shell.vars.entry(name).readonly = true;
     }
-    assigns
+    Ok(assigns)
 }
 
 impl Shell {

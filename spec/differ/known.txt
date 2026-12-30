@@ -20,6 +20,13 @@ ${a[1/0]}
 <<E\n${x:?
 <<E\n${x?
 <<E\n${x:=
+status: set -u ... <<<
+status: set -u ... <<E
+
+# The length of an array without a value ends a command string with 1 under `set -u`, and the
+# other expansions with 127.
+status: set -u ... ${#a[@]}
+status: set -u ... ${#a[*]}
 
 # The parts of a pipeline are one subshell deep, also those that are a builtin.
 echo "$BASH_SUBSHELL" ... |
@@ -28,9 +35,7 @@ echo "$BASH_SUBSHELL" ... |
 # The status of a pipeline in the background with `!` is the opposite of what it gave.
 ! { ... & wait
 
-# An error of ${x:?} ends a script with 127 also under `set -e` or in a pipeline.
-set -e ... ${x?
-set -e ... ${x:?
+# An error of ${x:?} ends a script with 127 also in a pipeline.
 ${x:?} ... |
 ${x:?a} ... |
 ${x?} ... |
@@ -144,10 +149,6 @@ USR1 ... DEBUG\ntrap
 
 # `unset` of an element makes the array.
 unset 'a[0]'
-
-# Under `set -u`, an expression with an unset variable gives 1 in place of 127, and some
-# expansions take it as empty.
-status: set -u
 
 # `read` into a readonly variable gives up the line, and `getopts` writes to it.
 readonly x ... read

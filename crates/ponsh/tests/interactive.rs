@@ -1935,4 +1935,11 @@ fn an_unset_variable_under_nounset_does_not_end_a_shell_that_is_typed_to() {
     terminal.expect("nothing_here: unbound variable");
     terminal.expect(PROMPT);
     terminal.run("echo \"still here $?\"", "still here 1");
+    terminal.send("echo ${#nothing_there}; echo not reached\r");
+    terminal.expect("nothing_there: unbound variable");
+    terminal.expect(PROMPT);
+    terminal.send("declare -i number=nothing_either; echo not reached\r");
+    terminal.expect("nothing_either: unbound variable");
+    terminal.expect(PROMPT);
+    terminal.run("echo \"here $?\"", "here 1");
 }

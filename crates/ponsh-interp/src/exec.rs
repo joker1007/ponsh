@@ -10,6 +10,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use ponsh_expand::arith::{self, ArithError};
 use ponsh_pattern::Pattern;
 use ponsh_syntax::ast::{
     AndOr, AndOrList, Arg, AssignValue, Assignment, CaseTerminator, Command, CommandKind, Coproc,
@@ -1148,8 +1149,8 @@ impl Shell {
         })
     }
 
-    /// Performs an assignment. Returns the message of the error if it is not allowed.
-    pub(crate) fn apply_assign(&mut self, assign: Assign) -> Result<(), String> {
+    /// Performs an assignment. The errors are those of [`Shell::try_assign`].
+    pub(crate) fn apply_assign(&mut self, assign: Assign) -> Result<(), ArithError> {
         match assign.value {
             Rhs::Scalar(value) => self.try_assign(
                 assign.name,
@@ -1180,8 +1181,8 @@ impl Shell {
             match self.apply_assign(assign) {
                 Ok(()) => self.vars.set_exported(&name, true),
                 // The command runs without it.
-                Err(message) => {
-                    self.report(format_args!("{message}"));
+                Err(error) => {
+                    self.report(format_args!("{error}"));
                     if self.vars.get(&name).is_some_and(|var| var.readonly) {
                         // It is as it was, so there is nothing to put back.
                         continue;
@@ -1448,8 +1449,8 @@ impl Shell {
             if self.options.xtrace {
                 self.trace(&[chunk.source[assignment.span.range()].to_vec()]);
             }
-            if let Err(message) = self.apply_assign(assign) {
-                return self.fail(format_args!("{message}"));
+            if let Err(error) = self.apply_assign(assign) {
+                return self.fail_for(&error);
             }
         }
         if !command.redirects.is_empty() {
@@ -1969,10 +1970,10 @@ impl Shell {
         name: &str,
         items: Vec<(Option<Bytes>, Bytes)>,
         append: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), ArithError> {
         let name = self.resolve(name).into_owned();
         if self.vars.get(&name).is_some_and(|var| var.readonly) {
-            return Err(format!("{name}: readonly variable"));
+            return Err(ArithError::new(format!("{name}: readonly variable")));
         }
         let associative = matches!(
             self.vars.get(&name).and_then(|var| var.value.as_ref()),
@@ -1990,10 +1991,10 @@ impl Shell {
                         pairs.push((value, items.next().map_or_default(|(_, value)| value)));
                     }
                     None => {
-                        return Err(format!(
+                        return Err(ArithError::new(format!(
                             "{name}: {}: must use subscript when assigning associative array",
                             lossy(&value)
-                        ));
+                        )));
                     }
                 }
             }
@@ -2009,10 +2010,7 @@ impl Shell {
         let mut keys = Vec::with_capacity(items.len());
         for (key, value) in items {
             keys.push(match key {
-                Some(key) => Some(
-                    ponsh_expand::arith::eval_text(&key, self)
-                        .map_err(|error| error.to_string())?,
-                ),
+                Some(key) => Some(arith::eval_text(&key, self)?),
                 None => None,
             });
             indexed.push(value);
