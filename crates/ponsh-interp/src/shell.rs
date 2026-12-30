@@ -810,7 +810,7 @@ impl Shell {
     }
 
     /// The elements of an array the shell computes when it is read.
-    fn dynamic_array(&self, name: &str) -> Option<Vec<Bytes>> {
+    pub(crate) fn dynamic_array(&self, name: &str) -> Option<Vec<Bytes>> {
         match name {
             // Outside functions there are no names, also in a file that is being read.
             "FUNCNAME" if self.call_stack.is_empty() => Some(Vec::new()),

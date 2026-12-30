@@ -780,7 +780,7 @@ impl Shell {
             };
         }
         let value = self.param_value(cx, param, name)?;
-        if self.options.nounset && self.lacks_value(param, name, &value) {
+        if self.options.nounset && self.lacks_value(cx, param, name, &value) {
             let shown = shown_parameter(cx, param, name);
             return self.fail_for(&ArithError::unset(&shown));
         }
@@ -796,12 +796,23 @@ impl Shell {
     }
 
     /// Whether `set -u` makes an error of expanding `param`, which stands for `value`.
-    fn lacks_value(&self, param: &Param, name: &str, value: &Val) -> bool {
+    fn lacks_value(&self, cx: Cx, param: &Param, name: &str, value: &Val) -> bool {
         match (&param.op, &param.subscript) {
             (Some(ParamOp::Test { .. } | ParamOp::PrefixNames { .. }), _) => false,
             // The length of an array, and of an element of one, is zero if nothing is there.
-            (Some(ParamOp::Length), Some(Subscript::Index(_))) if self.array(name).is_some() => {
+            (Some(ParamOp::Length), Some(Subscript::Index(_)))
+                if self.array(name).is_some()
+                    || self
+                        .dynamic_array(name)
+                        .is_some_and(|items| !items.is_empty()) =>
+            {
                 false
+            }
+            // The attributes are those of the array, also of one without an element 0.
+            (Some(ParamOp::Transform(operator)), None)
+                if !param.indirect && matches!(cx.chunk.word(*operator), "a" | "A") =>
+            {
+                matches!(value, Val::Scalar(None)) && self.elements(name).is_empty()
             }
             (Some(ParamOp::Length), Some(Subscript::At | Subscript::Star)) => !self.has_value(name),
             // Bash counts no characters if nothing has run in the background.

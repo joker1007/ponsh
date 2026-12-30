@@ -2441,6 +2441,18 @@ pub(crate) fn declare(
             }
             continue;
         }
+        // An element has no attributes of its own.
+        if let Some(subscript) = &operand.subscript
+            && matches!(command, b"export" | b"readonly")
+        {
+            shell.report(format_args!(
+                "{}: {name}[{}]: not a valid identifier",
+                lossy(command),
+                lossy(subscript)
+            ));
+            status = 1;
+            continue;
+        }
         if !is_name(name.as_bytes()) {
             shell.report(format_args!(
                 "{}: {name}: not a valid identifier",

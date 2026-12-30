@@ -108,6 +108,12 @@ message: let
 
 # ==== What is to be fixed. ====
 
+# Variables that bash has and ponsh does not are unset, and so an error under `set -u`.
+set -u ... BASH_ARGV
+set -u ... BASH_EXECUTION_STRING
+set -u ... DIRSTACK
+set -u ... GROUPS
+
 # $'...' inside "${x:+...}" stands for itself.
 "${x:+$'
 
