@@ -1278,6 +1278,7 @@ impl Shell {
             self.refuse()?;
             return Ok(false);
         }
+        var.bare = false;
         var.value = Some(Value::Indexed((0..).zip(values).collect()));
         Ok(true)
     }

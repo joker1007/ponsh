@@ -1510,10 +1510,7 @@ impl Shell {
             }
             match applied {
                 Ok(()) => {
-                    let var = self.vars.entry(&name);
-                    var.exported = true;
-                    var.temporary = Temporary::Untouched;
-                    self.vars.exports_changed();
+                    self.vars.mark_temporary(&name);
                 }
                 // The command runs without it.
                 Err(error) => {
@@ -1588,6 +1585,19 @@ impl Shell {
         result
     }
 
+    /// Readies the assignments in front of the builtin `args`, which have hidden what is in
+    /// `hidden`. Returns whether what it assigns to their variables is to stay.
+    #[inline]
+    fn ready_behind(&mut self, hidden: &Hidden, args: &[Bytes]) -> bool {
+        if hidden.is_empty() {
+            return false;
+        }
+        if builtins::runs_commands(args) {
+            self.vars.mark_for_commands(hidden);
+        }
+        builtins::writes_through(args)
+    }
+
     /// Has what a builtin assigned to the variables of the assignments in front of it stay
     /// in the variables that these have hidden.
     #[inline(never)]
@@ -1596,9 +1606,14 @@ impl Shell {
             match self.vars.get(name) {
                 Some(var) => match var.temporary {
                     Temporary::Untouched => {}
-                    Temporary::No => outer.get_or_insert_default().value.clone_from(&var.value),
+                    Temporary::No => {
+                        let outer = outer.get_or_insert_default();
+                        outer.value.clone_from(&var.value);
+                        outer.bare = var.bare;
+                    }
                     Temporary::AmongWritten => {
                         let outer = outer.get_or_insert_default();
+                        outer.bare = var.bare;
                         let zero = outer.scalar().map(<[u8]>::to_vec);
                         outer.value.clone_from(&var.value);
                         if let Some(value) = &mut outer.value {
@@ -1618,7 +1633,9 @@ impl Shell {
             && redirected == Ok(true)
             && builtins::is_special(name)
             && self.other_options.get("posix") == Some(&true);
-        if !stay {
+        if stay {
+            self.vars.mark_as_lasting(&hidden);
+        } else {
             self.pop_temporary(hidden);
         }
     }
@@ -2024,7 +2041,7 @@ impl Shell {
             let result = match redirected {
                 Ok(true) => {
                     args.remove(0);
-                    self.call_function(&function, args)
+                    self.call_function_behind(std::mem::take(&mut hidden), &function, args)
                 }
                 Ok(false) => Ok(()),
                 Err(flow) => Err(flow),
@@ -2069,6 +2086,7 @@ impl Shell {
                     }
                 },
             );
+            let writes_through = self.ready_behind(&hidden, &args);
             // Those of exec without a command stay in effect, if all of them could be made.
             let stay = is_exec && redirected == Ok(true);
             let result = match redirected {
@@ -2081,7 +2099,7 @@ impl Shell {
             } else {
                 self.restore(saved);
             }
-            if !hidden.is_empty() && builtins::writes_through(&args) {
+            if writes_through {
                 self.keep_written(&mut hidden);
             }
             self.end_temporary(&args[0], redirected, hidden);
@@ -2296,11 +2314,9 @@ impl Shell {
 
     fn build_environment(&self) -> Strings {
         let mut environment = Strings::new();
-        for (name, var) in self.vars.iter() {
+        for (name, value) in self.vars.for_programs() {
             // Arrays stay behind: the environment has no form for them.
-            if var.exported
-                && let Some(Value::Scalar(value)) = &var.value
-            {
+            if let Value::Scalar(value) = value {
                 environment.push(&[name.as_bytes(), b"=", value]);
             }
         }
@@ -2421,18 +2437,30 @@ impl Shell {
 
     /// Calls `function` with `args` as its positional parameters.
     pub(crate) fn call_function(&mut self, function: &Rc<Function>, args: Vec<Bytes>) -> Exec {
+        self.call_function_behind(Hidden::new(), function, args)
+    }
+
+    /// Calls `function` like [`Shell::call_function`], and ends the assignments in front of the
+    /// call, which have hidden what is in `hidden`: their variables are those of the function.
+    fn call_function_behind(
+        &mut self,
+        hidden: Hidden,
+        function: &Rc<Function>,
+        args: Vec<Bytes>,
+    ) -> Exec {
         if self.call_stack.len() >= MAX_CALL_DEPTH {
             self.report(format_args!(
                 "{}: maximum function nesting level exceeded ({MAX_CALL_DEPTH})",
                 lossy(&function.name)
             ));
+            self.pop_temporary(hidden);
             self.status = 1;
             return Err(Flow::AbortAll);
         }
         let args = std::mem::replace(&mut self.positional, args);
         let loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         self.call_lines.push(self.line_number());
-        let hidden = self.hide_traps();
+        let hidden_traps = self.hide_traps();
         let debug = self.debug_armed.then(|| self.interrupted(None));
         let position = self.position.replace(Position {
             source: Rc::clone(&function.chunk.source),
@@ -2441,7 +2469,7 @@ impl Shell {
             lines_before: function.chunk.lines_before,
             counted: Cell::new((function.body.span.start, function.breaks)),
         });
-        self.vars.push_scope();
+        self.vars.push_scope(hidden);
         self.local_options.push(None);
         self.call_stack.push(Rc::clone(function));
         // The trap runs for the call and once more in the function.
@@ -2453,7 +2481,7 @@ impl Shell {
         };
         let mut result = entered.and_then(|()| self.run_command(&function.chunk, &function.body));
         result = self.run_return_trap(result, Some(function.body.span.start));
-        self.show_traps(hidden);
+        self.show_traps(hidden_traps);
         self.call_lines.pop();
         self.call_stack.pop();
         self.vars.pop_scope();
@@ -2767,6 +2795,7 @@ impl Shell {
             elements.insert(index, value);
             next = index.saturating_add(1);
         }
+        var.bare = false;
         var.value = Some(Value::Indexed(elements));
         wrong
     }

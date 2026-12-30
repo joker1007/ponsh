@@ -53,11 +53,32 @@ pub(crate) struct Var {
     pub(crate) nameref: bool,
     pub(crate) lower: bool,
     pub(crate) upper: bool,
-    /// Declared as an associative array and not given a value since. `declare -p` tells it
-    /// from one that was assigned an empty list.
+    /// Declared as an array and not given a value since. An empty list is a value: it keeps a
+    /// variable of the same name outside of the function from programs, and `declare -p` shows
+    /// it for an associative array.
     pub(crate) bare: bool,
     /// Whether it has the value of an assignment in front of the command that runs.
     pub(crate) temporary: Temporary,
+    /// Whether an assignment in front of a command that runs other commands made it.
+    front: Front,
+}
+
+/// Whether an assignment in front of a command that runs other commands made a variable, and
+/// for what. Making such a variable local keeps its value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Front {
+    #[default]
+    No,
+    /// For a function. It is in the scope of the call like a local, but is not declared yet:
+    /// `unset` takes it out of the scope.
+    Call,
+    /// For a function, which has declared it.
+    LocalOfCall,
+    /// For a builtin like `eval`, with so many scopes open. It is not in a scope: the builtin
+    /// takes it away when it ends.
+    Command(u16),
+    /// The same, declared by the function that has called the builtin.
+    LocalOfCommand(u16),
 }
 
 /// What has become of the value that an assignment in front of a command gave to a variable.
@@ -90,6 +111,11 @@ impl Var {
             .filter(|(set, _)| *set)
             .map(|&(_, letter)| letter)
             .collect()
+    }
+
+    /// The value, if the variable is exported and has one.
+    fn for_programs(&self) -> Option<&Value> {
+        self.value.as_ref().filter(|_| self.exported && !self.bare)
     }
 
     /// The value as a string: an array stands for its element zero.
@@ -186,8 +212,19 @@ impl Vars {
     /// local stops being local to it: the variable it hid is there again, and stays when
     /// that function returns. One that the running function made local stays local.
     pub(crate) fn unset(&mut self, name: &str) -> bool {
+        let is_local = self.is_local(name);
+        let front = self.front(name);
         let existed = self.remove(name);
-        if self.is_local(name) {
+        if let Front::Command(_) = front {
+            // What it hid comes back when the command ends.
+        } else if let Front::LocalOfCommand(_) = front {
+            // The same, but it is still declared.
+            let var = Var {
+                front,
+                ..Var::default()
+            };
+            self.table.insert(name.to_owned(), var);
+        } else if is_local {
             // It is still declared, so that a new value does not leave the function.
             self.table.insert(name.to_owned(), Var::default());
         } else {
@@ -208,8 +245,49 @@ impl Vars {
         self.watched_changes
     }
 
-    pub(crate) fn push_scope(&mut self) {
-        self.scopes.push(Vec::new());
+    /// Opens a scope for a function. What the assignments in front of the call have hidden, in
+    /// `hidden`, comes back when the scope is left.
+    pub(crate) fn push_scope(&mut self, hidden: Hidden) {
+        self.mark(&hidden, Front::Call);
+        self.scopes.push(hidden);
+    }
+
+    /// Tells that a builtin will run commands behind the assignments that have hidden `hidden`.
+    pub(crate) fn mark_for_commands(&mut self, hidden: &Hidden) {
+        self.mark(hidden, Front::Command(self.depth()));
+    }
+
+    /// Makes `name`, to which an assignment in front of a command has just assigned, one that is
+    /// there for the command.
+    pub(crate) fn mark_temporary(&mut self, name: &str) {
+        let var = self.entry(name);
+        var.exported = true;
+        var.temporary = Temporary::Untouched;
+        // It may hide one of a command around this one.
+        var.front = Front::No;
+        self.export_changes += 1;
+    }
+
+    /// Tells that the assignments that have hidden `hidden` stay after their command.
+    pub(crate) fn mark_as_lasting(&mut self, hidden: &Hidden) {
+        self.mark(hidden, Front::No);
+    }
+
+    fn mark(&mut self, hidden: &Hidden, front: Front) {
+        for (name, _) in hidden {
+            if let Some(var) = self.table.get_mut(name) {
+                var.front = front;
+            }
+        }
+    }
+
+    /// How many scopes are open. The limit for nested calls is far below what fits.
+    fn depth(&self) -> u16 {
+        u16::try_from(self.scopes.len()).unwrap_or(u16::MAX)
+    }
+
+    fn front(&self, name: &str) -> Front {
+        self.table.get(name).map_or(Front::No, |var| var.front)
     }
 
     /// Leaves the innermost scope and puts back the variables it hid.
@@ -241,6 +319,11 @@ impl Vars {
 
     /// Returns whether `name` is already local to the innermost scope.
     pub(crate) fn is_local(&self, name: &str) -> bool {
+        self.is_in_scope(name) && self.front(name) != Front::Call
+    }
+
+    /// Returns whether the innermost scope has a variable `name`, declared or not.
+    fn is_in_scope(&self, name: &str) -> bool {
         self.scopes
             .last()
             .is_some_and(|hidden| hidden.iter().any(|(hidden, _)| hidden == name))
@@ -263,31 +346,56 @@ impl Vars {
     }
 
     /// Makes `name` local to the innermost scope: the variable it hides comes back when the
-    /// scope is left. The local starts as a copy when `inherit`, and unset otherwise.
-    pub(crate) fn make_local(&mut self, name: &str, inherit: bool) {
-        if self.is_local(name) || self.scopes.is_empty() {
+    /// scope is left. The local has no value yet, except where an assignment in front of a
+    /// command that is running made `name`: as in bash, that very variable is the local if the
+    /// command is this function, or was started by it, and otherwise the local starts with a
+    /// copy of the value.
+    pub(crate) fn make_local(&mut self, name: &str) {
+        if self.scopes.is_empty() {
+            return;
+        }
+        if self.is_in_scope(name) {
+            self.declare_front(name);
+            return;
+        }
+        let outer = self.table.remove(name);
+        let front = outer.as_ref().map_or(Front::No, |outer| outer.front);
+        if let Front::Command(depth) | Front::LocalOfCommand(depth) = front
+            && depth == self.depth()
+            && let Some(var) = outer
+        {
+            self.table.insert(name.to_owned(), var);
+            self.declare_front(name);
             return;
         }
         if is_watched(name) {
             self.watched_changes += 1;
         }
-        let outer = self.table.remove(name);
-        if outer.as_ref().is_some_and(|outer| outer.exported) {
-            self.export_changes += 1;
-        }
-        let local = match &outer {
-            Some(outer) if inherit => outer.clone(),
+        let mut local = Var::default();
+        if let Some(outer) = &outer {
+            self.export_changes += u64::from(outer.exported);
             // What is exported stays exported, as in bash: `local LC_ALL=C` is meant for
             // the programs the function starts.
-            Some(outer) => Var {
-                exported: outer.exported,
-                ..Var::default()
-            },
-            None => Var::default(),
-        };
+            local.exported = outer.exported;
+            if front != Front::No {
+                local.value = outer.scalar().map(|text| Value::Scalar(text.to_vec()));
+            }
+        }
         self.table.insert(name.to_owned(), local);
         if let Some(hidden) = self.scopes.last_mut() {
             hidden.push((name.to_owned(), outer));
+        }
+    }
+
+    /// Notes that the function has declared `name`, a variable of its own, if an assignment in
+    /// front of a command made that.
+    fn declare_front(&mut self, name: &str) {
+        if let Some(var) = self.table.get_mut(name) {
+            var.front = match var.front {
+                Front::Call => Front::LocalOfCall,
+                Front::Command(depth) => Front::LocalOfCommand(depth),
+                front => front,
+            };
         }
     }
 
@@ -340,6 +448,29 @@ impl Vars {
         }
         self.watched_changes += u64::from(is_watched(name));
         self.export_changes += 1;
+    }
+
+    /// The variables that a program started now gets, with their values. As in bash, a local
+    /// that is not exported or has no value does not keep back the one that it hides: of each
+    /// name, it is the innermost variable that is exported and has a value.
+    pub(crate) fn for_programs(&self) -> Vec<(&str, &Value)> {
+        let mut given: Vec<(&str, &Value)> = self
+            .table
+            .iter()
+            .filter_map(|(name, var)| Some((name.as_str(), var.for_programs()?)))
+            .collect();
+        let shown = given.len();
+        for (name, hidden) in self.scopes.iter().rev().flatten() {
+            let Some(value) = hidden.as_ref().and_then(Var::for_programs) else {
+                continue;
+            };
+            let is_given = self.table.get(name).and_then(Var::for_programs).is_some()
+                || given[shown..].iter().any(|(given, _)| given == name);
+            if !is_given {
+                given.push((name, value));
+            }
+        }
+        given
     }
 
     /// Every variable, in no particular order.

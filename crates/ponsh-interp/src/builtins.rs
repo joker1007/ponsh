@@ -351,6 +351,14 @@ pub(crate) fn writes_through(args: &[Bytes]) -> bool {
     matches!(through, Some(b"let" | b"printf" | b"getopts" | b"wait"))
 }
 
+/// Returns whether the builtin `args` may be one that runs other commands of the shell.
+pub(crate) fn runs_commands(args: &[Bytes]) -> bool {
+    matches!(
+        args[0].as_slice(),
+        b"eval" | b"." | b"source" | b"command" | b"builtin" | b"fc"
+    )
+}
+
 /// How many words come before the name of a declaration builtin in `args`: `command` and
 /// `builtin` with their options, or none. `None` if `args` is another command.
 pub(crate) fn words_before_declaration(shell: &Shell, args: &[Bytes]) -> Option<usize> {
@@ -2647,10 +2655,7 @@ pub(crate) fn declare(
             continue;
         }
         if local {
-            match take_hidden(hidden, name) {
-                Some((name, outer)) => shell.vars.adopt_local(name, outer),
-                None => shell.vars.make_local(name, false),
-            }
+            declare_local(shell, hidden, name, set);
         } else if keeps && take_hidden(hidden, name).is_some() {
             if operand.value.is_none() && operand.subscript.is_none() {
                 // It is assigned again below: the attributes may ask for another form.
@@ -2684,6 +2689,30 @@ pub(crate) fn declare(
         }
     }
     Ok(status)
+}
+
+/// Makes `name` local to the function that runs. `hidden` is what the assignments in front of the
+/// builtin have hidden.
+fn declare_local(shell: &mut Shell, hidden: &mut Hidden, name: &str, set: Attributes) {
+    if let Some((name, outer)) = take_hidden(hidden, name) {
+        shell.vars.adopt_local(name, outer);
+    } else {
+        shell.vars.make_local(name);
+    }
+    if !(set.indexed || set.associative) {
+        return;
+    }
+    // As in bash, an array of a function does not keep the value from before it was one.
+    let var = shell.vars.entry(name);
+    if !var.readonly
+        && let Some(Value::Scalar(_)) = var.value
+    {
+        var.value = Some(if set.associative {
+            Value::Assoc(std::collections::BTreeMap::new())
+        } else {
+            Value::Indexed(std::collections::BTreeMap::new())
+        });
+    }
 }
 
 /// Puts numbers in the place of the expressions in `operand`: its values if they are
@@ -2761,13 +2790,14 @@ fn declare_variable(
         return Ok(false);
     }
     if set.associative && !matches!(var.value, Some(Value::Assoc(_))) {
+        var.bare = var.value.is_none();
         var.value = Some(Value::Assoc(std::collections::BTreeMap::new()));
-        var.bare = true;
     } else if set.indexed && !matches!(var.value, Some(Value::Indexed(_))) {
         let elements = match var.value.take() {
             Some(Value::Scalar(text)) => std::iter::once((0, text)).collect(),
             _ => std::collections::BTreeMap::new(),
         };
+        var.bare = elements.is_empty();
         var.value = Some(Value::Indexed(elements));
     }
     var.integer = (var.integer || set.integer) && !clear.integer;
