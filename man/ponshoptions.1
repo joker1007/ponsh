@@ -201,7 +201,9 @@ environment.
 .IP \(bu 2
 \f[B]physical\f[R]: Use \f[B]cd \-P\f[R].
 .IP \(bu 2
-\f[B]posix\f[R]: The rules are always those of bash.
+\f[B]posix\f[R]: The rules are always those of bash, but an assignment
+in front of a special builtin, such as \f[B]:\f[R], \f[B]eval\f[R] or
+\f[B]export\f[R], stays after it, as POSIX asks.
 .IP \(bu 2
 \f[B]privileged\f[R]: It changes nothing.
 .IP \(bu 2

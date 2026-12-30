@@ -1,7 +1,7 @@
 //! The state of a shell and access to its variables.
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
@@ -15,9 +15,10 @@ use ponsh_syntax::ast::{Command, HereDoc, RedirectTarget};
 use ponsh_syntax::{ParseOptions, Span};
 use ponsh_sys::Pid;
 
+use crate::computed::Computed;
 use crate::jobs::Jobs;
 use crate::util::{Bytes, FastMap, int_bytes, is_name, lossy, parse_int};
-use crate::vars::{Value, Var, Vars};
+use crate::vars::{Temporary, Value, Var, Vars};
 
 /// Why execution left the normal path. The exit status is in [`Shell::status`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,9 @@ pub(crate) enum Flow {
     Exit,
     /// An error that abandons the command line being run; the shell goes on with the next.
     Abort,
+    /// Something was refused under `set -e`, as an assignment that cannot be made. It ends the
+    /// shell, also where the status is tested; see [`Shell::refuse`].
+    Refused,
     /// The interrupt key, which abandons all of the text that the shell was given, whatever
     /// it was running.
     Interrupt,
@@ -410,8 +414,8 @@ pub struct Shell {
     pub(crate) subshell_depth: u32,
     /// How many enclosing constructs test the status, which keeps `set -e` from acting.
     pub(crate) no_errexit: u32,
-    /// Whether the innermost `eval` or `.` being run was started where its status is tested.
-    pub(crate) tested_text: bool,
+    /// Whether `set -e` does not end the shell for what is refused; see [`Shell::refuse`].
+    pub(crate) refusals_pass: bool,
     /// The functions being run, innermost last.
     pub(crate) call_stack: Vec<Rc<Function>>,
     /// Whether a trap for a signal is set, so that arrived signals have to be looked for.
@@ -421,8 +425,8 @@ pub struct Shell {
     /// Whether this is an interactive shell that runs commands, which the interrupt key ends.
     /// [`Shell::interruptible`] says so.
     pub(crate) line_runs: bool,
-    /// Where `getopts` stopped: the value of `OPTIND` and the offset in that word.
-    pub(crate) getopts_state: (usize, usize),
+    /// Where `getopts` stopped.
+    pub(crate) getopts_state: crate::builtins::GetoptsState,
     pub(crate) loop_depth: u32,
     /// How many `.` files are being read.
     pub(crate) source_depth: u32,
@@ -480,6 +484,12 @@ pub struct Shell {
     pub(crate) pipestatus: Vec<i32>,
     /// Whether the shell runs the argument of `-c`.
     pub(crate) command_string: bool,
+    /// The argument of `-c`.
+    pub(crate) command_text: Option<Bytes>,
+    /// The arguments of the shell, once something has asked for them; see `computed`.
+    pub(crate) first_arguments: OnceCell<Vec<Bytes>>,
+    /// The computed variables that were unset.
+    pub(crate) forgotten: Vec<Computed>,
     /// The status of the last command substitution of the command being expanded.
     pub(crate) substitution_status: Option<i32>,
     /// Whether this process is a subshell of the shell that was started.
@@ -551,12 +561,12 @@ impl Shell {
             call_lines: Vec::new(),
             subshell_depth: 0,
             no_errexit: 0,
-            tested_text: false,
+            refusals_pass: false,
             call_stack: Vec::new(),
             traps_armed: false,
             ending_armed: false,
             line_runs: false,
-            getopts_state: (1, 0),
+            getopts_state: crate::builtins::GetoptsState::default(),
             loop_depth: 0,
             source_depth: 0,
             dir_stack: Vec::new(),
@@ -584,6 +594,9 @@ impl Shell {
             arith_cache: FastMap::default(),
             pipestatus: Vec::new(),
             command_string: false,
+            command_text: None,
+            first_arguments: OnceCell::new(),
+            forgotten: Vec::new(),
             substitution_status: None,
             subshell: false,
             login: false,
@@ -723,7 +736,31 @@ impl Shell {
             self.report(format_args!("{error}"));
             return Err(self.end_for_unset());
         }
-        self.fail(format_args!("{error}"))
+        self.report(format_args!("{error}"));
+        if error.is_refused() {
+            self.refuse()?;
+        }
+        self.status = 1;
+        Err(Flow::Abort)
+    }
+
+    /// Has a command fail that could not assign to a variable, or for which `${!name}` leads to
+    /// nothing, after a report. What else becomes of the command is up to the caller. Under `set -e`
+    /// this ends the shell, as in bash, also where the status of the command is tested. The
+    /// exceptions are a command behind `command`, and the text of `eval` or of a file that is
+    /// read if the status of that is tested: what fails there is a command like any other.
+    ///
+    /// The shell ends with the status that `$?` has at that point, if that is not 0. So the caller
+    /// must not have set the status for the failure.
+    pub(crate) fn refuse(&mut self) -> Exec {
+        if self.options.errexit && !self.refusals_pass {
+            if self.status == 0 {
+                self.status = 1;
+            }
+            return Err(Flow::Refused);
+        }
+        self.status = 1;
+        Ok(())
     }
 
     /// The field separators in effect.
@@ -819,7 +856,9 @@ impl Shell {
             "BASH_LINENO" => self.innermost_frame()?.line,
             _ => {
                 let name = self.resolve(name);
-                let var = self.vars.get(&name)?;
+                let Some(var) = self.vars.get(&name) else {
+                    return self.computed_scalar(self.computed(&name)?).map(Cow::Owned);
+                };
                 return var.scalar().map(Cow::Borrowed);
             }
         };
@@ -950,7 +989,9 @@ impl Shell {
                     .map(|&status| int_bytes(i64::from(status)))
                     .collect(),
             ),
-            _ => None,
+            _ => self
+                .computed(name)
+                .map(|computed| self.computed_values(computed)),
         }
     }
 
@@ -1007,7 +1048,7 @@ impl Shell {
         // A negative index counts back from one past the last element.
         match top.and_then(|top| top.checked_add(index + 1)) {
             Some(index) if index >= 0 => Ok(Key::Index(index)),
-            _ => Err(ArithError::new(format!(
+            _ => Err(ArithError::refused(format!(
                 "{name}[{}]: bad array subscript",
                 lossy(subscript)
             ))),
@@ -1024,8 +1065,12 @@ impl Shell {
             let index = arith::eval_text(subscript, self)?;
             let found = usize::try_from(index)
                 .ok()
-                .and_then(|index| items.into_iter().nth(index));
-            return Ok(found);
+                // A negative index counts back from one past the last element.
+                .or_else(|| {
+                    let back = usize::try_from(index.unsigned_abs()).ok()?;
+                    items.len().checked_sub(back)
+                });
+            return Ok(found.and_then(|index| items.into_iter().nth(index)));
         }
         let name = self.resolve(name).into_owned();
         let key = self.key(&name, subscript)?;
@@ -1073,14 +1118,32 @@ impl Shell {
         value: Bytes,
         append: bool,
     ) -> Result<(), ArithError> {
-        let name = self.resolve(name).into_owned();
-        if self.vars.get(&name).is_some_and(|var| var.readonly) {
-            return Err(ArithError::new(format!("{name}: readonly variable")));
+        let name = self.resolve(name);
+        let by_reference = matches!(name, Cow::Owned(_));
+        let name = name.into_owned();
+        match self.vars.get(&name) {
+            Some(var) if var.readonly => {
+                return Err(ArithError::refused(format!("{name}: readonly variable")));
+            }
+            Some(_) => {}
+            None => {
+                if let Some(computed) = self.computed(&name) {
+                    if computed.is_array() {
+                        return self.assign_computed(computed, subscript, value, append);
+                    }
+                    self.settle_computed(&name, computed);
+                }
+            }
         }
         let key = match subscript {
             Some(subscript) => Some(self.key(&name, subscript)?),
             None => None,
         };
+        if matches!(&key, Some(Key::Text(key)) if key.is_empty()) {
+            return Err(ArithError::refused(format!(
+                "{name}[]: bad array subscript"
+            )));
+        }
         let integer = self.vars.get(&name).is_some_and(|var| var.integer);
         let mut value = self.convert(&name, value)?;
         let allexport = self.options.allexport;
@@ -1089,11 +1152,19 @@ impl Shell {
         }
         let var = self.vars.entry(&name);
         var.exported |= allexport;
+        var.bare = false;
         // Without a subscript, an array is assigned at its element zero.
         let key = key.unwrap_or_else(|| match var.value {
             Some(Value::Assoc(_)) => Key::Text(b"0".to_vec()),
             _ => Key::Index(0),
         });
+        if var.temporary != Temporary::No && !by_reference {
+            var.temporary = match &key {
+                Key::Index(0) => Temporary::No,
+                Key::Text(key) if key == b"0" => Temporary::No,
+                _ => Temporary::AmongWritten,
+            };
+        }
         let slot: &mut Bytes = match (&mut var.value, key) {
             (Some(Value::Assoc(elements)), Key::Text(key)) => elements.entry(key).or_default(),
             (Some(Value::Assoc(elements)), Key::Index(index)) => {
@@ -1155,18 +1226,61 @@ impl Shell {
         }
     }
 
+    /// Assigns as [`Shell::assign`] does, except that a read-only variable is only reported and
+    /// the command line goes on. Returns whether the variable was assigned.
+    pub(crate) fn assign_or_report(
+        &mut self,
+        name: &str,
+        subscript: Option<&[u8]>,
+        value: Bytes,
+    ) -> Exec<bool> {
+        let Err(error) = self.try_assign(name, subscript, value, false) else {
+            return Ok(true);
+        };
+        if !self.vars.is_readonly(&self.resolve(name)) {
+            return self.fail_for(&error);
+        }
+        self.report(format_args!("{error}"));
+        self.refuse()?;
+        Ok(false)
+    }
+
+    /// Sets the scalar variable `name`, reporting an error. Returns whether it was set.
+    pub(crate) fn set_or_report(&mut self, name: &str, value: impl Into<Bytes>) -> Exec<bool> {
+        let Err(error) = self.try_assign(name, None, value.into(), false) else {
+            return Ok(true);
+        };
+        self.report(format_args!("{error}"));
+        if error.is_refused() {
+            self.refuse()?;
+        }
+        Ok(false)
+    }
+
     /// Sets the scalar variable `name`, ignoring an error: for variables the shell maintains.
     pub(crate) fn set(&mut self, name: &str, value: impl Into<Bytes>) {
         let _ = self.try_assign(name, None, value.into(), false);
     }
 
-    /// Replaces `name` with an indexed array of `values`.
-    pub(crate) fn set_array(&mut self, name: &str, values: impl IntoIterator<Item = Bytes>) {
-        let elements = (0..).zip(values).collect();
-        let var = self.vars.entry(name);
-        if !var.readonly {
-            var.value = Some(Value::Indexed(elements));
+    /// Replaces `name` with an indexed array of `values`. Returns false after a report if it is
+    /// read-only.
+    pub(crate) fn set_array(
+        &mut self,
+        name: &str,
+        values: impl IntoIterator<Item = Bytes>,
+    ) -> Exec<bool> {
+        if self.computed(name).is_some_and(Computed::is_array) {
+            return Ok(true);
         }
+        let var = self.vars.entry(name);
+        if var.readonly {
+            self.report(format_args!("{name}: readonly variable"));
+            self.refuse()?;
+            return Ok(false);
+        }
+        var.bare = false;
+        var.value = Some(Value::Indexed((0..).zip(values).collect()));
+        Ok(true)
     }
 
     /// Removes the variable `name`, or its element `subscript`. An error is that the variable is
@@ -1178,6 +1292,7 @@ impl Shell {
             )));
         }
         let Some(subscript) = subscript else {
+            self.forget_computed(name)?;
             self.vars.unset(name);
             return Ok(());
         };

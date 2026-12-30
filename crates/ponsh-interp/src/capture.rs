@@ -79,9 +79,11 @@ impl Shell {
         let mut args = Vec::with_capacity(simple.args.len());
         // The substitutions among the words are those of a subshell.
         self.subshell_depth += 1;
-        let expanded = simple.args.iter().try_for_each(|arg| match arg {
-            Arg::Word(word) => self.expand_word_into(chunk, word, &mut args),
-            Arg::Assignment(_) => Ok(()),
+        let expanded = self.as_subshell(|shell| {
+            simple.args.iter().try_for_each(|arg| match arg {
+                Arg::Word(word) => shell.expand_word_into(chunk, word, &mut args),
+                Arg::Assignment(_) => Ok(()),
+            })
         });
         self.subshell_depth -= 1;
         expanded?;
@@ -149,9 +151,11 @@ impl Shell {
         let mut args = Vec::with_capacity(simple.args.len());
         // The substitutions among the words are those of a subshell.
         self.subshell_depth += 1;
-        let expanded = simple.args[1..].iter().try_for_each(|arg| match arg {
-            Arg::Word(word) => self.expand_word_into(chunk, word, &mut args),
-            Arg::Assignment(_) => Ok(()),
+        let expanded = self.as_subshell(|shell| {
+            simple.args[1..].iter().try_for_each(|arg| match arg {
+                Arg::Word(word) => shell.expand_word_into(chunk, word, &mut args),
+                Arg::Assignment(_) => Ok(()),
+            })
         });
         self.subshell_depth -= 1;
         if let Err(flow) = expanded {
@@ -365,9 +369,11 @@ impl Shell {
         let mut args = Vec::with_capacity(simple.args.len());
         // The substitutions among the words are those of a subshell.
         self.subshell_depth += 1;
-        let expanded = simple.args.iter().try_for_each(|arg| match arg {
-            Arg::Word(word) => self.expand_word_into(chunk, word, &mut args),
-            Arg::Assignment(_) => Ok(()),
+        let expanded = self.as_subshell(|shell| {
+            simple.args.iter().try_for_each(|arg| match arg {
+                Arg::Word(word) => shell.expand_word_into(chunk, word, &mut args),
+                Arg::Assignment(_) => Ok(()),
+            })
         });
         self.subshell_depth -= 1;
         expanded?;
@@ -411,7 +417,7 @@ impl Shell {
             .iter()
             .all(|&(from, to)| self.divert(&mut saved, from, to));
         let redirected = if diverted {
-            self.redirect(chunk, &command.redirects, Some(&mut saved))
+            self.as_subshell(|shell| shell.redirect(chunk, &command.redirects, Some(&mut saved)))
         } else {
             Ok(false)
         };

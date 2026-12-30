@@ -455,6 +455,15 @@ fn an_interactive_shell_runs_a_command_with_the_users_configuration() {
         run(&["--norc", "-ic"], again),
         ("two\nthree\n".to_owned(), Some(0))
     );
+    // What is refused under `set -e` ends this shell as it ends any other.
+    for refused in ["x=2", "read x <<< a", "((x = 2))", "echo ${!none}"] {
+        let script = format!("readonly x=1; set -e; {refused} || echo no\necho no");
+        assert_eq!(
+            run(&["--norc", "-ic"], &script),
+            (String::new(), Some(1)),
+            "{refused}"
+        );
+    }
 }
 
 #[test]

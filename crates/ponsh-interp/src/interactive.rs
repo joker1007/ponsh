@@ -186,7 +186,7 @@ impl Shell {
         // Nor is what `fc` ran for a line that was kept out of the history.
         self.line.reran.clear();
         match self.run_lines(source, Extent::TopLevel) {
-            Err(Flow::Exit) => ControlFlow::Break(()),
+            Err(Flow::Exit | Flow::Refused) => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         }
     }
@@ -208,7 +208,7 @@ impl Shell {
         self.sources.pop();
         self.source_depth -= 1;
         match result {
-            Err(Flow::Exit) => ControlFlow::Break(()),
+            Err(Flow::Exit | Flow::Refused) => ControlFlow::Break(()),
             _ => ControlFlow::Continue(()),
         }
     }

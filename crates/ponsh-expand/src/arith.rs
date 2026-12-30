@@ -8,7 +8,15 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArithError {
     message: String,
-    unset: bool,
+    kind: Kind,
+}
+
+/// What an [`ArithError`] is about, where that makes a difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Expression,
+    Unset,
+    Refused,
 }
 
 impl ArithError {
@@ -17,7 +25,16 @@ impl ArithError {
     pub fn new(message: impl Into<String>) -> Self {
         ArithError {
             message: message.into(),
-            unset: false,
+            kind: Kind::Expression,
+        }
+    }
+
+    /// Creates the error for an assignment that cannot be made, whatever the value is.
+    #[must_use]
+    pub fn refused(message: impl Into<String>) -> Self {
+        ArithError {
+            message: message.into(),
+            kind: Kind::Refused,
         }
     }
 
@@ -26,14 +43,20 @@ impl ArithError {
     pub fn unset(name: &str) -> Self {
         ArithError {
             message: format!("{name}: unbound variable"),
-            unset: true,
+            kind: Kind::Unset,
         }
     }
 
     /// Whether the error is that a variable has no value.
     #[must_use]
     pub fn is_unset(&self) -> bool {
-        self.unset
+        self.kind == Kind::Unset
+    }
+
+    /// Whether the error is that an assignment cannot be made.
+    #[must_use]
+    pub fn is_refused(&self) -> bool {
+        self.kind == Kind::Refused
     }
 }
 

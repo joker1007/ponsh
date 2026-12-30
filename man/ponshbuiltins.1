@@ -594,6 +594,9 @@ local [option ...] [name[=value] ...]
 .PP
 Declares variables of the running function, with the options of
 \f[B]declare\f[R].
+A variable that an assignment in front of the call has made is one of
+the function already, and keeps its value:
+\f[B]f() { local a; echo \(dq$a\(dq; }; a=1 f\f[R] prints \f[B]1\f[R].
 \f[B]local \-\f[R] restores the options of \f[B]set\f[R] when the
 function returns.
 .SS \f[B]mapfile\f[R], \f[B]readarray\f[R]

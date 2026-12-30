@@ -12,6 +12,7 @@ use ponsh_syntax::ast::{
     WordPart, WordPartKind,
 };
 
+use crate::computed::Computed;
 use crate::escape::{self, Dialect};
 use crate::fields::{Field, Fields};
 use crate::interactive::Marks;
@@ -633,6 +634,9 @@ impl Shell {
                 return self.fail_for(&error);
             }
             self.report(format_args!("{}: {error}", lossy(text).trim()));
+            if error.is_refused() {
+                self.refuse()?;
+            }
             self.status = 1;
             Ok(None)
         })
@@ -786,22 +790,19 @@ impl Shell {
         }
     }
 
-    /// Reports that `${!name}` leads to no parameter. Unlike for other mistakes in
-    /// expansions, `set -e` then ends the shell, even where the status is tested; only an
-    /// `eval` or `.` whose own status is tested goes on with its next line.
+    /// Reports that `${!name}` leads to no parameter. Unlike other mistakes in expansions, this is
+    /// a refusal: see [`Shell::refuse`].
     fn fail_indirect<T>(&mut self, message: std::fmt::Arguments<'_>) -> Exec<T> {
         self.report(message);
-        self.status = 1;
-        Err(if self.options.errexit && !self.tested_text {
-            Flow::Exit
-        } else {
-            Flow::Abort
-        })
+        self.refuse()?;
+        Err(Flow::Abort)
     }
 
     fn param_value(&mut self, cx: Cx, param: &Param, name: &str) -> Exec<Val> {
         if let Some(ParamOp::PrefixNames { at }) = &param.op {
-            let names = self.vars.names_with_prefix(name);
+            let mut names = self.vars.names_with_prefix(name);
+            names.extend(self.computed_names(name));
+            names.sort_unstable();
             return Ok(Val::List {
                 items: names
                     .into_iter()
@@ -1230,22 +1231,9 @@ impl Shell {
     pub(crate) fn attribute_flags(&self, name: &str) -> Bytes {
         let name = self.resolve(name);
         let Some(var) = self.vars.get(&name) else {
-            return Bytes::new();
+            let array = self.computed(&name).is_some_and(Computed::is_array);
+            return if array { b"a".to_vec() } else { Bytes::new() };
         };
-        let flags = [
-            (matches!(var.value, Some(Value::Indexed(_))), b'a'),
-            (matches!(var.value, Some(Value::Assoc(_))), b'A'),
-            (var.integer, b'i'),
-            (var.lower, b'l'),
-            (var.nameref, b'n'),
-            (var.readonly, b'r'),
-            (var.upper, b'u'),
-            (var.exported, b'x'),
-        ];
-        flags
-            .iter()
-            .filter(|(set, _)| *set)
-            .map(|&(_, flag)| flag)
-            .collect()
+        var.letters()
     }
 }

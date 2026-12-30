@@ -674,7 +674,7 @@ impl Shell {
         );
         self.set("COMP_KEY", b"9".to_vec());
         self.set("COMP_TYPE", b"9".to_vec());
-        self.set_array("COMP_WORDS", call.words.iter().cloned());
+        self.set_array("COMP_WORDS", call.words.iter().cloned())?;
         self.set("COMP_CWORD", int_bytes(count - 1));
         let _ = self.unset("COMPREPLY", None);
         let previous = call.words.iter().rev().nth(1).cloned().unwrap_or_default();

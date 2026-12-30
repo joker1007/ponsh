@@ -8,7 +8,7 @@
 use ponsh_expand::arith::{self, ArithError};
 
 use crate::escape::{self, Dialect};
-use crate::exec::{Assign, Rhs};
+use crate::exec::{Assign, Extent, Rhs};
 use crate::interactive::CommandSearch;
 use crate::jobs::Ground;
 use crate::shell::{Exec, Flow, Shell, TrapStatus};
@@ -18,6 +18,7 @@ use std::fmt::Write as _;
 
 mod complete;
 mod dirs;
+pub(crate) use dirs::listed as directory_stack;
 mod extra;
 pub(crate) use extra::ZSH_OPTIONS_ON;
 mod fc;
@@ -316,6 +317,46 @@ pub(crate) fn is_declaration(name: &[u8]) -> bool {
 /// turn it off.
 pub(crate) fn declares(shell: &Shell, name: &[u8]) -> bool {
     is_declaration(name) && !shell.disabled_builtins.contains(name)
+}
+
+/// Returns whether `name` is a builtin that POSIX calls special: an assignment in front of it
+/// stays in the POSIX mode.
+pub(crate) fn is_special(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b":" | b"."
+            | b"source"
+            | b"break"
+            | b"continue"
+            | b"eval"
+            | b"exec"
+            | b"exit"
+            | b"export"
+            | b"readonly"
+            | b"return"
+            | b"set"
+            | b"shift"
+            | b"times"
+            | b"trap"
+            | b"unset"
+    )
+}
+
+/// Returns whether what the command `args` assigns goes to the variables behind those of the
+/// assignments in front of it. In bash, that is so for builtins that are given the name of a
+/// variable as an option or in an expression, and not for `read` and `mapfile`.
+pub(crate) fn writes_through(args: &[Bytes]) -> bool {
+    let mut words = args.iter().map(Vec::as_slice);
+    let through = words.find(|word| !matches!(*word, b"command" | b"builtin" | b"-p" | b"--"));
+    matches!(through, Some(b"let" | b"printf" | b"getopts" | b"wait"))
+}
+
+/// Returns whether the builtin `args` may be one that runs other commands of the shell.
+pub(crate) fn runs_commands(args: &[Bytes]) -> bool {
+    matches!(
+        args[0].as_slice(),
+        b"eval" | b"." | b"source" | b"command" | b"builtin" | b"fc"
+    )
 }
 
 /// How many words come before the name of a declaration builtin in `args`: `command` and
@@ -764,8 +805,12 @@ const SHOPT_OPTIONS: &[&str] = &[
     "nullglob",
 ];
 
-/// A value as `set` and `declare -p` print it inside double quotes.
+/// A value as `declare -p` prints it: inside double quotes, or as `$'...'` if something in it
+/// cannot be shown.
 pub(crate) fn double_quoted(text: &[u8]) -> Bytes {
+    if escape::has_unprintable(text) {
+        return escape::quote_bytes(text);
+    }
     let mut out = Bytes::with_capacity(text.len() + 2);
     out.push(b'"');
     for &byte in text {
@@ -776,6 +821,22 @@ pub(crate) fn double_quoted(text: &[u8]) -> Bytes {
     }
     out.push(b'"');
     out
+}
+
+/// The key of an associative array as `declare -p` prints it: quoted only if it has to be.
+fn quoted_key(key: &[u8]) -> Bytes {
+    let special = |(at, byte): (usize, &u8)| match byte {
+        b'#' => at == 0,
+        // Here it can stand for a home directory.
+        b'~' => at == 0 || matches!(key[at - 1], b':' | b'='),
+        byte => b" !\"$&'()*;<>?[\\]^`{|}".contains(byte),
+    };
+    // A lone @ would stand for all elements.
+    if key == b"@" || key.iter().enumerate().any(special) || escape::has_unprintable(key) {
+        double_quoted(key)
+    } else {
+        key.to_vec()
+    }
 }
 
 /// A value as it can be read back, quoted only if it has to be.
@@ -1126,7 +1187,7 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         .then(|| shell.traps.remove("DEBUG"))
         .flatten();
     shell.debug_armed = shell.traps.contains_key("DEBUG");
-    let ran = shell.nested(|shell| shell.run_builtin_lines(&text, 0));
+    let ran = shell.nested(|shell| shell.run_any_lines(&text, Extent::Builtin, 0));
     if let Some(command) = debug_trap {
         shell.traps.entry("DEBUG".to_owned()).or_insert(command);
     }
@@ -1311,6 +1372,41 @@ fn caller(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     Ok(print(shell, &text))
 }
 
+/// Where `getopts` stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GetoptsState {
+    /// The value that `OPTIND` has if nothing has changed it since. It is not `index` if
+    /// `OPTIND` could not be set.
+    optind: usize,
+    /// The word that the next option is in, counted from 1.
+    index: usize,
+    /// Where in that word it is, or 0 at the start.
+    offset: usize,
+}
+
+impl Default for GetoptsState {
+    fn default() -> Self {
+        GetoptsState {
+            optind: 1,
+            index: 1,
+            offset: 0,
+        }
+    }
+}
+
+/// Notes that the next option is at `offset` in the word `index`, which `OPTIND` is to name in
+/// the place of `optind`.
+fn leave_getopts(shell: &mut Shell, optind: usize, index: usize, offset: usize) -> Exec {
+    let value = int_bytes(i64::try_from(index).unwrap_or(i64::MAX));
+    let done = shell.set_or_report("OPTIND", value);
+    shell.getopts_state = GetoptsState {
+        optind: if done == Ok(true) { index } else { optind },
+        index,
+        offset,
+    };
+    done.map(|_| ())
+}
+
 fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let [_, spec, name, rest @ ..] = args else {
         return usage(shell, args, "usage: getopts optstring name [arg ...]");
@@ -1325,7 +1421,7 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         Some((b':', spec)) => (true, spec),
         _ => (false, spec.as_slice()),
     };
-    let mut index = shell
+    let optind = shell
         .lookup("OPTIND")
         .and_then(|value| parse_int(&value))
         .and_then(|index| usize::try_from(index).ok())
@@ -1333,18 +1429,17 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         .max(1);
     // The position inside a word of several options is only valid for the word it was
     // left in.
-    let mut offset = match shell.getopts_state {
-        (word, offset) if word == index => offset,
-        _ => 0,
-    };
+    let state = shell.getopts_state;
+    let (mut index, mut offset) =
+        if state.optind == optind && (state.index == optind || shell.vars.is_readonly("OPTIND")) {
+            (state.index, state.offset)
+        } else {
+            (optind, 0)
+        };
     let finish = |shell: &mut Shell, index: usize| {
         let _ = shell.unset("OPTARG", None);
-        shell.set(
-            "OPTIND",
-            int_bytes(i64::try_from(index).unwrap_or(i64::MAX)),
-        );
-        shell.getopts_state = (index, 0);
-        shell.set(&name, b"?".to_vec());
+        leave_getopts(shell, optind, index, 0)?;
+        shell.set_or_report(&name, b"?".to_vec())?;
         Ok(1)
     };
     let Some(word) = words.get(index - 1) else {
@@ -1399,7 +1494,9 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         offset = word.len();
     }
     match argument {
-        Some(argument) => shell.set("OPTARG", argument),
+        Some(argument) => {
+            shell.set_or_report("OPTARG", argument)?;
+        }
         None => {
             let _ = shell.unset("OPTARG", None);
         }
@@ -1408,13 +1505,12 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         index += 1;
         offset = 0;
     }
-    shell.set(
-        "OPTIND",
-        int_bytes(i64::try_from(index).unwrap_or(i64::MAX)),
-    );
-    shell.getopts_state = (index, offset);
-    shell.set(&name, result);
-    Ok(0)
+    leave_getopts(shell, optind, index, offset)?;
+    Ok(if shell.set_or_report(&name, result)? {
+        0
+    } else {
+        2
+    })
 }
 
 /// What a command name stands for.
@@ -1664,7 +1760,10 @@ fn command(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         if words.is_empty() {
             return Ok(0);
         }
-        shell.run_argv(words)?;
+        let around = std::mem::replace(&mut shell.refusals_pass, true);
+        let ran = shell.run_argv(words);
+        shell.refusals_pass = around;
+        ran?;
         return Ok(shell.status);
     }
     let mut status = 1;
@@ -2264,23 +2363,7 @@ fn declare_functions(
 
 /// The line `declare -p` prints for a variable.
 pub(crate) fn declaration(name: &str, var: &Var) -> Bytes {
-    let mut flags = String::new();
-    let letters = [
-        (matches!(var.value, Some(Value::Indexed(_))), 'a'),
-        (matches!(var.value, Some(Value::Assoc(_))), 'A'),
-        (var.integer, 'i'),
-        (var.lower, 'l'),
-        (var.nameref, 'n'),
-        (var.readonly, 'r'),
-        (var.upper, 'u'),
-        (var.exported, 'x'),
-    ];
-    flags.extend(
-        letters
-            .iter()
-            .filter(|(set, _)| *set)
-            .map(|&(_, letter)| letter),
-    );
+    let mut flags = lossy(&var.letters()).into_owned();
     if flags.is_empty() {
         flags.push('-');
     }
@@ -2302,11 +2385,12 @@ pub(crate) fn declaration(name: &str, var: &Var) -> Bytes {
             }
             line.push(b')');
         }
+        Some(Value::Assoc(elements)) if var.bare && elements.is_empty() => {}
         Some(Value::Assoc(elements)) => {
             line.extend_from_slice(b"=(");
             for (key, value) in elements {
                 line.push(b'[');
-                line.extend_from_slice(&shell_quoted(key));
+                line.extend_from_slice(&quoted_key(key));
                 line.extend_from_slice(b"]=");
                 line.extend_from_slice(&double_quoted(value));
                 line.push(b' ');
@@ -2473,6 +2557,11 @@ pub(crate) fn declare(
             for operand in &operands {
                 if let Some(var) = shell.vars.get(&operand.name) {
                     lines.push(declaration(&operand.name, var));
+                } else if let Some(computed) = shell.computed(&operand.name) {
+                    shell.settle_computed(&operand.name, computed);
+                    let var = shell.vars.get(&operand.name);
+                    lines.extend(var.map(|var| declaration(&operand.name, var)));
+                    shell.vars.remove(&operand.name);
                 } else {
                     shell.report(format_args!(
                         "{}: {}: not found",
@@ -2524,6 +2613,29 @@ pub(crate) fn declare(
             status = 1;
             continue;
         }
+        if let Some(computed) = shell.computed(name) {
+            if local && !computed.can_be_local() {
+                shell.report(format_args!(
+                    "{}: {name}: variable may not be assigned value",
+                    lossy(command)
+                ));
+                status = 1;
+                continue;
+            }
+            if !local && computed.is_constant() && (set.readonly || !computed.is_array()) {
+                shell.settle_computed(name, computed);
+            } else if !local {
+                if let Some(Rhs::Scalar(value)) = operand.value {
+                    let subscript = operand.subscript.as_deref();
+                    if let Err(error) =
+                        shell.assign_computed(computed, subscript, value, operand.append)
+                    {
+                        return shell.fail_for(&error);
+                    }
+                }
+                continue;
+            }
+        }
         let keeps = (set.exported || set.readonly) && !unexport;
         let array = matches!(operand.value, Some(Rhs::Array(_)));
         if !local
@@ -2534,11 +2646,16 @@ pub(crate) fn declare(
             // This value is for the variable itself, not for the one of this command only.
             shell.pop_temporary(vec![outer]);
         }
+        if local && shell.vars.is_readonly_global(name) {
+            shell.report(format_args!(
+                "{}: {name}: readonly variable",
+                lossy(command)
+            ));
+            status = 1;
+            continue;
+        }
         if local {
-            match take_hidden(hidden, name) {
-                Some((name, outer)) => shell.vars.adopt_local(name, outer),
-                None => shell.vars.make_local(name, false),
-            }
+            declare_local(shell, hidden, name, set);
         } else if keeps && take_hidden(hidden, name).is_some() {
             if operand.value.is_none() && operand.subscript.is_none() {
                 // It is assigned again below: the attributes may ask for another form.
@@ -2572,6 +2689,30 @@ pub(crate) fn declare(
         }
     }
     Ok(status)
+}
+
+/// Makes `name` local to the function that runs. `hidden` is what the assignments in front of the
+/// builtin have hidden.
+fn declare_local(shell: &mut Shell, hidden: &mut Hidden, name: &str, set: Attributes) {
+    if let Some((name, outer)) = take_hidden(hidden, name) {
+        shell.vars.adopt_local(name, outer);
+    } else {
+        shell.vars.make_local(name);
+    }
+    if !(set.indexed || set.associative) {
+        return;
+    }
+    // As in bash, an array of a function does not keep the value from before it was one.
+    let var = shell.vars.entry(name);
+    if !var.readonly
+        && let Some(Value::Scalar(_)) = var.value
+    {
+        var.value = Some(if set.associative {
+            Value::Assoc(std::collections::BTreeMap::new())
+        } else {
+            Value::Indexed(std::collections::BTreeMap::new())
+        });
+    }
 }
 
 /// Puts numbers in the place of the expressions in `operand`: its values if they are
@@ -2614,20 +2755,49 @@ fn declare_variable(
 ) -> Exec<bool> {
     let name = &*operand.name;
     let var = shell.vars.entry(name);
-    if var.readonly && (operand.value.is_some() || clear.readonly) {
+    // Only `declare` and its like change what kind of variable it is.
+    let alters = |kind: Attributes| {
+        kind.indexed || kind.associative || kind.integer || kind.lower || kind.upper || kind.nameref
+    };
+    let changes = !matches!(command, b"export" | b"readonly");
+    let altered = changes && (alters(set) || alters(clear));
+    // As in bash, only without an attribute for the value is it refused like a plain assignment.
+    let is_plain = !(set.indexed
+        || set.associative
+        || set.integer
+        || clear.integer
+        || set.lower
+        || clear.lower
+        || set.upper
+        || clear.upper);
+    if var.readonly && (operand.value.is_some() || clear.readonly || altered) {
+        if matches!(operand.value, Some(Rhs::Array(_))) {
+            shell.report(format_args!("{name}: readonly variable"));
+            if is_plain {
+                shell.refuse()?;
+            }
+            shell.status = 1;
+            return Err(Flow::Abort);
+        }
         shell.report(format_args!(
             "{}: {name}: readonly variable",
             lossy(command)
         ));
+        // As in bash, `declare` and its like fail as any other command does.
+        if operand.value.is_some() && is_plain && !changes {
+            shell.refuse()?;
+        }
         return Ok(false);
     }
     if set.associative && !matches!(var.value, Some(Value::Assoc(_))) {
+        var.bare = var.value.is_none();
         var.value = Some(Value::Assoc(std::collections::BTreeMap::new()));
     } else if set.indexed && !matches!(var.value, Some(Value::Indexed(_))) {
         let elements = match var.value.take() {
             Some(Value::Scalar(text)) => std::iter::once((0, text)).collect(),
             _ => std::collections::BTreeMap::new(),
         };
+        var.bare = elements.is_empty();
         var.value = Some(Value::Indexed(elements));
     }
     var.integer = (var.integer || set.integer) && !clear.integer;
@@ -2637,6 +2807,8 @@ fn declare_variable(
     var.exported = (var.exported || set.exported) && !clear.exported;
     let nameref = var.nameref;
     shell.vars.exports_changed();
+    let list = matches!(operand.value, Some(Rhs::Array(_)));
+    let assigned_anew = operand.value.is_some();
     let mut assigns = true;
     let assigned = match operand.value.take() {
         None => Ok(()),
@@ -2645,17 +2817,31 @@ fn declare_variable(
             shell.vars.entry(name).value = Some(Value::Scalar(value));
             Ok(())
         }
+        Some(Rhs::Scalar(_)) if operand.subscript.as_ref().is_some_and(Vec::is_empty) => Err(
+            ArithError::refused(format!("{name}[]: bad array subscript")),
+        ),
         Some(Rhs::Scalar(value)) => {
             shell.try_assign(name, operand.subscript.as_deref(), value, operand.append)
         }
-        Some(Rhs::Array(items)) => shell.assign_array(name, items, operand.append),
+        Some(Rhs::Array(items)) => {
+            let subscript = operand.subscript.as_deref();
+            shell.assign_array(name, subscript, items, operand.append)
+        }
     };
     if let Err(error) = assigned {
-        if error.is_unset() {
+        // One in a list ends the line, as without the builtin.
+        if list || error.is_unset() {
             return shell.fail_for(&error);
         }
         shell.report(format_args!("{}: {error}", lossy(command)));
+        if error.is_refused() {
+            shell.refuse()?;
+        }
         assigns = false;
+    }
+    if name == "OPTIND" && (assigned_anew || !matches!(command, b"export" | b"readonly")) {
+        // `getopts` starts with the word it names, also if that is the one it was at.
+        shell.getopts_state = GetoptsState::default();
     }
     if set.readonly {
         shell.vars.entry(name).readonly = true;

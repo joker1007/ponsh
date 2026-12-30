@@ -27,7 +27,7 @@ use crate::jobs::{Ground, Launch};
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Chunk, Exec, Flow, Function, Interrupted, Position, Ran, Shell, TrapStatus};
 use crate::util::{Bytes, c_string, describe, lossy, parse_int};
-use crate::vars::{Hidden, Value};
+use crate::vars::{Hidden, Temporary, Value};
 
 /// How deep function calls may nest. The interpreter recurses for each call, so this bounds
 /// its stack use.
@@ -126,9 +126,12 @@ pub(crate) struct AliasExpansion {
 pub(crate) enum Extent {
     /// A script or a line that was typed: the next line runs.
     TopLevel,
-    /// The text of `eval`, `.` or a trap: the next line of it runs, and after it what the
-    /// builtin or the trap is a part of. In a subshell the error ends the subshell.
+    /// The text of a trap or the like: the next line of it runs, and after it what the
+    /// trap is a part of. In a subshell the error ends the subshell.
     Nested,
+    /// The text of `eval` or `.`, which is as `Nested`; see [`Shell::refuse`] for the
+    /// difference.
+    Builtin,
     /// What an alias stands for: it is a part of the line that has the alias.
     Alias,
 }
@@ -177,6 +180,11 @@ impl Shell {
         lines_before: i64,
     ) -> Exec<bool> {
         let source: Rc<[u8]> = Rc::from(source);
+        let refusals_passed = self.refusals_pass;
+        if extent == Extent::Builtin {
+            self.refusals_pass = self.no_errexit > 0;
+        }
+        let nested = matches!(extent, Extent::Nested | Extent::Builtin);
         let saved = self.position.replace(Position {
             source: Rc::clone(&source),
             offset: 0,
@@ -210,7 +218,7 @@ impl Shell {
                         // The rest is still searched for errors, but the caller stops.
                         Err(Flow::Abort) if self.options.noexec => result = Err(Flow::Abort),
                         // An error ends a subshell, and otherwise the line of the text.
-                        Err(Flow::Abort) if extent == Extent::Nested && !self.subshell => {}
+                        Err(Flow::Abort) if nested && !self.subshell => {}
                         Err(flow) => {
                             result = Err(flow);
                             break;
@@ -232,6 +240,14 @@ impl Shell {
             }
         }
         self.position = saved;
+        // A subshell that ends in the text runs its trap for EXIT as a part of that, as in bash.
+        let ends = matches!(
+            result,
+            Err(Flow::Abort | Flow::AbortAll | Flow::Exit | Flow::Refused)
+        );
+        if !(self.subshell && ends) {
+            self.refusals_pass = refusals_passed;
+        }
         result.map(|()| any)
     }
 
@@ -261,18 +277,10 @@ impl Shell {
     /// lines are numbered from that of the builtin.
     pub(crate) fn run_as_builtin(&mut self, source: &[u8]) -> Exec {
         let lines_before = self.line_number() - 1;
-        if !self.nested(|shell| shell.run_builtin_lines(source, lines_before))? {
+        if !self.nested(|shell| shell.run_any_lines(source, Extent::Builtin, lines_before))? {
             self.status = 0;
         }
         Ok(())
-    }
-
-    /// Does what [`Shell::run_any_lines`] does for the text of `eval` or `.`.
-    pub(crate) fn run_builtin_lines(&mut self, source: &[u8], lines_before: i64) -> Exec<bool> {
-        let outer = std::mem::replace(&mut self.tested_text, self.no_errexit > 0);
-        let result = self.run_any_lines(source, Extent::Nested, lines_before);
-        self.tested_text = outer;
-        result
     }
 
     /// Runs `source` as a script and returns the exit status.
@@ -296,6 +304,9 @@ impl Shell {
     /// when they come from a file; this is the entry point that does the same.
     pub fn run_command_string(&mut self, source: &[u8]) -> i32 {
         self.command_string = true;
+        self.command_text = Some(source.to_vec());
+        // One that came with the environment is about another shell.
+        self.vars.remove("BASH_EXECUTION_STRING");
         self.run(source)
     }
 
@@ -319,7 +330,7 @@ impl Shell {
             } else {
                 self.run_lines(&command, Extent::Nested)
             };
-            if result != Err(Flow::Exit) {
+            if !matches!(result, Err(Flow::Exit | Flow::Refused)) {
                 self.status = status;
             }
         }
@@ -949,6 +960,7 @@ impl Shell {
         }
         let mut shown = false;
         let mut ended = false;
+        let mut refused = false;
         self.run_loop(|shell| {
             let line = loop {
                 if !shown {
@@ -978,12 +990,17 @@ impl Shell {
             };
             let choice = parse_int(&line).and_then(|number| usize::try_from(number).ok());
             let chosen = choice.and_then(|number| items.get(number.checked_sub(1)?));
-            shell.assign(variable, None, chosen.cloned().unwrap_or_default(), false)?;
+            let chosen = chosen.cloned().unwrap_or_default();
+            if !shell.assign_or_report(variable, None, chosen)? {
+                refused = true;
+                return Ok(false);
+            }
             shell.set("REPLY", line);
             shell.run_list(chunk, &command.body)?;
             Ok(true)
         })?;
-        if ended {
+        // As in bash, a refused assignment is no failure that the `ERR` trap hears of.
+        if ended || refused {
             self.status = 1;
         }
         Ok(())
@@ -1029,7 +1046,7 @@ impl Shell {
                     moved
                 };
                 let fds = [away(from_read), away(to_write)];
-                self.set_array(name, fds.map(|fd| fd.to_string().into_bytes()));
+                self.set_array(name, fds.map(|fd| fd.to_string().into_bytes()))?;
                 self.set(&format!("{name}_PID"), pid.to_string());
                 self.coprocesses.push(crate::shell::Coprocess {
                     pid,
@@ -1153,6 +1170,17 @@ impl Shell {
                     Fork::Child => {
                         self.enter_subshell();
                         let result = self.run_list(chunk, list);
+                        // As in bash, the `!` of a subshell that is nothing else also turns
+                        // around an error that gives up the line.
+                        if result == Err(Flow::Abort)
+                            && !self.options.errexit
+                            && self.status != 0
+                            && let [item] = list.as_slice()
+                            && item.list.rest.is_empty()
+                            && item.list.first.negated
+                        {
+                            self.status = 0;
+                        }
                         self.leave_subshell(result)
                     }
                     Fork::Parent(_) => {
@@ -1211,20 +1239,31 @@ impl Shell {
                 };
                 let variable = chunk.word(head.variable);
                 let mut values = values.into_iter();
+                let mut refused = false;
                 self.run_loop(|shell| {
                     let Some(value) = values.next() else {
                         return Ok(false);
                     };
-                    if shell.is_watched()
-                        && let Some(flow) = shell.announce(chunk, command)?
-                    {
-                        shell.assign(variable, None, value, false)?;
+                    let left = if shell.is_watched() {
+                        shell.announce(chunk, command)?
+                    } else {
+                        None
+                    };
+                    if !shell.assign_or_report(variable, None, value)? {
+                        refused = true;
+                        return Ok(false);
+                    }
+                    if let Some(flow) = left {
                         return Err(flow);
                     }
-                    shell.assign(variable, None, value, false)?;
                     shell.run_list(chunk, &head.body)?;
                     Ok(true)
-                })
+                })?;
+                // As in bash, this is no failure that the `ERR` trap hears of.
+                if refused {
+                    self.status = 1;
+                }
+                Ok(())
             }
             CommandKind::ArithFor(head) => {
                 // An error in one of the expressions ends the loop, which has failed then.
@@ -1409,13 +1448,28 @@ impl Shell {
                 value,
                 assign.append,
             ),
-            Rhs::Array(items) => self.assign_array(assign.name, items, assign.append),
+            Rhs::Array(items) => self.assign_array(
+                assign.name,
+                assign.subscript.as_deref(),
+                items,
+                assign.append,
+            ),
         }
     }
 
     /// Performs the assignments before a command name for the duration of the command, and
     /// returns what to put back afterwards.
+    #[inline]
     fn push_temporary(&mut self, chunk: &Chunk, assignments: &[Assignment]) -> Exec<Hidden> {
+        if assignments.is_empty() {
+            return Ok(Hidden::new());
+        }
+        self.push_assignments(chunk, assignments)
+    }
+
+    /// Kept apart from [`Shell::push_temporary`]: most commands have no assignments.
+    #[inline(never)]
+    fn push_assignments(&mut self, chunk: &Chunk, assignments: &[Assignment]) -> Exec<Hidden> {
         let mut hidden = Vec::with_capacity(assignments.len());
         for assignment in assignments {
             let assign = match self.eval_assignment(chunk, assignment) {
@@ -1426,9 +1480,27 @@ impl Shell {
                     return Err(flow);
                 }
             };
+            if let Some(subscript) = &assign.subscript {
+                // The command runs without it.
+                self.report(format_args!(
+                    "`{}[{}]': not a valid identifier",
+                    assign.name,
+                    lossy(subscript)
+                ));
+                continue;
+            }
             // Through a name reference, it is the variable that this stands for.
             let name = self.resolve(assign.name).into_owned();
-            let outer = self.vars.get(&name).cloned();
+            // With two assignments to it, what is hidden is what was there before both.
+            let again = hidden.iter().any(|(hidden, _)| *hidden == name);
+            let outer = self.vars.get(&name).filter(|_| !again).cloned();
+            if let Some(computed) = self.computed(&name).filter(|found| found.is_array()) {
+                if !computed.can_be_local() {
+                    continue;
+                }
+                // The command gets a variable like any other in its place.
+                self.vars.entry(&name);
+            }
             if self.options.xtrace && !is_plain_value(assignment) {
                 self.trace_assignment(chunk, assignment, Some(&assign.value));
             }
@@ -1437,17 +1509,29 @@ impl Shell {
                 self.trace_temporary(chunk, assignment, &name);
             }
             match applied {
-                Ok(()) => self.vars.set_exported(&name, true),
+                Ok(()) => {
+                    self.vars.mark_temporary(&name);
+                }
                 // The command runs without it.
                 Err(error) => {
                     self.report(format_args!("{error}"));
+                    if error.is_refused() {
+                        let status = self.status;
+                        if let Err(flow) = self.refuse() {
+                            self.pop_temporary(hidden);
+                            return Err(flow);
+                        }
+                        self.status = status;
+                    }
                     if self.vars.get(&name).is_some_and(|var| var.readonly) {
                         // It is as it was, so there is nothing to put back.
                         continue;
                     }
                 }
             }
-            hidden.push((name, outer));
+            if !again {
+                hidden.push((name, outer));
+            }
         }
         Ok(hidden)
     }
@@ -1464,6 +1548,95 @@ impl Shell {
                     self.vars.remove(&name);
                 }
             }
+        }
+    }
+
+    /// Makes the redirections of a command with `assignments` in front of it, which have
+    /// hidden what is in `hidden`. As in bash, what the redirections expand and assign is what
+    /// was there before.
+    fn redirect_behind(
+        &mut self,
+        chunk: &Chunk,
+        redirects: &[Redirect],
+        hidden: &mut Hidden,
+        make: impl FnOnce(&mut Self, &Chunk, &[Redirect]) -> Exec<bool>,
+    ) -> Exec<bool> {
+        if hidden.is_empty() || redirects.is_empty() {
+            return make(self, chunk, redirects);
+        }
+        for (name, var) in hidden.iter_mut().rev() {
+            if let Some(var) = var {
+                // An assignment takes the mark away.
+                var.temporary = Temporary::Untouched;
+            }
+            self.vars.exchange(name, var);
+        }
+        let result = make(self, chunk, redirects);
+        for (name, var) in hidden.iter_mut() {
+            self.vars.exchange(name, var);
+            // What a redirection has assigned is also what the command sees.
+            if let Some(written) = var
+                .as_ref()
+                .filter(|var| var.temporary != Temporary::Untouched)
+            {
+                self.vars.entry(name).value.clone_from(&written.value);
+            }
+        }
+        result
+    }
+
+    /// Readies the assignments in front of the builtin `args`, which have hidden what is in
+    /// `hidden`. Returns whether what it assigns to their variables is to stay.
+    #[inline]
+    fn ready_behind(&mut self, hidden: &Hidden, args: &[Bytes]) -> bool {
+        if hidden.is_empty() {
+            return false;
+        }
+        if builtins::runs_commands(args) {
+            self.vars.mark_for_commands(hidden);
+        }
+        builtins::writes_through(args)
+    }
+
+    /// Has what a builtin assigned to the variables of the assignments in front of it stay
+    /// in the variables that these have hidden.
+    #[inline(never)]
+    fn keep_written(&self, hidden: &mut Hidden) {
+        for (name, outer) in hidden {
+            match self.vars.get(name) {
+                Some(var) => match var.temporary {
+                    Temporary::Untouched => {}
+                    Temporary::No => {
+                        let outer = outer.get_or_insert_default();
+                        outer.value.clone_from(&var.value);
+                        outer.bare = var.bare;
+                    }
+                    Temporary::AmongWritten => {
+                        let outer = outer.get_or_insert_default();
+                        outer.bare = var.bare;
+                        let zero = outer.scalar().map(<[u8]>::to_vec);
+                        outer.value.clone_from(&var.value);
+                        if let Some(value) = &mut outer.value {
+                            value.replace_zero(zero);
+                        }
+                    }
+                },
+                None => *outer = None,
+            }
+        }
+    }
+
+    /// Ends the assignments in front of the command `name`, whose redirections were made or
+    /// not as `redirected` says. In the POSIX mode, those in front of some builtins stay.
+    fn end_temporary(&mut self, name: &[u8], redirected: Exec<bool>, hidden: Hidden) {
+        let stay = !hidden.is_empty()
+            && redirected == Ok(true)
+            && builtins::is_special(name)
+            && self.other_options.get("posix") == Some(&true);
+        if stay {
+            self.vars.mark_as_lasting(&hidden);
+        } else {
+            self.pop_temporary(hidden);
         }
     }
 
@@ -1853,20 +2026,22 @@ impl Shell {
             return self.run_assignments(chunk, command, simple);
         }
         // The assignments are the shell's to expand, also for a program: what that changes stays.
-        let hidden = if simple.assignments.is_empty() {
-            Hidden::new()
-        } else {
-            self.push_temporary(chunk, &simple.assignments)?
-        };
+        let mut hidden = self.push_temporary(chunk, &simple.assignments)?;
         if self.options.xtrace {
             self.trace_simple(chunk, simple, &args, &declared);
         }
         if let Some(function) = self.functions.get(&args[0]).map(Rc::clone) {
             let mut saved = Vec::new();
-            let result = match self.redirect(chunk, &command.redirects, Some(&mut saved)) {
+            let redirected = self.redirect_behind(
+                chunk,
+                &command.redirects,
+                &mut hidden,
+                |shell, chunk, all| shell.redirect(chunk, all, Some(&mut saved)),
+            );
+            let result = match redirected {
                 Ok(true) => {
                     args.remove(0);
-                    self.call_function(&function, args)
+                    self.call_function_behind(std::mem::take(&mut hidden), &function, args)
                 }
                 Ok(false) => Ok(()),
                 Err(flow) => Err(flow),
@@ -1880,26 +2055,38 @@ impl Shell {
                 // Behind `command` or `builtin`, an assignment is a word as any other.
                 declared.clear();
             }
-            let mut hidden = hidden;
             let mut saved = Vec::new();
-            let result = match self.redirect(chunk, &command.redirects, Some(&mut saved)) {
-                Ok(true) => builtins::declare(self, &args[before..], declared, &mut hidden)
-                    .map(|status| self.status = status),
+            let redirected = self.redirect_behind(
+                chunk,
+                &command.redirects,
+                &mut hidden,
+                |shell, chunk, all| shell.redirect(chunk, all, Some(&mut saved)),
+            );
+            let result = match redirected {
+                Ok(true) => self.run_declaration(args.split_at(before), declared, &mut hidden),
                 Ok(false) => Ok(()),
                 Err(flow) => Err(flow),
             };
             self.restore(saved);
-            self.pop_temporary(hidden);
+            self.end_temporary(&args[0], redirected, hidden);
             return result;
         }
         if let Some(builtin) = builtins::enabled(self, &args[0]) {
             let mut saved = Vec::new();
             let is_exec = builtins::is_exec(&args);
-            let redirected = if is_exec {
-                self.redirect_for_exec(chunk, &command.redirects, &mut saved)
-            } else {
-                self.redirect(chunk, &command.redirects, Some(&mut saved))
-            };
+            let redirected = self.redirect_behind(
+                chunk,
+                &command.redirects,
+                &mut hidden,
+                |shell, chunk, all| {
+                    if is_exec {
+                        shell.redirect_for_exec(chunk, all, &mut saved)
+                    } else {
+                        shell.redirect(chunk, all, Some(&mut saved))
+                    }
+                },
+            );
+            let writes_through = self.ready_behind(&hidden, &args);
             // Those of exec without a command stay in effect, if all of them could be made.
             let stay = is_exec && redirected == Ok(true);
             let result = match redirected {
@@ -1912,10 +2099,29 @@ impl Shell {
             } else {
                 self.restore(saved);
             }
-            self.pop_temporary(hidden);
+            if writes_through {
+                self.keep_written(&mut hidden);
+            }
+            self.end_temporary(&args[0], redirected, hidden);
             return result;
         }
         self.run_external(chunk, command, simple, &args, hidden, spawn)
+    }
+
+    /// Runs a declaration builtin, whose name comes first in `args`, behind `words`: none, or
+    /// `command` and `builtin` with their options.
+    fn run_declaration(
+        &mut self,
+        (words, args): (&[Bytes], &[Bytes]),
+        declared: Vec<(usize, Assign)>,
+        hidden: &mut Hidden,
+    ) -> Exec {
+        let around = self.refusals_pass;
+        self.refusals_pass |= words.iter().any(|word| word == b"command");
+        let status = builtins::declare(self, args, declared, hidden);
+        self.refusals_pass = around;
+        self.status = status?;
+        Ok(())
     }
 
     /// Runs a command that has no words: its assignments and redirections.
@@ -1933,6 +2139,12 @@ impl Shell {
             let assign = self.eval_assignment(chunk, assignment)?;
             if !array && self.options.xtrace {
                 self.trace_assignment(chunk, assignment, Some(&assign.value));
+            }
+            let subscript = assignment.subscript.as_ref();
+            if !array && subscript.is_some_and(|subscript| subscript.parts.is_empty()) {
+                let name = chunk.word(assignment.name);
+                let error = ArithError::refused(format!("{name}[]: bad array subscript"));
+                return self.fail_for(&error);
             }
             if let Err(error) = self.apply_assign(assign) {
                 return self.fail_for(&error);
@@ -1982,7 +2194,8 @@ impl Shell {
         let text = || command_text(chunk, command);
         if spawn == Spawn::Fork && self.can_spawn(chunk, command) {
             let mut saved = Vec::new();
-            let redirected = self.redirect(chunk, &command.redirects, Some(&mut saved));
+            let redirected = self
+                .as_subshell(|shell| shell.redirect(chunk, &command.redirects, Some(&mut saved)));
             let started = match redirected {
                 Ok(true) => self.spawn_in(&mut launch, &path, args, &environment),
                 Ok(false) => Ok(false),
@@ -2101,11 +2314,9 @@ impl Shell {
 
     fn build_environment(&self) -> Strings {
         let mut environment = Strings::new();
-        for (name, var) in self.vars.iter() {
+        for (name, value) in self.vars.for_programs() {
             // Arrays stay behind: the environment has no form for them.
-            if var.exported
-                && let Some(Value::Scalar(value)) = &var.value
-            {
+            if let Value::Scalar(value) = value {
                 environment.push(&[name.as_bytes(), b"=", value]);
             }
         }
@@ -2226,18 +2437,30 @@ impl Shell {
 
     /// Calls `function` with `args` as its positional parameters.
     pub(crate) fn call_function(&mut self, function: &Rc<Function>, args: Vec<Bytes>) -> Exec {
+        self.call_function_behind(Hidden::new(), function, args)
+    }
+
+    /// Calls `function` like [`Shell::call_function`], and ends the assignments in front of the
+    /// call, which have hidden what is in `hidden`: their variables are those of the function.
+    fn call_function_behind(
+        &mut self,
+        hidden: Hidden,
+        function: &Rc<Function>,
+        args: Vec<Bytes>,
+    ) -> Exec {
         if self.call_stack.len() >= MAX_CALL_DEPTH {
             self.report(format_args!(
                 "{}: maximum function nesting level exceeded ({MAX_CALL_DEPTH})",
                 lossy(&function.name)
             ));
+            self.pop_temporary(hidden);
             self.status = 1;
             return Err(Flow::AbortAll);
         }
         let args = std::mem::replace(&mut self.positional, args);
         let loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         self.call_lines.push(self.line_number());
-        let hidden = self.hide_traps();
+        let hidden_traps = self.hide_traps();
         let debug = self.debug_armed.then(|| self.interrupted(None));
         let position = self.position.replace(Position {
             source: Rc::clone(&function.chunk.source),
@@ -2246,7 +2469,7 @@ impl Shell {
             lines_before: function.chunk.lines_before,
             counted: Cell::new((function.body.span.start, function.breaks)),
         });
-        self.vars.push_scope();
+        self.vars.push_scope(hidden);
         self.local_options.push(None);
         self.call_stack.push(Rc::clone(function));
         // The trap runs for the call and once more in the function.
@@ -2258,7 +2481,7 @@ impl Shell {
         };
         let mut result = entered.and_then(|()| self.run_command(&function.chunk, &function.body));
         result = self.run_return_trap(result, Some(function.body.span.start));
-        self.show_traps(hidden);
+        self.show_traps(hidden_traps);
         self.call_lines.pop();
         self.call_stack.pop();
         self.vars.pop_scope();
@@ -2470,16 +2693,27 @@ impl Shell {
         }
     }
 
-    /// Replaces the array `name` with `items`, or appends them.
+    /// Replaces the array `name` with `items`, or appends them. An element `subscript` of it
+    /// cannot take them, which is an error. After one in an item, those before it are there.
     pub(crate) fn assign_array(
         &mut self,
         name: &str,
+        subscript: Option<&[u8]>,
         items: Vec<(Option<Bytes>, Bytes)>,
         append: bool,
     ) -> Result<(), ArithError> {
         let name = self.resolve(name).into_owned();
         if self.vars.get(&name).is_some_and(|var| var.readonly) {
-            return Err(ArithError::new(format!("{name}: readonly variable")));
+            return Err(ArithError::refused(format!("{name}: readonly variable")));
+        }
+        if let Some(subscript) = subscript {
+            return Err(ArithError::refused(format!(
+                "{name}[{}]: cannot assign list to array member",
+                lossy(subscript)
+            )));
+        }
+        if let Some(computed) = self.computed(&name).filter(|found| found.is_array()) {
+            return self.assign_computed_elements(computed, items);
         }
         let associative = matches!(
             self.vars.get(&name).and_then(|var| var.value.as_ref()),
@@ -2488,38 +2722,46 @@ impl Shell {
         if associative {
             let mut pairs = Vec::with_capacity(items.len());
             let keyed = items.iter().any(|(key, _)| key.is_some());
+            let mut wrong = None;
             let mut items = items.into_iter();
             while let Some((key, value)) = items.next() {
-                match key {
-                    Some(key) => pairs.push((key, value)),
+                let (key, value) = match key {
+                    Some(key) => (key, value),
                     // Without keys, the words are keys and values in turn.
-                    None if !keyed => {
-                        pairs.push((value, items.next().map_or_default(|(_, value)| value)));
-                    }
+                    None if !keyed => (value, items.next().map_or_default(|(_, value)| value)),
                     None => {
-                        return Err(ArithError::new(format!(
+                        wrong = Some(format!(
                             "{name}: {}: must use subscript when assigning associative array",
                             lossy(&value)
-                        )));
+                        ));
+                        break;
                     }
+                };
+                if key.is_empty() {
+                    wrong = Some(format!("[]={}: bad array subscript", lossy(&value)));
+                    break;
                 }
+                pairs.push((key, value));
             }
-            if let Some(Value::Assoc(elements)) = &mut self.vars.entry(&name).value {
+            let var = self.vars.entry(&name);
+            var.bare = false;
+            if let Some(Value::Assoc(elements)) = &mut var.value {
                 if !append {
                     elements.clear();
                 }
                 elements.extend(pairs);
             }
-            return Ok(());
+            return wrong.map_or(Ok(()), |wrong| Err(ArithError::refused(wrong)));
         }
         let mut indexed = Vec::with_capacity(items.len());
-        let mut keys = Vec::with_capacity(items.len());
         for (key, value) in items {
-            keys.push(match key {
-                Some(key) => Some(arith::eval_text(&key, self)?),
+            let index = match &key {
+                Some(key) => Some(arith::eval_text(key, self)?),
                 None => None,
-            });
-            indexed.push(value);
+            };
+            // The text of a subscript is needed for the error of a negative one only.
+            let text = key.filter(|_| index.is_some_and(|index| index < 0));
+            indexed.push((index, text, value));
         }
         let var = self.vars.entry(&name);
         let mut elements = match var.value.take() {
@@ -2527,17 +2769,35 @@ impl Shell {
             Some(Value::Scalar(text)) if append => std::iter::once((0, text)).collect(),
             _ => std::collections::BTreeMap::new(),
         };
+        let mut wrong = Ok(());
         let mut next = elements
             .keys()
             .next_back()
             .map_or(0, |&top| top.saturating_add(1));
-        for (key, value) in keys.into_iter().zip(indexed) {
-            let index = key.unwrap_or(next);
+        for (index, text, value) in indexed {
+            let mut index = index.unwrap_or(next);
+            if index < 0 {
+                // It counts back from one past the last element there is by now.
+                let end = elements
+                    .keys()
+                    .next_back()
+                    .map_or(0, |top| top.saturating_add(1));
+                index = index.saturating_add(end);
+            }
+            if index < 0 {
+                wrong = Err(ArithError::refused(format!(
+                    "[{}]={}: bad array subscript",
+                    lossy(&text.unwrap_or_default()),
+                    lossy(&value)
+                )));
+                break;
+            }
             elements.insert(index, value);
             next = index.saturating_add(1);
         }
+        var.bare = false;
         var.value = Some(Value::Indexed(elements));
-        Ok(())
+        wrong
     }
 }
 

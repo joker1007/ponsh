@@ -368,7 +368,7 @@ pub(super) fn dirs(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 }
 
 /// The directories as `dirs` lists them: the current one, then the stack from its top.
-fn listed(shell: &Shell) -> Vec<Bytes> {
+pub(crate) fn listed(shell: &Shell) -> Vec<Bytes> {
     let current = current_dir(shell);
     std::iter::once(current)
         .chain(shell.dir_stack.iter().rev().cloned())

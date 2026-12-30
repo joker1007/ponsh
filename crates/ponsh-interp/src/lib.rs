@@ -6,6 +6,7 @@
 mod builtins;
 mod capture;
 mod complete;
+mod computed;
 mod escape;
 mod exec;
 mod expand;

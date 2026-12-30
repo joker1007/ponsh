@@ -549,8 +549,10 @@ Evaluates arithmetic. The status is 1 if the last result is 0.
 local [option ...] [name[=value] ...]
 ```
 
-Declares variables of the running function, with the options of `declare`. `local -`
-restores the options of `set` when the function returns.
+Declares variables of the running function, with the options of `declare`. A variable that
+an assignment in front of the call has made is one of the function already, and keeps its
+value: `f() { local a; echo "$a"; }; a=1 f` prints `1`. `local -` restores the options of
+`set` when the function returns.
 
 ## `mapfile`, `readarray`
 

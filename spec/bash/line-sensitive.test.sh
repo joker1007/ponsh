@@ -193,3 +193,153 @@ printf '%s\n' 'f() {' '  . ./show' '}' 'f' '. ./show' > main.sh
 2 NULL
 1
 ## END
+
+#### a list cannot be assigned to an element
+a=(1 2)
+a[1]=(x); echo not reached
+echo $?
+a[1]+=(x); echo not reached
+echo $?
+declare a[1]=(x); echo not reached
+echo $?
+declare -A m
+m[k]=(x); echo not reached
+echo $?
+eval 'a[1]=(x)'; echo $?
+echo "${a[@]}"
+## STDOUT:
+1
+1
+1
+1
+1
+1 2
+## END
+
+#### a subscript below the start ends the line
+a[-1]=y; echo not reached
+echo $?
+a=(5 6)
+a=(1 [-7]=x 3); echo not reached
+echo $? "${a[@]}"
+declare b=([-1]=x); echo not reached
+echo $?
+## STDOUT:
+1
+1 1
+1
+## END
+
+#### a list for an associative array with a word that has no key
+declare -A m
+m=([a]=1 b); echo not reached
+echo $?; declare -p m
+declare -A n=([a]=1 b); echo not reached
+echo $?; declare -p n
+m=([]=1); echo not reached
+echo $?
+## STDOUT:
+1
+declare -A m=([a]="1" )
+1
+declare -A n=([a]="1" )
+1
+## END
+
+#### assigning a list to a readonly variable in a declaration ends the line
+readonly x=1 a=(1)
+declare a=(3); echo not reached
+echo $? $a
+readonly x=(3); echo not reached
+echo $? $x
+## STDOUT:
+1 1
+1 1
+## END
+
+#### under set -e, an assignment that cannot be made ends the script
+set -e
+trap 'echo end' EXIT
+readonly x=1
+if x=2; then echo no; fi || echo no
+echo not reached
+## status: 1
+## stdout: end
+
+#### so do other kinds of it, and one in front of a command
+for script in 'a[-1]=y' 'a[1]=(x)' 'a=([-1]=x)' 'r=(1)' 'r=1 true' 'f() { r=1; }; f || :' 'declare r=(1)'; do
+  printf '%s\n' 'set -e; readonly r' "$script" 'echo not reached' > script
+  "$BASH" script 2> /dev/null; echo $?
+done
+## STDOUT:
+1
+1
+1
+1
+1
+1
+1
+## END
+
+#### eval and a file that is read go on where their status is tested
+printf 'x=2\necho after\n' > file
+for script in '. ./file || echo no' '. ./file' 'eval "x=2" || echo tested' 'eval "x=2"'; do
+  printf '%s\n' 'set -e; readonly x=1' "$script" 'echo on' > script
+  "$BASH" script 2> /dev/null; echo $?
+done
+## STDOUT:
+after
+on
+0
+1
+tested
+on
+0
+1
+## END
+
+#### an error in an expression does not end the script under set -e
+set -e
+x=$((1 / 0)); echo not reached
+echo on
+## stdout: on
+
+#### under set -e, a refused list ends the line if the builtin gives an attribute for values
+for script in 'readonly -a x=(1)' 'declare -a x=(1)' 'declare -A x=([a]=1)' 'typeset -i x=(1)' 'declare +i x=(1)' 'export -a x=(1)' 'declare -l x=(1)' \
+  'readonly x=(1)' 'declare x=(1)' 'declare +a x=(1)' 'declare -rx x=(1)' 'readonly -a y=([-5]=1)'; do
+  printf '%s\n' 'set -e; readonly x=a' "$script || echo or" 'echo "on $?"' 'if '"$script; then echo no; fi" 'echo end' > script
+  "$BASH" script 2> /dev/null; echo "$script: $?"
+done
+printf '%s\n' 'set -e; readonly x=a' 'eval "readonly -a x=(1); echo no" || echo or' 'echo on' 'eval "readonly -a x=(1)"' 'echo no' > script
+"$BASH" script 2> /dev/null; echo $?
+## STDOUT:
+on 1
+end
+readonly -a x=(1): 0
+on 1
+end
+declare -a x=(1): 0
+on 1
+end
+declare -A x=([a]=1): 0
+on 1
+end
+typeset -i x=(1): 0
+on 1
+end
+declare +i x=(1): 0
+on 1
+end
+export -a x=(1): 0
+on 1
+end
+declare -l x=(1): 0
+readonly x=(1): 1
+declare x=(1): 1
+declare +a x=(1): 1
+declare -rx x=(1): 1
+readonly -a y=([-5]=1): 1
+or
+on
+1
+## END
