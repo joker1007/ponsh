@@ -59,6 +59,21 @@ fn a_file_that_cannot_be_read_to_its_end_is_an_error() {
     }
 }
 
+#[test]
+fn a_descriptor_whose_number_no_variable_takes_is_closed() {
+    for redirect in ["{r}>out", "{r}<&0", "{a[z]}>out"] {
+        let script = format!(
+            "exec 2>/dev/null; readonly r=1; z=1/0; before=(/proc/$$/fd/*)
+            eval 'exec {redirect}'
+            eval 'true {redirect}'
+            after=(/proc/$$/fd/*); echo \"${{before[*]##*/}}\"; echo \"${{after[*]##*/}}\""
+        );
+        let output = output(&script);
+        let (before, after) = output.trim_end().split_once('\n').expect("two lines");
+        assert_eq!(before, after, "{redirect}");
+    }
+}
+
 /// What the shell has open after `command` ran with only `limit` descriptors, and what it
 /// had open before.
 fn left_open(limit: u32, command: &str) -> (String, String) {

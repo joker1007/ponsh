@@ -467,7 +467,9 @@ impl Shell {
                 // Unlike the shell's own descriptors, this one is passed on to commands.
                 let _ = ponsh_sys::dup2(copy, copy);
                 let subscript = subscript.map(str::as_bytes);
-                self.assign(name, subscript, int_bytes(i64::from(copy)), false)?;
+                self.assign(name, subscript, int_bytes(i64::from(copy)), false)
+                    // Without its number nobody could close it.
+                    .inspect_err(|_| ponsh_sys::close(copy))?;
                 Ok(true)
             }
             Err(error) => {
