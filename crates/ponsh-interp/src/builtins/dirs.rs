@@ -178,6 +178,11 @@ fn cd_plain(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 return Ok(1);
             }
         }
+        // It would be the current directory, which is seldom what an unset variable meant.
+        [target] if target.is_empty() => {
+            shell.report(format_args!("cd: the name of the directory is empty"));
+            return Ok(1);
+        }
         [target] => target.clone(),
         _ => {
             shell.report(format_args!("cd: too many arguments"));
@@ -387,6 +392,9 @@ pub(super) fn pushd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         list.remove(0);
         list.reverse();
         shell.dir_stack = list;
+    } else if list[0].is_empty() {
+        shell.report(format_args!("pushd: the name of the directory is empty"));
+        return Ok(1);
     } else if !enter_listed(shell, list) {
         return Ok(1);
     }
