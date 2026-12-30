@@ -1632,18 +1632,18 @@ impl Shell {
             };
             return result.map(|_| ());
         }
-        if self.debug_armed && !std::mem::take(&mut self.debug_ran) {
-            let after = self.run_debug_trap(self.interrupted(Some(chunk)))?;
-            if let Some(flow) = after {
-                self.substitution_status = None;
-                self.run_simple_inner(chunk, command, simple, spawn)?;
-                return Err(flow);
-            }
-        }
+        let after = if self.debug_armed && !std::mem::take(&mut self.debug_ran) {
+            self.run_debug_trap(self.interrupted(Some(chunk)))?
+        } else {
+            None
+        };
         self.substitution_status = None;
         let result = self.run_simple_inner(chunk, command, simple, spawn);
         self.ran = Ran::Command;
-        result
+        match after {
+            None => result,
+            Some(flow) => result.and(Err(flow)),
+        }
     }
 
     /// The source of `command` with what its aliases stand for in their place; `None` if
@@ -1749,7 +1749,11 @@ impl Shell {
             return self.run_assignments(chunk, command, simple);
         }
         // The assignments are the shell's to expand, also for a program: what that changes stays.
-        let hidden = self.push_temporary(chunk, &simple.assignments)?;
+        let hidden = if simple.assignments.is_empty() {
+            Hidden::new()
+        } else {
+            self.push_temporary(chunk, &simple.assignments)?
+        };
         if self.options.xtrace {
             self.trace_simple(chunk, simple, &args, &declared);
         }
