@@ -167,3 +167,23 @@ b
 declare -n r="x"
 declare -x x="a"
 ## END
+
+#### an array that declare is given is for the variable itself
+x=1; x=a declare x=(5 6); declare -p x
+y=1; y=a declare -a y+=(5 6); declare -p y
+z=a declare -A z=([q]=6); declare -p z
+## STDOUT:
+declare -a x=([0]="5" [1]="6")
+declare -a y=([0]="1" [1]="5" [2]="6")
+declare -A z=([q]="6" )
+## END
+
+#### a value that export -n is given is for the variable itself
+x=1; x=a export -n x=2; declare -p x
+y=a export -n y=2; declare -p y
+z=1; z=a export -n z+=2; declare -p z
+## STDOUT:
+declare -- x="2"
+declare -- y="2"
+declare -- z="12"
+## END

@@ -2436,13 +2436,22 @@ pub(crate) fn declare(
             status = 1;
             continue;
         }
+        let keeps = (set.exported || set.readonly) && !unexport;
+        let array = matches!(operand.value, Some(Rhs::Array(_)));
+        if !local
+            && !keeps
+            && (array || unexport && operand.value.is_some())
+            && let Some(outer) = take_hidden(hidden, name)
+        {
+            // This value is for the variable itself, not for the one of this command only.
+            shell.pop_temporary(vec![outer]);
+        }
         if local {
             match take_hidden(hidden, name) {
                 Some((name, outer)) => shell.vars.adopt_local(name, outer),
                 None => shell.vars.make_local(name, false),
             }
-        } else if (set.exported || set.readonly) && !unexport && take_hidden(hidden, name).is_some()
-        {
+        } else if keeps && take_hidden(hidden, name).is_some() {
             if operand.value.is_none() && operand.subscript.is_none() {
                 // It is assigned again below: the attributes may ask for another form.
                 let value = shell.vars.get(name).and_then(Var::scalar);
