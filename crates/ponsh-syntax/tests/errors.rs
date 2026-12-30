@@ -228,6 +228,18 @@ fn a_long_script_is_not_deep() {
     parse(&source).expect("a long pipeline");
 }
 
+/// Looking for the end of a subscript that has none must not go through the rest of the script
+/// each time: this would take minutes.
+#[test]
+fn open_subscripts_are_read_in_linear_time() {
+    let source = format!("echo \"{}\"", "${a[x} ".repeat(50_000));
+    parse(&source).expect("each is a bad substitution");
+    for unit in ["${a[", "${a[1", "${a['"] {
+        let source = format!("echo \"{}\"", unit.repeat(50_000));
+        parse(&source).expect_err("nothing closes the expansions");
+    }
+}
+
 #[test]
 fn pattern_groups_outside_conditions_need_the_extglob_option() {
     let source = "echo !(a|b) @(x) +(y z)";

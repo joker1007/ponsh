@@ -172,6 +172,16 @@ pub(crate) enum Mode {
     HereDoc,
 }
 
+/// Where the subscript of a parameter expansion ends.
+enum SubscriptEnd {
+    /// At the bracket at this offset.
+    At(usize),
+    /// Nowhere: the expansion ends before it.
+    Missing,
+    /// Nowhere up to the end of the input.
+    Endless,
+}
+
 /// What quotes mean in the operand of a parameter expansion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Quoting {
@@ -1209,7 +1219,8 @@ impl Parser<'_> {
         // The expansions around the one being read, and what quotes mean in each. Between two
         // single quotes that stand for themselves, `Double` is `Text` for the time being.
         let mut outer = Vec::new();
-        let mut current = (self.operand_quoting(from, quoting), false);
+        let mut endless = false;
+        let mut current = (self.operand_quoting(from, quoting, &mut endless), false);
         let mut index = from;
         loop {
             match self.byte(index)? {
@@ -1221,7 +1232,10 @@ impl Parser<'_> {
                     outer.push(current);
                     let (quoting, single) = current;
                     let quoting = if single { quoting.in_single() } else { quoting };
-                    current = (self.operand_quoting(index + 2, quoting), false);
+                    current = (
+                        self.operand_quoting(index + 2, quoting, &mut endless),
+                        false,
+                    );
                     index += 1;
                 }
                 b'\\' => index += 1,
@@ -1249,7 +1263,10 @@ impl Parser<'_> {
     /// which is itself in a place with `quoting`. Patterns, their replacements and offsets
     /// have quoting of their own even inside double quotes; the words of `:-` and its like
     /// do not.
-    fn operand_quoting(&self, from: usize, quoting: Quoting) -> Quoting {
+    ///
+    /// Sets `endless` when a subscript goes on to the end of the input. Those within it are
+    /// then not looked at: with many of them, that would take time without bound.
+    fn operand_quoting(&self, from: usize, quoting: Quoting, endless: &mut bool) -> Quoting {
         if quoting == Quoting::Open {
             return quoting;
         }
@@ -1258,9 +1275,16 @@ impl Parser<'_> {
         let length = self.param_len(name);
         let mut operator = name + length;
         if length > 0 && self.byte(operator) == Some(b'[') {
-            match self.skip_brackets(operator + 1) {
-                Some(close) => operator = close + 1,
-                None => return quoting,
+            if *endless {
+                return quoting;
+            }
+            match self.subscript_end(operator + 1) {
+                SubscriptEnd::At(close) => operator = close + 1,
+                SubscriptEnd::Missing => return quoting,
+                SubscriptEnd::Endless => {
+                    *endless = true;
+                    return quoting;
+                }
             }
         }
         match self.byte(operator) {
@@ -1272,17 +1296,35 @@ impl Parser<'_> {
         }
     }
 
-    /// Returns the index of the bracket that closes one opened just before `from`.
-    fn skip_brackets(&self, from: usize) -> Option<usize> {
-        let mut depth = 0_u32;
+    /// Looks for the end of the subscript of a `${...}` whose content starts at `from`.
+    fn subscript_end(&self, from: usize) -> SubscriptEnd {
+        let mut brackets = 0_u32;
+        let mut braces = 0_u32;
         let mut index = from;
         loop {
-            match self.byte(index)? {
-                b'[' => depth += 1,
-                b']' if depth == 0 => return Some(index),
-                b']' => depth -= 1,
+            let Some(byte) = self.byte(index) else {
+                return SubscriptEnd::Endless;
+            };
+            let next = self.byte(index + 1);
+            match byte {
+                b'[' => brackets += 1,
+                b']' if brackets == 0 => return SubscriptEnd::At(index),
+                b']' => brackets -= 1,
+                b'$' if next == Some(b'{') => {
+                    braces += 1;
+                    index += 1;
+                }
+                b'}' if braces == 0 => return SubscriptEnd::Missing,
+                b'}' => braces -= 1,
                 b'\\' => index += 1,
-                quote @ (b'\'' | b'"' | b'`') => index = self.skip_quoted(index + 1, quote)?,
+                b'$' if next == Some(b'(') => match self.skip_parens(index + 2) {
+                    Some(close) => index = close,
+                    None => return SubscriptEnd::Endless,
+                },
+                b'\'' | b'"' | b'`' => match self.skip_quoted(index + 1, byte) {
+                    Some(close) => index = close,
+                    None => return SubscriptEnd::Endless,
+                },
                 _ => {}
             }
             index += 1;
