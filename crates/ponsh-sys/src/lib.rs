@@ -420,7 +420,9 @@ fn wait_status(status: c_int) -> WaitStatus {
 /// Creates a pipe and returns its read end and its write end.
 ///
 /// Both ends are closed when the process executes another program; [`dup2`] onto the
-/// descriptor a child should inherit clears that.
+/// descriptor a child should inherit clears that. Neither end gets the number of a standard
+/// stream, also when one of those is closed: whoever puts an end in the place of a stream
+/// can close the end itself afterwards.
 ///
 /// # Errors
 ///
@@ -429,6 +431,17 @@ pub fn pipe() -> io::Result<(Fd, Fd)> {
     let mut ends: [c_int; 2] = [0; 2];
     // SAFETY: `ends` is a valid array of two integers for pipe2 to fill.
     check(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) })?;
+    for at in 0..ends.len() {
+        if ends[at] <= STDERR {
+            match dup_above(ends[at], STDERR + 1) {
+                Ok(moved) => close(std::mem::replace(&mut ends[at], moved)),
+                Err(error) => {
+                    ends.into_iter().for_each(close);
+                    return Err(error);
+                }
+            }
+        }
+    }
     Ok((ends[0], ends[1]))
 }
 
