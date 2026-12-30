@@ -127,10 +127,6 @@ read ... <&-
 # The DEBUG trap runs less often than in bash, as for the conditions of loops.
 stdout: DEBUG
 
-# #20
-# ${!x} without a name in x is empty.
-${!x}
-
 # #23
 # {v}>&- without a number in v is no error.
 {v}>&-

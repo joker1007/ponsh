@@ -785,6 +785,16 @@ impl Shell {
         }
         match self.base_value(cx, name, param.subscript.as_ref())? {
             Val::Scalar(Some(target)) => self.reference_value(cx, &target),
+            // One that is declared may lack a value; the positional parameters may too.
+            Val::Scalar(None) if is_name(name.as_bytes()) && self.vars.get(name).is_none() => {
+                let subject = match &param.subscript {
+                    Some(Subscript::Index(word)) => {
+                        format!("{name}[{}]", lossy(word.span.bytes(&cx.chunk.source)))
+                    }
+                    _ => name.to_owned(),
+                };
+                self.fail(format_args!("{subject}: invalid indirect expansion"))
+            }
             _ => Ok(Val::Scalar(None)),
         }
     }

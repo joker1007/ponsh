@@ -230,3 +230,32 @@ a b
 {a,b}
 {a,b}
 ## END
+
+#### an indirect expansion of a variable that is not there is an error
+( echo "${!nope}"; echo no ) 2> err; echo $?
+( echo ${!nope:-d}; echo no ) 2>> err; echo $?
+( y=${!nope}; echo no ) 2>> err; echo $?
+( echo ${!nope[0]}; echo no ) 2>> err; echo $?
+( set -u; echo ${!nope}; echo no ) 2>> err; echo $?
+sed 's/^.*nope/nope/' err
+## STDOUT:
+1
+1
+1
+1
+1
+nope: invalid indirect expansion
+nope: invalid indirect expansion
+nope: invalid indirect expansion
+nope[0]: invalid indirect expansion
+nope: invalid indirect expansion
+## END
+
+#### an indirect expansion of a variable without a value is empty
+declare x; declare -i i; empty=(); list=(a); declare -A map
+f() { local l; echo "[${!l}]"; }; f
+echo "[${!x}][${!i}][${!empty}][${!list[4]}][${!map}][${!1}][${!x:-d}]"
+## STDOUT:
+[]
+[][][][][][][d]
+## END
