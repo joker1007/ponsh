@@ -148,3 +148,20 @@ unset x; echo $? $x
 1 1
 1 1
 ## END
+
+#### getopts comes to an end with a readonly OPTIND
+readonly OPTIND
+while getopts ab o -a -b; do echo $o $OPTIND; done
+while getopts abc o -a -bc; do echo $o; done
+"$BASH" -c 'readonly OPTIND=2; while getopts a:b o -a -a x -b; do echo $o $OPTARG; done' 2> /dev/null
+f() { local -r OPTIND=1; while getopts ab o; do echo $o; done; }
+"$BASH" -c "$(declare -f f)"'; f -a; f -b; getopts ab o -b; echo $o' 2> /dev/null
+## STDOUT:
+a 1
+b 1
+a x
+b
+a
+b
+b
+## END

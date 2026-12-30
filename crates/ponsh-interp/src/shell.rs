@@ -425,8 +425,8 @@ pub struct Shell {
     /// Whether this is an interactive shell that runs commands, which the interrupt key ends.
     /// [`Shell::interruptible`] says so.
     pub(crate) line_runs: bool,
-    /// Where `getopts` stopped: the value of `OPTIND` and the offset in that word.
-    pub(crate) getopts_state: (usize, usize),
+    /// Where `getopts` stopped.
+    pub(crate) getopts_state: crate::builtins::GetoptsState,
     pub(crate) loop_depth: u32,
     /// How many `.` files are being read.
     pub(crate) source_depth: u32,
@@ -566,7 +566,7 @@ impl Shell {
             traps_armed: false,
             ending_armed: false,
             line_runs: false,
-            getopts_state: (1, 0),
+            getopts_state: crate::builtins::GetoptsState::default(),
             loop_depth: 0,
             source_depth: 0,
             dir_stack: Vec::new(),

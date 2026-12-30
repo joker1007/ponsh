@@ -1364,11 +1364,38 @@ fn caller(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     Ok(print(shell, &text))
 }
 
-/// Notes that the next option is at `offset` in the word that `OPTIND` is to name.
-fn leave_getopts(shell: &mut Shell, index: usize, offset: usize) {
+/// Where `getopts` stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GetoptsState {
+    /// The value that `OPTIND` has if nothing has changed it since. It is not `index` if
+    /// `OPTIND` could not be set.
+    optind: usize,
+    /// The word that the next option is in, counted from 1.
+    index: usize,
+    /// Where in that word it is, or 0 at the start.
+    offset: usize,
+}
+
+impl Default for GetoptsState {
+    fn default() -> Self {
+        GetoptsState {
+            optind: 1,
+            index: 1,
+            offset: 0,
+        }
+    }
+}
+
+/// Notes that the next option is at `offset` in the word `index`, which `OPTIND` is to name in
+/// the place of `optind`.
+fn leave_getopts(shell: &mut Shell, optind: usize, index: usize, offset: usize) {
     let value = int_bytes(i64::try_from(index).unwrap_or(i64::MAX));
-    shell.set_or_report("OPTIND", value);
-    shell.getopts_state = (index, offset);
+    let done = shell.set_or_report("OPTIND", value);
+    shell.getopts_state = GetoptsState {
+        optind: if done { index } else { optind },
+        index,
+        offset,
+    };
 }
 
 fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
@@ -1385,7 +1412,7 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         Some((b':', spec)) => (true, spec),
         _ => (false, spec.as_slice()),
     };
-    let mut index = shell
+    let optind = shell
         .lookup("OPTIND")
         .and_then(|value| parse_int(&value))
         .and_then(|index| usize::try_from(index).ok())
@@ -1393,13 +1420,16 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         .max(1);
     // The position inside a word of several options is only valid for the word it was
     // left in.
-    let mut offset = match shell.getopts_state {
-        (word, offset) if word == index => offset,
-        _ => 0,
-    };
+    let state = shell.getopts_state;
+    let (mut index, mut offset) =
+        if state.optind == optind && (state.index == optind || shell.vars.is_readonly("OPTIND")) {
+            (state.index, state.offset)
+        } else {
+            (optind, 0)
+        };
     let finish = |shell: &mut Shell, index: usize| {
         let _ = shell.unset("OPTARG", None);
-        leave_getopts(shell, index, 0);
+        leave_getopts(shell, optind, index, 0);
         shell.set_or_report(&name, b"?".to_vec());
         Ok(1)
     };
@@ -1466,7 +1496,7 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         index += 1;
         offset = 0;
     }
-    leave_getopts(shell, index, offset);
+    leave_getopts(shell, optind, index, offset);
     Ok(if shell.set_or_report(&name, result) {
         0
     } else {
@@ -2726,6 +2756,7 @@ fn declare_variable(
     let nameref = var.nameref;
     shell.vars.exports_changed();
     let list = matches!(operand.value, Some(Rhs::Array(_)));
+    let assigned_anew = operand.value.is_some();
     let mut assigns = true;
     let assigned = match operand.value.take() {
         None => Ok(()),
@@ -2749,6 +2780,10 @@ fn declare_variable(
         }
         shell.report(format_args!("{}: {error}", lossy(command)));
         assigns = false;
+    }
+    if name == "OPTIND" && (assigned_anew || !matches!(command, b"export" | b"readonly")) {
+        // `getopts` starts with the word it names, also if that is the one it was at.
+        shell.getopts_state = GetoptsState::default();
     }
     if set.readonly {
         shell.vars.entry(name).readonly = true;
