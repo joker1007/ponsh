@@ -1127,8 +1127,13 @@ impl Shell {
                 let command = body;
                 let mut ran = false;
                 let result = self.run_loop(|shell| {
-                    shell.tested(|shell| shell.run_list(chunk, &command.condition))?;
-                    if (shell.status == 0) == until {
+                    let tested = shell.tested(|shell| shell.run_list(chunk, &command.condition));
+                    let over = (shell.status == 0) == until;
+                    // A `continue` in the condition does not go on with a loop that is over.
+                    if !(over && matches!(tested, Err(Flow::Continue(0 | 1)))) {
+                        tested?;
+                    }
+                    if over {
                         if !ran {
                             shell.status = 0;
                         }
@@ -1155,8 +1160,11 @@ impl Shell {
                     let Some(value) = values.next() else {
                         return Ok(false);
                     };
-                    if shell.is_watched() {
-                        shell.announce(chunk, command)?;
+                    if shell.is_watched()
+                        && let Some(flow) = shell.announce(chunk, command)?
+                    {
+                        shell.assign(variable, None, value, false)?;
+                        return Err(flow);
                     }
                     shell.assign(variable, None, value, false)?;
                     shell.run_list(chunk, &head.body)?;
@@ -1197,8 +1205,10 @@ impl Shell {
             }
             CommandKind::Case(head) => {
                 self.locate(command);
-                if self.is_watched() {
-                    self.announce(chunk, command)?;
+                if self.is_watched()
+                    && let Some(flow) = self.announce(chunk, command)?
+                {
+                    return Err(flow);
                 }
                 let subject = self.expand_string(chunk, &head.subject)?;
                 let mut options = self.match_options();
@@ -1231,17 +1241,21 @@ impl Shell {
             }
             CommandKind::Cond(expression) => {
                 self.locate(command);
-                if self.is_watched() {
-                    self.announce(chunk, command)?;
-                }
+                let after = if self.is_watched() {
+                    self.announce(chunk, command)?
+                } else {
+                    None
+                };
                 self.status = self.eval_cond(chunk, expression)?.status();
-                Ok(())
+                after.map_or(Ok(()), Err)
             }
             CommandKind::Arith(expression) => {
                 self.locate(command);
-                if self.is_watched() {
-                    self.announce(chunk, command)?;
-                }
+                let after = if self.is_watched() {
+                    self.announce(chunk, command)?
+                } else {
+                    None
+                };
                 let value = if self.options.xtrace {
                     let text = self.expand_quoted(chunk, expression)?;
                     self.trace_arith(&text);
@@ -1250,7 +1264,7 @@ impl Shell {
                     self.try_expand_arith(chunk, expression)?
                 };
                 self.status = i32::from(value.unwrap_or(0) == 0);
-                Ok(())
+                after.map_or(Ok(()), Err)
             }
             CommandKind::Function(definition) => {
                 let name = definition.name.bytes(&chunk.source).to_vec();
@@ -1277,8 +1291,10 @@ impl Shell {
             }
             CommandKind::Select(select) => {
                 self.locate(command);
-                if self.is_watched() {
-                    self.announce(chunk, command)?;
+                if self.is_watched()
+                    && let Some(flow) = self.announce(chunk, command)?
+                {
+                    return Err(flow);
                 }
                 self.run_select(chunk, select)
             }
@@ -1405,21 +1421,28 @@ impl Shell {
     /// Says that `command`, a compound one, or a round of it starts: runs the `DEBUG` trap, and
     /// shows its head under `set -x`.
     #[cold]
-    fn announce(&mut self, chunk: &Chunk, command: &Command) -> Exec {
+    fn announce(&mut self, chunk: &Chunk, command: &Command) -> Exec<Option<Flow>> {
         self.locate(command);
-        if self.debug_armed {
-            self.run_debug_trap(chunk)?;
-        }
+        let after = if self.debug_armed {
+            self.run_debug_trap(self.interrupted(Some(chunk)))?
+        } else {
+            None
+        };
         if self.options.xtrace {
             self.trace_head(chunk, command);
         }
-        Ok(())
+        Ok(after)
     }
 
-    /// Runs the `DEBUG` trap in front of the command that is located.
+    /// Runs the `DEBUG` trap in front of `interrupted`. As in bash, a `break` or `continue` in it
+    /// comes only after that command, and is returned.
     #[cold]
-    fn run_debug_trap(&mut self, chunk: &Chunk) -> Exec {
-        self.run_trap("DEBUG", self.interrupted(Some(chunk)))
+    fn run_debug_trap(&mut self, interrupted: Interrupted) -> Exec<Option<Flow>> {
+        match self.run_trap("DEBUG", interrupted) {
+            Ok(()) => Ok(None),
+            Err(flow @ (Flow::Break(_) | Flow::Continue(_))) => Ok(Some(flow)),
+            Err(flow) => Err(flow),
+        }
     }
 
     /// Evaluates `part`, one of the three expressions of `command`, a `for (( ))`. One that is
@@ -1440,18 +1463,28 @@ impl Shell {
         self.try_expand_arith(chunk, part)
     }
 
-    /// Evaluates `part`, an expression of a `for (( ))`, behind the `DEBUG` trap, and shows it
-    /// under `set -x`.
+    /// Evaluates `part`, an expression of a `for (( ))`, behind the `DEBUG` trap.
     #[cold]
     fn eval_watched_part(&mut self, chunk: &Chunk, part: &Word) -> Exec<Option<i64>> {
         let written = loop_part(chunk, part);
+        let mut after = None;
         if self.debug_armed {
             let interrupted = match &self.trap_command {
                 Some(outer) => outer.clone(),
                 None => Interrupted::Text([b"((", written, b"))"].concat()),
             };
-            self.run_trap("DEBUG", interrupted)?;
+            after = self.run_debug_trap(interrupted)?;
         }
+        let value = self.eval_shown_part(chunk, part, written)?;
+        match after {
+            // The loop goes on after an expression anyway.
+            None | Some(Flow::Continue(0 | 1)) => Ok(value),
+            Some(flow) => Err(flow),
+        }
+    }
+
+    /// Evaluates `part`, which is written as `written`, and shows it under `set -x`.
+    fn eval_shown_part(&mut self, chunk: &Chunk, part: &Word, written: &[u8]) -> Exec<Option<i64>> {
         if self.options.xtrace {
             let expanded = self.expand_quoted(chunk, part)?;
             let text = match expanded.trim_ascii_start() {
@@ -1491,7 +1524,9 @@ impl Shell {
         for command in commands {
             if matches!(command.kind, CommandKind::Simple(_)) {
                 self.locate(command);
-                self.run_debug_trap(chunk)?;
+                if let Some(flow) = self.run_debug_trap(self.interrupted(Some(chunk)))? {
+                    return Err(flow);
+                }
             }
         }
         Ok(())
@@ -1523,7 +1558,12 @@ impl Shell {
             return result.map(|_| ());
         }
         if self.debug_armed && !std::mem::take(&mut self.debug_ran) {
-            self.run_debug_trap(chunk)?;
+            let after = self.run_debug_trap(self.interrupted(Some(chunk)))?;
+            if let Some(flow) = after {
+                self.substitution_status = None;
+                self.run_simple_inner(chunk, command, simple, spawn)?;
+                return Err(flow);
+            }
         }
         self.substitution_status = None;
         let result = self.run_simple_inner(chunk, command, simple, spawn);

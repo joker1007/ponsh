@@ -98,6 +98,39 @@ echo end
 end
 ## END
 
+#### the command runs before a break or continue of the trap takes effect
+trap '[[ $BASH_COMMAND == *hit* ]] && continue' DEBUG
+for i in 1 2; do echo a$i; echo hit; echo b; done
+until ((hit++ > 1)); do echo body; done
+echo $hit
+hit=0
+while :; do for ((; hit < 2; hit++)); do echo body; done; break; done
+trap '[[ $BASH_COMMAND == for* || $BASH_COMMAND == *m++* ]] && break' DEBUG
+for i in 3 4; do echo $i; done
+echo $i
+until ((m++ > 1)); do echo body; done
+echo $m
+## STDOUT:
+a1
+hit
+a2
+hit
+3
+body
+body
+3
+1
+## END
+
+#### continue in the condition of a loop that is over
+n=0
+until continue; do echo body; done
+while ((n++ < 2)) && continue; do echo body; done
+echo $n
+## STDOUT:
+3
+## END
+
 #### the output of the trap goes where the redirections of the command go
 trap 'echo trap' DEBUG
 case a in a) ;; esac > /dev/null
