@@ -361,3 +361,23 @@ a
 1
 a
 ## END
+
+#### bind -X lists the keys that run commands
+{
+bind -X; echo $?
+bind -x '"\C-t": echo "hi"'
+bind -x '"\ea":ls \n'
+bind -X; echo $?
+bind '"\C-t": abort'
+bind -X
+bind -r '\ea'
+bind -X; echo $?
+} 2>/dev/null
+## STDOUT:
+0
+"\C-t" "echo \"hi\""
+"\ea" "ls \\n"
+0
+"\ea" "ls \\n"
+0
+## END

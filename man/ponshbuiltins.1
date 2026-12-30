@@ -246,6 +246,7 @@ Continues stopped jobs in the background.
 bind key:function
 bind \-x key:command
 bind \-r key
+bind \-X
 .EE
 .PP
 Binds a key sequence, in the notation of readline, to the widget that
@@ -253,8 +254,9 @@ does what a function of readline does, or with \f[B]\-x\f[R] to a
 command, which sees and changes the line in \f[B]READLINE_LINE\f[R] and
 \f[B]READLINE_POINT\f[R].
 \f[B]\-r\f[R] removes a binding.
-The options that list or name keymaps and files are taken and change
-nothing, and so do settings of readline variables.
+\f[B]\-X\f[R] lists the keys that \f[B]\-x\f[R] bound to commands.
+The other options that list something, or name keymaps and files, are
+taken and change nothing, and so do settings of readline variables.
 New configurations are better off with \f[B]bindkey\f[R].
 .SS \f[B]break\f[R]
 .IP

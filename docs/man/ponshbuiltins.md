@@ -236,13 +236,14 @@ Continues stopped jobs in the background.
 bind key:function
 bind -x key:command
 bind -r key
+bind -X
 ```
 
 Binds a key sequence, in the notation of readline, to the widget that does what a
 function of readline does, or with `-x` to a command, which sees and changes the line in
-`READLINE_LINE` and `READLINE_POINT`. `-r` removes a binding. The options that list or
-name keymaps and files are taken and change nothing, and so do settings of readline
-variables. New configurations are better off with `bindkey`.
+`READLINE_LINE` and `READLINE_POINT`. `-r` removes a binding. `-X` lists the keys that `-x` bound to commands. The other
+options that list something, or name keymaps and files, are taken and change nothing, and
+so do settings of readline variables. New configurations are better off with `bindkey`.
 
 ## `break`
 

@@ -221,6 +221,45 @@ fn readline_keys(notation: &str) -> Vec<u8> {
     parse_keys(notation.replace('^', "\\^").as_bytes())
 }
 
+/// Writes `text` between quotes in the notation of readline.
+fn show_readline(text: &[u8]) -> String {
+    let mut shown = String::with_capacity(text.len() + 2);
+    shown.push('"');
+    for &byte in text {
+        let _ = match byte {
+            0x1b => write!(shown, "\\e"),
+            0x7f => write!(shown, "\\C-?"),
+            0..=0x1f => {
+                let letter = char::from(byte | 0x40).to_ascii_lowercase();
+                write!(shown, "\\C-{letter}")
+            }
+            b'"' | b'\\' => write!(shown, "\\{}", char::from(byte)),
+            0x80.. => write!(shown, "\\{byte:03o}"),
+            _ => write!(shown, "{}", char::from(byte)),
+        };
+    }
+    shown.push('"');
+    shown
+}
+
+/// The keys that `bind -x` bound, with their commands, as `bind -X` lists them.
+fn command_bindings(shell: &Shell) -> String {
+    let mut listing = String::new();
+    for (keys, binding) in shell.line.keymap.iter() {
+        if let Binding::Widget(widget) = binding
+            && widget.starts_with(COMMAND_WIDGET)
+            && let Some(Action::Command(command)) = shell.line.widgets.get(widget)
+        {
+            let command = command.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(listing, "{} \"{command}\"", show_readline(keys));
+        }
+    }
+    listing
+}
+
+/// How the name of a widget starts that `bind -x` makes for a command.
+const COMMAND_WIDGET: &str = "bind -x ";
+
 /// Splits `"keys": what` into the key sequence and what it is bound to.
 fn split_binding(line: &str) -> Option<(Vec<u8>, &str)> {
     let line = line.trim();
@@ -259,7 +298,11 @@ pub(super) fn bind(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 operands = rest.get(1..).unwrap_or(&[]);
                 continue;
             }
-            b"-l" | b"-p" | b"-P" | b"-s" | b"-S" | b"-v" | b"-V" | b"-X" => return Ok(0),
+            b"-l" | b"-p" | b"-P" | b"-s" | b"-S" | b"-v" | b"-V" => return Ok(0),
+            b"-X" => {
+                let listing = command_bindings(shell);
+                return Ok(print(shell, listing.as_bytes()));
+            }
             _ => break,
         }
         operands = rest;
@@ -279,7 +322,7 @@ pub(super) fn bind(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             return Ok(1);
         };
         let binding = if command {
-            let widget = format!("bind -x {}", show_keys(&keys));
+            let widget = format!("{COMMAND_WIDGET}{}", show_keys(&keys));
             let action = Action::Command(bound.to_owned());
             shell.line.widgets.insert(widget.clone(), action);
             Binding::Widget(widget)
