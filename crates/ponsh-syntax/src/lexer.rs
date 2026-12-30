@@ -1383,8 +1383,13 @@ impl Parser<'_> {
 
     fn param_op(&mut self, quoting: Quoting) -> Result<Option<ParamOp>> {
         // Patterns, replacements and offsets keep their own quoting even inside double quotes.
-        let pattern = Mode::Param {
+        let own = |stop| Mode::Param {
             quoting: Quoting::Open,
+            stop,
+        };
+        let pattern = own(None);
+        let test_word = Mode::Param {
+            quoting,
             stop: None,
         };
         let Some(byte) = self.cur() else {
@@ -1398,17 +1403,11 @@ impl Parser<'_> {
                     ParamOp::Test {
                         kind,
                         colon: true,
-                        word: self.word(Mode::Param {
-                            quoting,
-                            stop: None,
-                        })?,
+                        word: self.word(test_word)?,
                     }
                 } else {
                     self.pos += 1;
-                    let offset = self.word(Mode::Param {
-                        quoting: Quoting::Open,
-                        stop: Some(b':'),
-                    })?;
+                    let offset = self.word(own(Some(b':')))?;
                     let length = if self.cur() == Some(b':') {
                         self.pos += 1;
                         Some(self.word(pattern)?)
@@ -1425,10 +1424,7 @@ impl Parser<'_> {
                 ParamOp::Test {
                     kind,
                     colon: false,
-                    word: self.word(Mode::Param {
-                        quoting,
-                        stop: None,
-                    })?,
+                    word: self.word(test_word)?,
                 }
             }
             b'#' | b'%' => {
@@ -1453,10 +1449,7 @@ impl Parser<'_> {
                     _ => ReplaceScope::First,
                 };
                 self.pos += if scope == ReplaceScope::First { 1 } else { 2 };
-                let pattern_word = self.word(Mode::Param {
-                    quoting: Quoting::Open,
-                    stop: Some(b'/'),
-                })?;
+                let pattern_word = self.word(own(Some(b'/')))?;
                 let replacement = if self.cur() == Some(b'/') {
                     self.pos += 1;
                     Some(self.word(pattern)?)
