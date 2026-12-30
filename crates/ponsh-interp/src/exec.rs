@@ -266,8 +266,9 @@ impl Shell {
         let signal = self.release_ending_signals();
         // The trap writes to where the shell does, and not into a substitution it comes in.
         self.leave_captures();
-        if let Some(command) = self.traps.remove("EXIT")
+        if !std::mem::replace(&mut self.exit_trap_ran, true)
             && !self.options.noexec
+            && let Some(command) = self.traps.get("EXIT").cloned()
         {
             let status = self.status;
             self.trap_status = TrapStatus::Ending(status);
@@ -289,7 +290,9 @@ impl Shell {
     /// waits for keys where no command runs.
     pub(crate) fn arm_ending_signals(&mut self) {
         let trap = self.traps.get("EXIT");
-        let wanted = !self.interactive && trap.is_some_and(|command| !command.is_empty());
+        let wanted = !self.interactive
+            && !self.exit_trap_ran
+            && trap.is_some_and(|command| !command.is_empty());
         for signal in ponsh_sys::ENDING_SIGNALS {
             let free =
                 ponsh_sys::signal_name(signal).is_some_and(|name| !self.traps.contains_key(name));
@@ -445,6 +448,7 @@ impl Shell {
         self.subshell = true;
         self.subshell_depth += 1;
         self.trap_status = TrapStatus::None;
+        self.exit_trap_ran = false;
         if self.parent_traps.is_none() {
             self.parent_traps = Some(self.traps.clone());
         }

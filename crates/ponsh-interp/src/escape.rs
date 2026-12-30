@@ -118,6 +118,11 @@ pub(crate) fn quote_single(text: &[u8]) -> Bytes {
     if text.iter().any(|&byte| byte < 0x20 || byte == 0x7f) {
         return quote_ansi_c(text);
     }
+    quote_literal(text)
+}
+
+/// Quotes `text` with single quotes, in which control characters stand as they are.
+pub(crate) fn quote_literal(text: &[u8]) -> Bytes {
     let mut out = Bytes::with_capacity(text.len() + 2);
     out.push(b'\'');
     for &byte in text {

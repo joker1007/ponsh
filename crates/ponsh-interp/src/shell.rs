@@ -297,6 +297,8 @@ pub struct Shell {
     pub(crate) shopts: Shopts,
     /// The commands of `trap`, by condition: `EXIT`, `ERR` or a signal name.
     pub(crate) traps: BTreeMap<String, Bytes>,
+    /// Whether the `EXIT` trap that is set has begun to run. It is still listed then.
+    pub(crate) exit_trap_ran: bool,
     /// The descriptors the shell keeps where a script does not see them.
     pub(crate) own_fds: crate::redirect::OwnFds,
     /// The options that `setopt` turned on, by their names in zsh.
@@ -466,6 +468,7 @@ impl Shell {
             exported_functions: std::collections::BTreeSet::new(),
             parent_traps: None,
             debug_armed: false,
+            exit_trap_ran: false,
             trap_command: None,
             call_lines: Vec::new(),
             subshell_depth: 0,
