@@ -122,12 +122,13 @@ fuzz-diff: release ## runs made-up scripts in bash and in ponsh for FUZZ_TIME se
 		--shell $(CURDIR)/target/release/ponsh --known spec/differ/known.txt \
 		--seconds $(FUZZ_TIME) --jobs $(JOBS) $(if $(SEED),--seed $(SEED))
 
-bench: bench-scripts bench-syscalls bench-interactive bench-summary ## every benchmark, kept as LABEL
+# Set BENCH_SHELLS=all to measure zsh, bash and dash as well.
+bench: bench-scripts bench-syscalls bench-interactive bench-summary ## every benchmark of ponsh, kept as LABEL (BENCH_SHELLS=all: of the other shells too)
 
-bench-scripts: release ## times the scripts of bench/scripts in every shell
+bench-scripts: release ## times the scripts of bench/scripts
 	bench/run-scripts.sh $(LABEL)
 
-bench-syscalls: release ## counts the system calls of starting each shell
+bench-syscalls: release ## counts the system calls of starting the shell
 	bench/run-syscalls.sh $(LABEL)
 
 # The shell under test reads and may tidy its history: it gets a copy of the real one.

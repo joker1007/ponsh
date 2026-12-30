@@ -232,6 +232,38 @@ fn finds_the_results_from_another_directory() {
 }
 
 #[test]
+fn measures_other_shells_only_when_asked() {
+    let shells = |setting: &str| {
+        let script = format!(
+            "{setting}; source '{}/../../bench/lib.sh'; echo \"${{shell_names[*]}}\"",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let output = Command::new("bash")
+            .args(["-c", &script])
+            .env_remove("BENCH_SHELLS")
+            .output()
+            .expect("bash starts");
+        let names = String::from_utf8_lossy(&output.stdout).into_owned();
+        (names, output.status.success())
+    };
+    // Which builds of ponsh there are depends on what was built.
+    let (alone, success) = shells(":");
+    assert!(success);
+    assert!(
+        alone
+            .split_whitespace()
+            .all(|name| name.starts_with("ponsh")),
+        "{alone}"
+    );
+    let (all, success) = shells("BENCH_SHELLS=all");
+    assert!(success);
+    let names: Vec<_> = all.split_whitespace().collect();
+    assert!(names.starts_with(&["zsh", "bash"]), "{all}");
+    let (_, success) = shells("BENCH_SHELLS=zsh");
+    assert!(!success);
+}
+
+#[test]
 fn shows_no_negative_zero() {
     let results = two_labels();
     let at = results.path();

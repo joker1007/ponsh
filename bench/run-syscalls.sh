@@ -10,6 +10,8 @@ source "$(dirname "$0")/lib.sh"
 label=${1:?usage: run-syscalls.sh LABEL}
 out=$(results_dir "$label/syscalls")
 write_meta "$(results_dir "$label")"
+need_shells
+rm -f "$out"/*.txt
 
 # count NAME COMMAND...: writes the strace table and appends a line to the summary.
 count() {
@@ -30,6 +32,8 @@ for i in "${!shell_names[@]}"; do
   # shellcheck disable=SC2086  # the command line is split on purpose
   count "${shell_names[i]}-startup" ${shell_commands[i]} -c exit
 done
-count zsh-interactive zsh -i -c exit
-count bash-interactive bash -i -c exit
+if [[ $bench_shells == all ]]; then
+  count zsh-interactive zsh -i -c exit
+  count bash-interactive bash -i -c exit
+fi
 column -t -s $'\t' "$out/summary.tsv"
