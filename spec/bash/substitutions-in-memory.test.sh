@@ -178,3 +178,25 @@ one 1
 one 3
 2
 ## END
+
+#### what a function in a command substitution learns about standard output
+a() { [ -t 1 ] && echo terminal || echo no terminal; }; echo "1 $(a)"
+b() { [ -p /dev/stdout ] && echo pipe || echo no pipe; }; echo "2 $(b)"
+c() { [[ -f /dev/fd/1 ]] && echo file || echo no file; }; echo "3 $(c)" >out; cat out; rm out
+d() { test -p /proc/self/fd/1 && echo pipe; }; echo "4 $(d)"
+e() { [[ -p "/dev/stdout" || -t 1 ]] && echo either; }; echo "5 $(e)"
+f() { local fd=1 op=-t; [ "$op" "$fd" ] && echo terminal || echo no terminal; }; echo "6 $(f)"
+g() { [ "$1" = /dev/stdout ] && echo same; [[ $1 == /dev/* ]] && echo device; }; echo "7 $(g /dev/stdout)"
+h() { b; }; echo "8 $(h)"; x=$(b | cat); echo "9 $x"
+## STDOUT:
+1 no terminal
+2 pipe
+3 no file
+4 pipe
+5 either
+6 no terminal
+7 same
+device
+8 pipe
+9 pipe
+## END

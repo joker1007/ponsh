@@ -210,9 +210,10 @@ impl Shell {
         self.pipestatus = pipestatus;
         self.capturing = capturing;
         let printed = self.captured.replace(outer);
-        let output = match &capture {
-            Some(made) => self.close_capture(made),
-            None => printed.unwrap_or_default(),
+        let output = if let Some(made) = &capture {
+            self.close_capture(made)
+        } else {
+            printed.unwrap_or_default()
         };
         match result {
             // The interrupt key ends the command line, as it does when a subshell dies of it.
@@ -894,7 +895,9 @@ impl<'a> Confined<'a> {
                     })
             }
             "printf" => printf_writes(chunk, rest) && pure_args(),
-            "[" | "test" => pure_args() && tests_no_variable(chunk, rest),
+            "[" | "test" => {
+                pure_args() && tests_no_variable(chunk, rest) && tests_no_descriptor(chunk, rest)
+            }
             _ => CONFINED_BUILTINS.contains(&name) && pure_args(),
         }
     }
@@ -1002,6 +1005,64 @@ fn tests_no_variable(chunk: &Chunk, args: &[Arg]) -> bool {
             .any(|pair| pair == [Operand::Single, Operand::Single])
 }
 
+/// Whether `text`, a word as it is written, may name a file by which a descriptor can be looked
+/// at: `/dev/stdout`, `/dev/fd/1`, `/proc/self/fd/1` and the like. In a directory that has
+/// such files, a name that is not all there to see counts too.
+fn names_descriptor(text: &str) -> bool {
+    if !text.contains('/') {
+        return false;
+    }
+    // Quotes do not matter to the name, but for those with escapes in them.
+    let escapes = text.contains("$'");
+    let text: String = text
+        .chars()
+        .filter(|quote| !matches!(quote, '"' | '\'' | '\\'))
+        .collect();
+    let plain = |part: &str| {
+        !escapes
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-+,:=%".contains(&byte))
+    };
+    let mut parts = text.split('/').filter(|part| !matches!(*part, "" | "."));
+    let goes_up = parts.clone().any(|part| part == "..");
+    while let Some(directory) = parts.next() {
+        let found = match directory {
+            "dev" => parts.clone().next().is_some_and(|name| {
+                !plain(name) || matches!(name, "stdin" | "stdout" | "stderr" | "fd")
+            }),
+            "proc" => parts
+                .clone()
+                .any(|name| !plain(name) || matches!(name, "fd" | "fdinfo")),
+            _ => false,
+        };
+        if found || goes_up && matches!(directory, "dev" | "proc") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `test` with `args` is not seen to look at a descriptor by its name, which would tell
+/// that standard output is not the pipe that a subshell writes to. A name that is compared as
+/// text is no matter. One that comes out of a variable is not seen.
+fn tests_no_descriptor(chunk: &Chunk, args: &[Arg]) -> bool {
+    let compares = |arg: Option<&Arg>| match arg {
+        Some(Arg::Word(word)) => matches!(chunk.word(word.span), "=" | "==" | "!="),
+        _ => false,
+    };
+    !args.iter().enumerate().any(|(at, arg)| match arg {
+        Arg::Word(word) => {
+            names_descriptor(chunk.word(word.span))
+                && !compares(args.get(at + 1))
+                && !at
+                    .checked_sub(1)
+                    .is_some_and(|before| compares(args.get(before)))
+        }
+        Arg::Assignment(_) => false,
+    })
+}
+
 /// Where a command stands in a function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Level {
@@ -1037,23 +1098,30 @@ fn value_is_pure(purity: Purity, assignment: &Assignment) -> bool {
 /// The operators of `[[` that take their operands for arithmetic, which can assign.
 const ARITHMETIC_TESTS: [&str; 6] = ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
 
-/// Whether evaluating `test` leaves the shell as it was. A match against a regular
-/// expression leaves what matched in a variable, and the index of an element that is
-/// asked for with `-v` is arithmetic.
+/// Whether evaluating `test` leaves the shell as it was, and does not look at a descriptor by
+/// its name: see [`tests_no_descriptor`]. A match against a regular expression leaves what
+/// matched in a variable, and the index of an element that is asked for with `-v` is
+/// arithmetic.
 fn condition_is_pure(purity: Purity, test: &CondExpr) -> bool {
+    let names_none = |word: &Word| !names_descriptor(purity.chunk.word(word.span));
     match test {
         CondExpr::Or(left, right) | CondExpr::And(left, right) => {
             condition_is_pure(purity, left) && condition_is_pure(purity, right)
         }
         CondExpr::Not(inner) | CondExpr::Group(inner) => condition_is_pure(purity, inner),
         CondExpr::Unary(operator, word) => {
-            purity.chunk.word(*operator) != "-v" && purity.word(word)
+            let operator = purity.chunk.word(*operator);
+            operator != "-v"
+                && (names_none(word) || matches!(operator, "-n" | "-z"))
+                && purity.word(word)
         }
         CondExpr::Word(word) => purity.word(word),
         CondExpr::Binary(left, operator, right) => {
             let operator = purity.chunk.word(*operator);
             operator != "=~"
                 && !ARITHMETIC_TESTS.contains(&operator)
+                && (names_none(left) && names_none(right)
+                    || !matches!(operator, "-ef" | "-nt" | "-ot"))
                 && purity.word(left)
                 && purity.word(right)
         }

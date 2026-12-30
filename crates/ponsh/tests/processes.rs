@@ -295,3 +295,60 @@ fn a_substitution_makes_no_pipe_that_it_does_not_use() {
         assert_eq!(log.matches("pipe2").count(), pipes, "{command}: {log}");
     }
 }
+
+#[test]
+fn a_function_that_looks_at_its_descriptors_by_their_names_is_called_in_a_copy_of_the_shell() {
+    let home = home();
+    for test in [
+        "[ -p /dev/stdout ]",
+        "test -p /dev/fd/1",
+        "[[ -p /proc/self/fd/1 ]]",
+        "[[ ! -f \"/dev/fd/$one\" ]]",
+        "! [ /dev/stdout -ef /dev/null ]",
+        // The same file under other names, and a name that is not all there to see.
+        "[ -p //dev//stdout ]",
+        "[ -p /dev/./stdout ]",
+        "[ -p /dev/../dev/stdout ]",
+        "[ -p /dev/shm/../stdout ]",
+        "[ -p /dev/std\"out\" ]",
+        "[ -p '/dev'/stdout ]",
+        "[ -p /d'e'v/stdout ]",
+        "[[ -p /d'e'v/stdout ]]",
+        "[ -p /dev/std\\out ]",
+        "[[ -p $'/dev/std\\x6fut' ]]",
+        "[ -p \"/dev/$out\" ]",
+        "[ -p \"/proc/$me/fd/1\" ]",
+        "[[ -p /proc/self/$fd ]]",
+        "[ -p /proc/self/root/dev/stdout ]",
+    ] {
+        let script = format!(
+            "one=1 out=stdout me=self fd=fd/1; f() {{ {test} && echo pipe; }}; [ \"$(f)\" = pipe ]"
+        );
+        let Some(made) = processes(home.path(), &script) else {
+            return;
+        };
+        assert_eq!(made.len(), 1, "{test}: {made:#?}");
+    }
+}
+
+#[test]
+fn a_function_that_looks_at_other_files_is_called_without_a_copy_of_the_shell() {
+    let home = home();
+    for test in [
+        "[ \"$1\" = /dev/tty ] && [[ $1 == /dev/* ]]",
+        "[ -e /dev/null ]",
+        "[[ -c /dev/tty && -c '/dev/zero' ]]",
+        "[ -d /dev ]",
+        "[ -r /proc/cpuinfo ]",
+        "[ -d /proc/self ]",
+        "[ -e /proc/self/status ]",
+        "[ /dev/null -ef /dev/./null ]",
+        "[ -z \"$2\" ] || [ -e \"$2/dev/project\" ] || [ -e \"$2/stdout\" ] || true",
+    ] {
+        let script = format!("f() {{ {test} && echo x; }}; [ \"$(f /dev/tty /no)\" = x ]");
+        let Some(made) = processes(home.path(), &script) else {
+            return;
+        };
+        assert!(made.is_empty(), "{test}: {made:#?}");
+    }
+}
