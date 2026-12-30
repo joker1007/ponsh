@@ -115,14 +115,6 @@ set -u ... BASH_EXECUTION_STRING
 set -u ... DIRSTACK
 set -u ... GROUPS
 
-# #23
-# `read` empties its variable also when the input is closed.
-read ... <&-
-
-# #23
-# {v}>&- without a number in v is no error.
-{v}>&-
-
 # #21
 # Text with control characters: `declare -p` does not quote it with $'...'.
 stdout: $( ... declare -p x

@@ -444,10 +444,15 @@ impl Shell {
                 Some(subscript) => self.element(name, subscript.as_bytes()).ok().flatten(),
                 None => self.lookup(name).map(std::borrow::Cow::into_owned),
             };
-            let fd = value
+            let Some(number) = value
                 .and_then(|value| parse_int(&value))
-                .and_then(|fd| Fd::try_from(fd).ok());
-            if let Some(fd) = fd {
+                .filter(|number| *number >= 0)
+            else {
+                self.report(format_args!("{name}: ambiguous redirect"));
+                return Ok(false);
+            };
+            // No descriptor has a number that is too large for one.
+            if let Ok(fd) = Fd::try_from(number) {
                 if !self.save(saved, fd, backup) {
                     return Ok(false);
                 }

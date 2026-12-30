@@ -287,3 +287,77 @@ a
 / ~
 0
 ## END
+
+#### read leaves the variables alone when the input cannot be read
+a=old REPLY=kept list=(x y)
+read a <&- 2>/dev/null; echo "$? $a"
+read <&- 2>/dev/null; echo "$? $REPLY"
+read -a list <&- 2>/dev/null; echo "$? ${list[*]}"
+read -t 1 a <&- 2>/dev/null; echo "$? $a"
+read -n 1 a <&- 2>/dev/null; echo "$? $a"
+read -t 0 a <&- 2>/dev/null; echo "$? $a"
+read -u 9 a 2>/dev/null; echo "$? $a"
+read a < / 2>/dev/null; echo "$? $a"
+while read a; do echo no; done <&- 2>/dev/null; echo "$a"
+exec 7<&-; read -u 7 a 2>/dev/null; echo "$? $a"
+read a < /dev/null; echo "$? [$a]"
+## STDOUT:
+1 old
+1 kept
+1 x y
+1 old
+1 old
+1 old
+1 old
+1 old
+old
+1 old
+1 []
+## END
+
+#### mapfile -u refuses a descriptor that is not open
+list=(x y)
+mapfile -u 9 list 2>/dev/null; echo "$? ${list[*]}"
+mapfile -u 9999999999 list 2>/dev/null; echo "$? ${list[*]}"
+mapfile -t -u 8 list 8<<< new; echo "$? ${list[*]}"
+## STDOUT:
+1 x y
+1 x y
+0 new
+## END
+
+#### closing the descriptor in a variable needs a number in it
+for v in '' abc -1 3x - 0x5 999999999999999999999999; do
+  echo no {v}>&-; echo "[$v] $?"
+done 2>/dev/null
+unset v
+echo no {v}>&- 2>/dev/null; echo $?
+echo no {v}<&- 2>/dev/null; echo $?
+{ echo no; } {v}>&- 2>/dev/null; echo $?
+/bin/echo no {v}>&- 2>/dev/null; echo $?
+exec {v}>&- 2>/dev/null; echo $?
+v=99; echo a {v}>&-; echo $?
+v=99999999999; echo a {v}>&-; echo $?
+list=(1 x); echo no {list[1]}>&- 2>/dev/null; echo $?
+exec {v}> out; echo a >&$v; exec {v}>&-; [ -e /dev/fd/$v ]; echo $?; cat out
+## STDOUT:
+[] 1
+[abc] 1
+[-1] 1
+[3x] 1
+[-] 1
+[0x5] 1
+[999999999999999999999999] 1
+1
+1
+1
+1
+1
+a
+0
+a
+0
+1
+1
+a
+## END
