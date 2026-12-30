@@ -39,6 +39,17 @@ pub(crate) enum Flow {
     TooDeep,
 }
 
+/// The status that a trap being run found, which is what `exit` without a status gives there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrapStatus {
+    /// No trap runs, or it is `DEBUG`: `exit` gives the status of the last command.
+    None,
+    /// The shell goes on after the trap.
+    Passing(i32),
+    /// The trap is `EXIT`: the status is also what an expansion that fails leaves.
+    Ending(i32),
+}
+
 /// What a simple command turned out to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ran {
@@ -271,6 +282,8 @@ pub struct Shell {
     pub(crate) name: Bytes,
     /// `$?`.
     pub(crate) status: i32,
+    /// What the trap being run found.
+    pub(crate) trap_status: TrapStatus,
     /// Whether the commands that run were given input of their own, by a redirection or a
     /// pipe, that those in the background may read.
     pub(crate) input_given: bool,
@@ -428,6 +441,7 @@ impl Shell {
             status_before_return: 0,
             name,
             status: 0,
+            trap_status: TrapStatus::None,
             input_given: false,
             last_background: None,
             pid,
@@ -1040,7 +1054,9 @@ impl Shell {
     /// The status the shell exits with when an expansion fails for want of a value. As in
     /// bash, it differs for a command string.
     pub(crate) fn unbound_status(&self) -> i32 {
-        if self.command_string && !self.subshell && !self.interactive {
+        if let TrapStatus::Ending(status) = self.trap_status {
+            status
+        } else if self.command_string && !self.subshell && !self.interactive {
             127
         } else {
             1
