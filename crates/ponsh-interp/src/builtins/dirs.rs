@@ -7,11 +7,14 @@ use crate::shell::{Exec, Shell};
 use crate::util::{Bytes, describe, lossy, os_str};
 
 /// Joins `path` to the directory `base` and resolves `.` and `..` by the names alone, the
-/// way a logical `cd` does.
+/// way a logical `cd` does. Two slashes at the start, and no more than two, stay two: POSIX
+/// leaves it to the system what they mean.
 fn logical_path(base: &[u8], path: &[u8]) -> Bytes {
     let mut components: Vec<&[u8]> = Vec::new();
     let absolute = path.starts_with(b"/");
     let parts = if absolute { None } else { Some(base) };
+    let start = parts.unwrap_or(path);
+    let doubled = start.starts_with(b"//") && start.get(2) != Some(&b'/');
     for component in parts
         .into_iter()
         .chain([path])
@@ -26,14 +29,33 @@ fn logical_path(base: &[u8], path: &[u8]) -> Bytes {
         }
     }
     let mut joined = Bytes::new();
+    if doubled {
+        joined.push(b'/');
+    }
+    if components.is_empty() {
+        joined.push(b'/');
+    }
     for component in components {
         joined.push(b'/');
         joined.extend_from_slice(component);
     }
-    if joined.is_empty() {
-        joined.push(b'/');
-    }
     joined
+}
+
+/// The current directory without symbolic links, where `logical` is what it is called. Two
+/// slashes at the start of that stay if no link was in it.
+fn physical_dir(logical: Bytes) -> Bytes {
+    match std::env::current_dir() {
+        Ok(path) => {
+            let path = path.into_os_string().into_vec();
+            if logical.strip_prefix(b"/") == Some(path.as_slice()) {
+                logical
+            } else {
+                path
+            }
+        }
+        Err(_) => logical,
+    }
 }
 
 fn current_dir(shell: &Shell) -> Bytes {
@@ -44,25 +66,54 @@ fn current_dir(shell: &Shell) -> Bytes {
     }
 }
 
-/// Changes to `target` and updates `PWD` and `OLDPWD`. Reports an error and returns false
-/// if the directory cannot be entered.
-fn change_dir(shell: &mut Shell, target: &[u8], physical: bool) -> bool {
+/// Changes to `target`, or if it cannot be entered to the value of the variable of that name
+/// where `shopt -s cdable_vars` allows it. Reports an error and returns `None` if there is no
+/// directory to enter.
+fn change_dir(shell: &mut Shell, target: &[u8], physical: bool) -> Option<Entered> {
+    let error = match enter(shell, target, physical) {
+        Ok(()) => return Some(Entered::Named),
+        Err(error) => error,
+    };
+    if let Some(value) = cdable_value(shell, target)
+        && enter(shell, &value, physical).is_ok()
+    {
+        return Some(Entered::Variable(value));
+    }
+    shell.report(format_args!("cd: {}: {}", lossy(target), describe(&error)));
+    None
+}
+
+/// Which directory [`change_dir`] changed to.
+enum Entered {
+    /// The one it was given.
+    Named,
+    /// The value of a variable, which is shown.
+    Variable(Bytes),
+}
+
+/// The value of the variable `name`, if `cd` may take it for a directory.
+fn cdable_value(shell: &mut Shell, name: &[u8]) -> Option<Bytes> {
+    if !shell.shopt("cdable_vars") {
+        return None;
+    }
+    let value = shell.lookup(std::str::from_utf8(name).ok()?)?;
+    (!value.is_empty()).then(|| value.into_owned())
+}
+
+/// Changes to `target` and updates `PWD` and `OLDPWD`.
+fn enter(shell: &mut Shell, target: &[u8], physical: bool) -> std::io::Result<()> {
     let old = current_dir(shell);
     let logical = logical_path(&old, target);
-    let entered = if physical {
-        std::env::set_current_dir(os_str(target))
+    if physical {
+        std::env::set_current_dir(os_str(target))?;
     } else {
         // The logical path can be wrong where a symbolic link was followed; the path as
         // given is the fallback.
         std::env::set_current_dir(os_str(&logical))
-            .or_else(|_| std::env::set_current_dir(os_str(target)))
-    };
-    if let Err(error) = entered {
-        shell.report(format_args!("cd: {}: {}", lossy(target), describe(&error)));
-        return false;
+            .or_else(|_| std::env::set_current_dir(os_str(target)))?;
     }
     let new = if physical {
-        std::env::current_dir().map_or(logical, |path| path.into_os_string().into_vec())
+        physical_dir(logical)
     } else {
         logical
     };
@@ -70,7 +121,7 @@ fn change_dir(shell: &mut Shell, target: &[u8], physical: bool) -> bool {
     // Like bash, so that a program can go back to where the shell was.
     shell.vars.set_exported("OLDPWD", true);
     shell.set("PWD", new);
-    true
+    Ok(())
 }
 
 /// Runs a builtin that changes the working directory, and then the functions that want to
@@ -91,7 +142,7 @@ pub(super) fn tracked(shell: &mut Shell, args: &[Bytes], builtin: super::Builtin
 pub(super) fn cd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let before = current_dir(shell);
     let status = match stack_entry(shell, args) {
-        Some(Ok(target)) => i32::from(!change_dir(shell, &target, false)),
+        Some(Ok(target)) => i32::from(change_dir(shell, &target, false).is_none()),
         Some(Err(status)) => return Ok(status),
         None => cd_plain(shell, args)?,
     };
@@ -146,18 +197,23 @@ fn stack_entry(shell: &mut Shell, args: &[Bytes]) -> Option<Result<Bytes, i32>> 
 
 fn cd_plain(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut operands = &args[1..];
-    let mut physical = false;
+    let (mut physical, mut checked) = (false, false);
     while let Some((first, rest)) = operands.split_first() {
-        match first.as_slice() {
-            b"-P" => physical = true,
-            b"-L" => physical = false,
-            b"--" => {
-                operands = rest;
-                break;
-            }
-            _ => break,
-        }
+        let Some(options) = first.strip_prefix(b"-").filter(|text| !text.is_empty()) else {
+            break;
+        };
         operands = rest;
+        if options == b"-" {
+            break;
+        }
+        for option in options {
+            match option {
+                b'P' => physical = true,
+                b'L' => physical = false,
+                b'e' => checked = true,
+                _ => return usage(shell, args, "usage: cd [-L | -P [-e]] [dir]"),
+            }
+        }
     }
     let mut announce = false;
     let target = match operands {
@@ -185,8 +241,7 @@ fn cd_plain(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         }
         [target] => target.clone(),
         _ => {
-            shell.report(format_args!("cd: too many arguments"));
-            return Ok(1);
+            return usage(shell, args, "too many arguments");
         }
     };
     // A relative name is also looked for in the directories of CDPATH.
@@ -198,10 +253,12 @@ fn cd_plain(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             .filter(|directory| !directory.is_empty())
         {
             let mut candidate = directory.to_vec();
-            candidate.push(b'/');
+            if !candidate.ends_with(b"/") {
+                candidate.push(b'/');
+            }
             candidate.extend_from_slice(&target);
             if std::fs::metadata(os_str(&candidate)).is_ok_and(|file| file.is_dir()) {
-                if !change_dir(shell, &candidate, physical) {
+                if change_dir(shell, &candidate, physical).is_none() {
                     return Ok(1);
                 }
                 let mut line = current_dir(shell);
@@ -210,24 +267,24 @@ fn cd_plain(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             }
         }
     }
-    if !change_dir(shell, &target, physical) {
+    let Some(entered) = change_dir(shell, &target, physical) else {
         return Ok(1);
-    }
-    if announce {
-        let mut line = current_dir(shell);
-        line.push(b'\n');
-        return Ok(print(shell, &line));
-    }
-    Ok(0)
+    };
+    // Where the shell is now may have no name, which only `-e` asks about.
+    let unnamed = checked && physical && std::env::current_dir().is_err();
+    let mut line = match entered {
+        Entered::Variable(value) => value,
+        Entered::Named if announce => current_dir(shell),
+        Entered::Named => return Ok(i32::from(unnamed)),
+    };
+    line.push(b'\n');
+    Ok(print(shell, &line).max(i32::from(unnamed)))
 }
 
 pub(super) fn pwd(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let physical = args[1..].iter().any(|arg| arg == b"-P");
     let mut line = if physical {
-        std::env::current_dir().map_or_else(
-            |_| current_dir(shell),
-            |path| path.into_os_string().into_vec(),
-        )
+        physical_dir(current_dir(shell))
     } else {
         current_dir(shell)
     };
@@ -348,8 +405,13 @@ fn enter_listed(shell: &mut Shell, builtin: &str, mut list: Vec<Bytes>) -> bool 
             ));
             return false;
         }
-        if !change_dir(shell, &first, false) {
-            return false;
+        match change_dir(shell, &first, false) {
+            None => return false,
+            Some(Entered::Named) => {}
+            Some(Entered::Variable(mut value)) => {
+                value.push(b'\n');
+                print(shell, &value);
+            }
         }
     }
     list.reverse();

@@ -282,7 +282,7 @@ further out.
 .SS \f[B]cd\f[R]
 .IP
 .EX
-cd [\-L | \-P] [dir]
+cd [\-L | \-P [\-e]] [dir]
 .EE
 .PP
 Changes the working directory, to \f[B]HOME\f[R] without an argument and
@@ -290,6 +290,8 @@ to the one before with \f[B]\-\f[R] as the argument.
 A relative name is also looked for in \f[B]CDPATH\f[R].
 \f[B]\-P\f[R] follows symbolic links and \f[B]\-L\f[R], the default,
 keeps their names.
+With \f[B]\-e\f[R] the status of \f[B]cd \-P\f[R] is 1 if the new
+directory has no name any more.
 With a directory stack, \f[B]cd \-N\f[R] and \f[B]cd +N\f[R] go to an
 entry of it: \f[B]+\f[R] counts from the newest entry, as
 \f[B]dirs \-v\f[R] numbers them, and \f[B]\-\f[R] from the oldest, or

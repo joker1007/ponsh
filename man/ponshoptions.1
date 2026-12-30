@@ -216,6 +216,10 @@ it.
 It works in an interactive shell.
 Off by default.
 .IP \(bu 2
+\f[B]cdable_vars\f[R]: Where \f[B]cd\f[R] finds no directory, its
+argument may be the name of a variable with the directory in it, which
+is then shown.
+.IP \(bu 2
 \f[B]dotglob\f[R]: Patterns match names that start with a dot.
 .IP \(bu 2
 \f[B]execfail\f[R]: An \f[B]exec\f[R] that fails does not end the shell.
@@ -248,17 +252,16 @@ These options of bash are taken and listed, so that scripts go on, but
 change nothing, whether they are on or off:
 .IP \(bu 2
 \f[B]array_expand_once\f[R], \f[B]assoc_expand_once\f[R],
-\f[B]bash_source_fullpath\f[R], \f[B]cdable_vars\f[R],
-\f[B]cdspell\f[R], \f[B]checkhash\f[R], \f[B]checkjobs\f[R],
-\f[B]checkwinsize\f[R], \f[B]cmdhist\f[R], \f[B]compat31\f[R],
-\f[B]compat32\f[R], \f[B]compat40\f[R], \f[B]compat41\f[R],
-\f[B]compat42\f[R], \f[B]compat43\f[R], \f[B]compat44\f[R],
-\f[B]complete_fullquote\f[R], \f[B]direxpand\f[R], \f[B]dirspell\f[R],
-\f[B]extdebug\f[R], \f[B]extquote\f[R], \f[B]force_fignore\f[R],
-\f[B]globasciiranges\f[R], \f[B]globskipdots\f[R], \f[B]gnu_errfmt\f[R],
-\f[B]histappend\f[R], \f[B]histreedit\f[R], \f[B]histverify\f[R],
-\f[B]hostcomplete\f[R], \f[B]huponexit\f[R],
-\f[B]interactive_comments\f[R], \f[B]lithist\f[R],
+\f[B]bash_source_fullpath\f[R], \f[B]cdspell\f[R], \f[B]checkhash\f[R],
+\f[B]checkjobs\f[R], \f[B]checkwinsize\f[R], \f[B]cmdhist\f[R],
+\f[B]compat31\f[R], \f[B]compat32\f[R], \f[B]compat40\f[R],
+\f[B]compat41\f[R], \f[B]compat42\f[R], \f[B]compat43\f[R],
+\f[B]compat44\f[R], \f[B]complete_fullquote\f[R], \f[B]direxpand\f[R],
+\f[B]dirspell\f[R], \f[B]extdebug\f[R], \f[B]extquote\f[R],
+\f[B]force_fignore\f[R], \f[B]globasciiranges\f[R],
+\f[B]globskipdots\f[R], \f[B]gnu_errfmt\f[R], \f[B]histappend\f[R],
+\f[B]histreedit\f[R], \f[B]histverify\f[R], \f[B]hostcomplete\f[R],
+\f[B]huponexit\f[R], \f[B]interactive_comments\f[R], \f[B]lithist\f[R],
 \f[B]localvar_inherit\f[R], \f[B]localvar_unset\f[R],
 \f[B]login_shell\f[R], \f[B]mailwarn\f[R],
 \f[B]no_empty_cmd_completion\f[R], \f[B]noexpand_translation\f[R],

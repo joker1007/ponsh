@@ -183,3 +183,107 @@ export a=$x b="$x"
 <a=1 2><b=1 2><c=*><d+=1 2><e[1]=1 2><1><2><f>
 <a=1><2><b=1 2>
 ## END
+
+#### cd keeps two slashes at the start of a path
+for dir in // /// //usr ///usr //../usr //./usr/ //usr//bin/..; do
+  cd "$dir"; echo "$dir: $PWD $(pwd) $(pwd -P)"
+done
+cd //usr; cd ..; echo "$PWD"
+cd //usr; cd bin/..; echo "$PWD"
+cd /usr; cd ..; echo "$PWD"
+## STDOUT:
+//: // // //
+///: / / /
+//usr: //usr //usr //usr
+///usr: /usr /usr /usr
+//../usr: //usr //usr //usr
+//./usr/: //usr //usr //usr
+//usr//bin/..: //usr //usr //usr
+//
+//usr
+/
+## END
+
+#### cd -P and pwd -P keep two slashes unless a link was followed
+ln -s /usr link
+here=$(pwd -P)
+cd -P //; echo "$PWD"
+cd -P //usr; echo "$PWD"
+cd -P ..; echo "$PWD"
+cd //usr; cd -P /tmp; echo "$PWD"
+cd "/$here/link"; pwd -P
+cd -P "/$here/link"; echo "$PWD"
+CDPATH=//; cd usr; echo "$PWD"
+cd -; echo "$OLDPWD"
+## STDOUT:
+//
+//usr
+//
+/tmp
+/usr
+/usr
+//usr
+//usr
+/usr
+//usr
+## END
+
+#### cd takes its options together, and refuses others
+mkdir a; ln -s a l; top=$PWD
+cd -Pe l; echo "$? ${PWD##*/}"; cd "$top"
+cd -LP l; echo "$? ${PWD##*/}"; cd "$top"
+cd -PL l; echo "$? ${PWD##*/}"; cd "$top"
+cd -e -- l; echo "$? ${PWD##*/}"; cd "$top"
+cd -x 2>/dev/null; echo $?
+cd -Px l 2>/dev/null; echo $?
+cd a l 2>/dev/null; echo $?
+cd - l 2>/dev/null; echo $?
+[ "$PWD" = "$top" ]; echo $?
+mkdir gone; cd gone; rmdir ../gone
+cd -Pe . 2>/dev/null; echo $?
+cd -P . 2>/dev/null; echo $?
+cd -Pe /; echo "$? $PWD"
+## STDOUT:
+0 a
+0 a
+0 l
+0 l
+2
+2
+2
+2
+0
+1
+0
+0 /
+## END
+
+#### cdable_vars lets cd and pushd take the name of a variable
+mkdir -p a/b both; top=$PWD; both=/
+name=a/b list=(a no) up=.. wrong=none
+cd name 2>/dev/null; echo "off $?"
+shopt -s cdable_vars
+cd name; echo "$? ${PWD#"$top"}"
+cd up; echo "$? ${PWD#"$top"}"
+cd "$top"; cd list; echo "$? ${PWD#"$top"}"
+cd "$top"; cd both; echo "$? ${PWD#"$top"}"
+cd "$top"; cd wrong 2>/dev/null; echo "$?"
+cd unset 2>/dev/null; echo "$?"
+cd -- -x 2>/dev/null; echo "$?"
+name=/; pushd name; echo "$?"
+## STDOUT:
+off 1
+a/b
+0 /a/b
+..
+0 /a
+a
+0 /a
+0 /both
+1
+1
+1
+/
+/ ~
+0
+## END

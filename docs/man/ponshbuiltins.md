@@ -272,12 +272,13 @@ the name of the function too, *n* calls further out.
 ## `cd`
 
 ```
-cd [-L | -P] [dir]
+cd [-L | -P [-e]] [dir]
 ```
 
 Changes the working directory, to `HOME` without an argument and to the one before with
 `-` as the argument. A relative name is also looked for in `CDPATH`. `-P` follows
-symbolic links and `-L`, the default, keeps their names. With a directory stack, `cd -N`
+symbolic links and `-L`, the default, keeps their names. With `-e` the status of `cd -P`
+is 1 if the new directory has no name any more. With a directory stack, `cd -N`
 and `cd +N` go to an entry of it: `+` counts from the newest entry, as `dirs -v` numbers
 them, and `-` from the oldest, or the other way around with `setopt pushdminus`.
 
