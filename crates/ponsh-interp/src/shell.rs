@@ -33,6 +33,9 @@ pub(crate) enum Flow {
     Exit,
     /// An error that abandons the command line being run; the shell goes on with the next.
     Abort,
+    /// An assignment that cannot be made, under `set -e`. It abandons the command line as
+    /// `Abort` does, and then the shell ends.
+    Refused,
     /// The interrupt key, which abandons all of the text that the shell was given, whatever
     /// it was running.
     Interrupt,
@@ -733,7 +736,11 @@ impl Shell {
             self.report(format_args!("{error}"));
             return Err(self.end_for_unset());
         }
-        self.fail(format_args!("{error}"))
+        let flow = self.fail(format_args!("{error}"));
+        if error.is_refused() && self.options.errexit && !self.interactive {
+            return Err(Flow::Refused);
+        }
+        flow
     }
 
     /// The field separators in effect.
@@ -1022,7 +1029,7 @@ impl Shell {
         // A negative index counts back from one past the last element.
         match top.and_then(|top| top.checked_add(index + 1)) {
             Some(index) if index >= 0 => Ok(Key::Index(index)),
-            _ => Err(ArithError::new(format!(
+            _ => Err(ArithError::refused(format!(
                 "{name}[{}]: bad array subscript",
                 lossy(subscript)
             ))),
@@ -1095,7 +1102,7 @@ impl Shell {
         let name = self.resolve(name).into_owned();
         match self.vars.get(&name) {
             Some(var) if var.readonly => {
-                return Err(ArithError::new(format!("{name}: readonly variable")));
+                return Err(ArithError::refused(format!("{name}: readonly variable")));
             }
             Some(_) => {}
             None => {

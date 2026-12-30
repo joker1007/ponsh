@@ -256,3 +256,50 @@ echo $? $x
 1 1
 1 1
 ## END
+
+#### under set -e, an assignment that cannot be made ends the script
+set -e
+trap 'echo end' EXIT
+readonly x=1
+if x=2; then echo no; fi || echo no
+echo not reached
+## status: 1
+## stdout: end
+
+#### so do other kinds of it, and one in front of a command
+for script in 'a[-1]=y' 'a[1]=(x)' 'a=([-1]=x)' 'r=(1)' 'r=1 true' 'f() { r=1; }; f || :' 'declare r=(1)'; do
+  printf '%s\n' 'set -e; readonly r' "$script" 'echo not reached' > script
+  "$BASH" script 2> /dev/null; echo $?
+done
+## STDOUT:
+1
+1
+1
+1
+1
+1
+1
+## END
+
+#### eval and a file that is read go on where their status is tested
+printf 'x=2\necho after\n' > file
+for script in '. ./file || echo no' '. ./file' 'eval "x=2" || echo tested' 'eval "x=2"'; do
+  printf '%s\n' 'set -e; readonly x=1' "$script" 'echo on' > script
+  "$BASH" script 2> /dev/null; echo $?
+done
+## STDOUT:
+after
+on
+0
+1
+tested
+on
+0
+1
+## END
+
+#### an error in an expression does not end the script under set -e
+set -e
+x=$((1 / 0)); echo not reached
+echo on
+## stdout: on

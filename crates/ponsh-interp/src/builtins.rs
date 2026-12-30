@@ -2699,7 +2699,8 @@ fn declare_variable(
     let altered = !matches!(command, b"export" | b"readonly") && (alters(set) || alters(clear));
     if var.readonly && (operand.value.is_some() || clear.readonly || altered) {
         if matches!(operand.value, Some(Rhs::Array(_))) {
-            return shell.fail(format_args!("{name}: readonly variable"));
+            let error = ArithError::refused(format!("{name}: readonly variable"));
+            return shell.fail_for(&error);
         }
         shell.report(format_args!(
             "{}: {name}: readonly variable",

@@ -209,6 +209,11 @@ impl Shell {
                         Err(Flow::Abort | Flow::AbortAll) if extent == Extent::TopLevel => {}
                         // The rest is still searched for errors, but the caller stops.
                         Err(Flow::Abort) if self.options.noexec => result = Err(Flow::Abort),
+                        // Where the status is tested, that of the text is, and not this one.
+                        Err(Flow::Refused)
+                            if extent == Extent::Nested
+                                && !self.subshell
+                                && self.no_errexit > 0 => {}
                         // An error ends a subshell, and otherwise the line of the text.
                         Err(Flow::Abort) if extent == Extent::Nested && !self.subshell => {}
                         Err(flow) => {
@@ -1494,6 +1499,10 @@ impl Shell {
                 }
                 // The command runs without it.
                 Err(error) => {
+                    if error.is_refused() && self.options.errexit && !self.interactive {
+                        self.pop_temporary(hidden);
+                        return self.fail_for(&error);
+                    }
                     self.report(format_args!("{error}"));
                     if self.vars.get(&name).is_some_and(|var| var.readonly) {
                         // It is as it was, so there is nothing to put back.
@@ -2610,10 +2619,10 @@ impl Shell {
     ) -> Result<(), ArithError> {
         let name = self.resolve(name).into_owned();
         if self.vars.get(&name).is_some_and(|var| var.readonly) {
-            return Err(ArithError::new(format!("{name}: readonly variable")));
+            return Err(ArithError::refused(format!("{name}: readonly variable")));
         }
         if let Some(subscript) = subscript {
-            return Err(ArithError::new(format!(
+            return Err(ArithError::refused(format!(
                 "{name}[{}]: cannot assign list to array member",
                 lossy(subscript)
             )));
@@ -2657,7 +2666,7 @@ impl Shell {
                 }
                 elements.extend(pairs);
             }
-            return wrong.map_or(Ok(()), |wrong| Err(ArithError::new(wrong)));
+            return wrong.map_or(Ok(()), |wrong| Err(ArithError::refused(wrong)));
         }
         let mut indexed = Vec::with_capacity(items.len());
         for (key, value) in items {
@@ -2691,7 +2700,7 @@ impl Shell {
                 index = index.saturating_add(end);
             }
             if index < 0 {
-                wrong = Err(ArithError::new(format!(
+                wrong = Err(ArithError::refused(format!(
                     "[{}]={}: bad array subscript",
                     lossy(&text.unwrap_or_default()),
                     lossy(&value)
