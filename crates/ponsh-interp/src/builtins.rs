@@ -10,7 +10,7 @@ use crate::exec::{Assign, Extent, Rhs};
 use crate::interactive::CommandSearch;
 use crate::shell::{Exec, Flow, Shell};
 use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int};
-use crate::vars::{Value, Var};
+use crate::vars::{Hidden, Value, Var};
 use std::fmt::Write as _;
 
 mod complete;
@@ -307,6 +307,38 @@ pub(crate) fn is_declaration(name: &[u8]) -> bool {
         name,
         b"declare" | b"typeset" | b"local" | b"export" | b"readonly"
     )
+}
+
+/// How many words come before the name of a declaration builtin in `args`: `command` and
+/// `builtin` with their options, or none. `None` if `args` is another command.
+pub(crate) fn words_before_declaration(shell: &Shell, args: &[Bytes]) -> Option<usize> {
+    let mut before = 0;
+    loop {
+        let name = args.get(before)?.as_slice();
+        if is_declaration(name) {
+            return Some(before);
+        }
+        let is_command = name == b"command";
+        if !is_command && name != b"builtin" || enabled(shell, name).is_none() {
+            return None;
+        }
+        before += 1;
+        while is_command && args.get(before).is_some_and(|arg| arg == b"-p") {
+            before += 1;
+        }
+        if args.get(before).is_some_and(|arg| arg == b"--") {
+            before += 1;
+        }
+    }
+}
+
+/// Takes the variable `name` out of `hidden`, so that what is in its place stays. Returns its
+/// name and what was hidden first, or `None` if there is nothing of that name.
+fn take_hidden(hidden: &mut Hidden, name: &str) -> Option<(String, Option<Var>)> {
+    let first = hidden.iter().position(|(hidden, _)| hidden == name)?;
+    let taken = hidden.remove(first);
+    hidden.retain(|(hidden, _)| hidden != name);
+    Some(taken)
 }
 
 /// Returns whether `name` is a reserved word.
@@ -1594,7 +1626,7 @@ fn builtin(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         return Ok(0);
     };
     if is_declaration(name) {
-        return declare(shell, words, Vec::new());
+        return declare(shell, words, Vec::new(), &mut Hidden::new());
     }
     if let Some(builtin) = find(name) {
         builtin(shell, words)
@@ -2246,7 +2278,9 @@ fn word_operand(word: &[u8]) -> Operand<'static> {
 /// The builtins `declare`, `typeset`, `local`, `export` and `readonly`.
 ///
 /// `assigned` holds the arguments the parser recognized as assignments, each with its index
-/// in `args`.
+/// in `args`. `hidden` holds what the assignments in front of the command hide; the caller puts
+/// back what is left in it. As in bash, such an assignment stays if the builtin exports the
+/// variable, makes it readonly or makes it local.
 #[expect(
     clippy::too_many_lines,
     reason = "the options and the steps of a declaration, in order"
@@ -2255,6 +2289,7 @@ pub(crate) fn declare(
     shell: &mut Shell,
     args: &[Bytes],
     assigned: Vec<(usize, Assign)>,
+    hidden: &mut Hidden,
 ) -> Exec<i32> {
     let command = args[0].as_slice();
     let mut set = Attributes::default();
@@ -2341,6 +2376,10 @@ pub(crate) fn declare(
         };
         return Ok(declare_functions(shell, command, &written, listing, export));
     }
+    if operands.is_empty() || set.global {
+        // Neither a listing nor `-g` is about what is there for this command only.
+        shell.pop_temporary(std::mem::take(hidden));
+    }
     if operands.is_empty() || set.print {
         let mut lines: Vec<Bytes> = Vec::new();
         let mut status = 0;
@@ -2398,7 +2437,22 @@ pub(crate) fn declare(
             continue;
         }
         if local {
-            shell.vars.make_local(name, false);
+            match take_hidden(hidden, name) {
+                Some((name, outer)) => shell.vars.adopt_local(name, outer),
+                None => shell.vars.make_local(name, false),
+            }
+        } else if (set.exported || set.readonly) && !unexport && take_hidden(hidden, name).is_some()
+        {
+            if operand.value.is_none() && operand.subscript.is_none() {
+                // It is assigned again below: the attributes may ask for another form.
+                let value = shell.vars.get(name).and_then(Var::scalar);
+                operand.value = value.map(|value| Rhs::Scalar(value.to_vec()));
+            } else if matches!(command, b"export" | b"readonly")
+                && matches!(operand.value, Some(Rhs::Scalar(_)))
+            {
+                // Only `declare` appends to it.
+                operand.append = false;
+            }
         }
         // What `-g` declares is not the variable of a function that has the same name.
         let swapped = set.global && !local && shell.vars.swap_global(name);
@@ -2512,7 +2566,7 @@ impl Shell {
     /// program.
     pub(crate) fn run_argv(&mut self, args: &[Bytes]) -> Exec {
         if is_declaration(&args[0]) {
-            self.status = declare(self, args, Vec::new())?;
+            self.status = declare(self, args, Vec::new(), &mut Hidden::new())?;
             return Ok(());
         }
         if let Some(builtin) = enabled(self, &args[0]) {

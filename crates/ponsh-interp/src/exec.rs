@@ -25,7 +25,7 @@ use crate::jobs::{Ground, Launch, wait_for};
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Chunk, Exec, Flow, Function, Position, Ran, Shell};
 use crate::util::{Bytes, c_string, describe, lossy, parse_int};
-use crate::vars::{Value, Var};
+use crate::vars::{Hidden, Value};
 
 /// How deep function calls may nest. The interpreter recurses for each call, so this bounds
 /// its stack use.
@@ -1104,11 +1104,7 @@ impl Shell {
 
     /// Performs the assignments before a command name for the duration of the command, and
     /// returns what to put back afterwards.
-    fn push_temporary(
-        &mut self,
-        chunk: &Chunk,
-        assignments: &[Assignment],
-    ) -> Exec<Vec<(String, Option<Var>)>> {
+    fn push_temporary(&mut self, chunk: &Chunk, assignments: &[Assignment]) -> Exec<Hidden> {
         let mut hidden = Vec::with_capacity(assignments.len());
         for assignment in assignments {
             let assign = match self.eval_assignment(chunk, assignment) {
@@ -1119,18 +1115,27 @@ impl Shell {
                     return Err(flow);
                 }
             };
-            let name = assign.name;
-            hidden.push((name.to_owned(), self.vars.get(name).cloned()));
+            // Through a name reference, it is the variable that this stands for.
+            let name = self.resolve(assign.name).into_owned();
+            let outer = self.vars.get(&name).cloned();
             match self.apply_assign(assign) {
-                Ok(()) => self.vars.set_exported(name, true),
+                Ok(()) => self.vars.set_exported(&name, true),
                 // The command runs without it.
-                Err(message) => self.report(format_args!("{message}")),
+                Err(message) => {
+                    self.report(format_args!("{message}"));
+                    if self.vars.get(&name).is_some_and(|var| var.readonly) {
+                        // It is as it was, so there is nothing to put back.
+                        continue;
+                    }
+                }
             }
+            hidden.push((name, outer));
         }
         Ok(hidden)
     }
 
-    fn pop_temporary(&mut self, hidden: Vec<(String, Option<Var>)>) {
+    /// Puts back what `push_temporary` returned.
+    pub(crate) fn pop_temporary(&mut self, hidden: Hidden) {
         for (name, var) in hidden.into_iter().rev() {
             match var {
                 Some(var) => {
@@ -1328,16 +1333,21 @@ impl Shell {
             self.pop_temporary(hidden);
             return result;
         }
-        if builtins::is_declaration(&args[0]) {
+        if let Some(before) = builtins::words_before_declaration(self, &args) {
+            if before > 0 {
+                // Behind `command` or `builtin`, an assignment is a word as any other.
+                declared.clear();
+            }
+            let mut hidden = self.push_temporary(chunk, &simple.assignments)?;
             let mut saved = Vec::new();
             let result = match self.redirect(chunk, &command.redirects, Some(&mut saved)) {
-                Ok(true) => {
-                    builtins::declare(self, &args, declared).map(|status| self.status = status)
-                }
+                Ok(true) => builtins::declare(self, &args[before..], declared, &mut hidden)
+                    .map(|status| self.status = status),
                 Ok(false) => Ok(()),
                 Err(flow) => Err(flow),
             };
             self.restore(saved);
+            self.pop_temporary(hidden);
             return result;
         }
         if let Some(builtin) = builtins::enabled(self, &args[0]) {
