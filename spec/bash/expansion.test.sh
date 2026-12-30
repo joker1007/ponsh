@@ -360,3 +360,56 @@ if echo ${!x}; then :; fi
 echo no
 ## status: 1
 ## stdout:
+
+#### under set -e, a tested eval gives up only the line of a failed indirect expansion
+set -e
+eval 'echo ${!nope}' || echo no
+eval 'echo ${!nope} || echo inner' || echo no
+eval 'x=1a; echo ${!x}' || echo no
+command eval 'echo ${!nope}' || echo no
+if eval 'echo ${!nope}'; then echo yes; else echo no; fi
+! eval 'echo ${!nope}'
+while eval 'echo ${!nope}'; do echo body; done
+eval 'echo ${!nope}' && echo and
+eval 'echo a
+echo ${!nope}; echo same line
+echo b' || echo no
+eval "eval 'echo \${!nope}'; echo c" || echo no
+printf '%s\n' 'echo ${!nope}' 'echo second' > lines
+. ./lines || echo no
+f() { eval 'echo ${!nope}' || echo no; eval 'echo ${!nope}'; echo in; }
+f || echo no
+g() { echo ${!nope}; echo not here; }
+eval g || echo no
+echo next
+## STDOUT:
+no
+no
+no
+no
+no
+a
+b
+c
+second
+no
+in
+no
+next
+## END
+
+#### under set -e, an eval that is not tested ends the shell with the indirect expansion
+set -e
+printf '%s\n' 'set -e' "eval 'echo \${!nope} || echo inner'" 'echo no' > one
+printf '%s\n' 'set -e' "eval 'echo ok' || :" 'echo ${!nope} || echo no' 'echo no' > two
+printf '%s\n' 'echo ${!nope}' 'echo no' > three
+( . ./one ) || echo one
+( . ./two ) || echo two
+. ./three
+echo no
+## status: 1
+## STDOUT:
+one
+ok
+two
+## END

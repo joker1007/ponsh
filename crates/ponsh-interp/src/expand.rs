@@ -788,11 +788,12 @@ impl Shell {
     }
 
     /// Reports that `${!name}` leads to no parameter. Unlike for other mistakes in
-    /// expansions, `set -e` then ends the shell, even where the status is tested.
+    /// expansions, `set -e` then ends the shell, even where the status is tested; only an
+    /// `eval` or `.` whose own status is tested goes on with its next line.
     fn fail_indirect<T>(&mut self, message: std::fmt::Arguments<'_>) -> Exec<T> {
         self.report(message);
         self.status = 1;
-        Err(if self.options.errexit {
+        Err(if self.options.errexit && !self.tested_text {
             Flow::Exit
         } else {
             Flow::Abort

@@ -8,7 +8,7 @@
 use ponsh_expand::arith::{self, ArithError};
 
 use crate::escape::{self, Dialect};
-use crate::exec::{Assign, Extent, Rhs};
+use crate::exec::{Assign, Rhs};
 use crate::interactive::CommandSearch;
 use crate::shell::{Exec, Flow, Shell, TrapStatus};
 use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int};
@@ -1087,7 +1087,7 @@ fn source(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         .then(|| shell.traps.remove("DEBUG"))
         .flatten();
     shell.debug_armed = shell.traps.contains_key("DEBUG");
-    let ran = shell.run_any_lines(&text, Extent::Nested, 0);
+    let ran = shell.run_builtin_lines(&text, 0);
     if let Some(command) = debug_trap {
         shell.traps.entry("DEBUG".to_owned()).or_insert(command);
     }

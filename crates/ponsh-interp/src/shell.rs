@@ -325,6 +325,8 @@ pub struct Shell {
     pub(crate) subshell_depth: u32,
     /// How many enclosing constructs test the status, which keeps `set -e` from acting.
     pub(crate) no_errexit: u32,
+    /// Whether the innermost `eval` or `.` being run was started where its status is tested.
+    pub(crate) tested_text: bool,
     /// The functions being run, innermost last.
     pub(crate) call_stack: Vec<Rc<Function>>,
     /// Whether a trap for a signal is set, so that arrived signals have to be looked for.
@@ -468,6 +470,7 @@ impl Shell {
             call_lines: Vec::new(),
             subshell_depth: 0,
             no_errexit: 0,
+            tested_text: false,
             call_stack: Vec::new(),
             traps_armed: false,
             ending_armed: false,
