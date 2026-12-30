@@ -108,3 +108,383 @@ a\ ->  a \
 "q" ->  " q "
  a 001 b c
 ## END
+
+#### the name of a variable goes on into what braces make of the word
+x1=a; x2=b; x=q
+echo $x{1,2} $x{1..2} $x{1,2}$x
+xac=Z; xbc=Y
+echo $x{a,b}c $x{,1} {a,$x}1
+for i in $x{1,2}; do echo "$i"; done
+list=($x{1,2}); echo "${#list[@]}"
+## STDOUT:
+a b a b aq bq
+Z Y q a a1 a
+a
+b
+2
+## END
+
+#### what cannot be part of a name does not go on into braces
+x1=a; x=q; set -- p
+echo ${x}{1,2} "$x"{1,2} $x"y"{1,2} $x{"1",-} $1{1,2} $x{1}
+## stdout: q1 q2 q1 q2 qy1 qy2 q1 q- p1 p2 q{1}
+
+#### braces around parts of names are left alone where they do not expand
+x1=a; x=q
+y=$x{1,2}; echo "$y" "$x{1,2}"
+[[ $x{1,2} == 'q{1,2}' ]] && echo same
+## STDOUT:
+q{1,2} q{1,2}
+same
+## END
+
+#### a name that braces complete is unset like any other
+( set -u; x=q; echo $x{1,2}; echo no ) 2> err
+grep -c 'x1: unbound variable' err
+## stdout: 1
+
+#### a negative offset into the positional parameters counts $0
+show() { for word; do [ "$word" = "$0" ] && word=zero; printf '[%s]' "$word"; done; echo; }
+set --
+show "${@: -1}" "${*: -1}"
+show ${@: -2}
+set -- a b
+show "${@: -1}"; show "${@: -2}"; show "${@: -3}"; show ${*: -3}; show "${@: -4}"
+show "${@:0}"; show "${@: -3:2}"
+## STDOUT:
+[zero][zero]
+
+[b]
+[a][b]
+[zero][a][b]
+[zero][a][b]
+
+[zero][a][b]
+[zero][a]
+## END
+
+#### a pattern that starts with a star replaces an empty value
+x=
+echo "[${x/*/-}][${x//*/-}][${x/#*/-}][${x/%*/-}]"
+echo "[${x//**/-}][${x//*/<&>}][${x//*}]"
+echo "[${x//?/-}][${x//a/-}][${x//*a/-}][${x//"*"/-}][${x//\*/-}]"
+echo "[${x///-}][${x/#/-}][${x/%/-}]"
+set -- '' a ''; echo "${@//*/-}"
+list=('' b); echo "${list[@]/*/-}"
+shopt -s extglob
+echo "[${x//*(a)/-}][${x//+(a)/-}]"
+## STDOUT:
+[-][-][-][-]
+[-][<>][]
+[][][][][]
+[][-][-]
+- - -
+- -
+[-][]
+## END
+
+#### replacing in a variable that is not set gives nothing
+unset x; list=(a)
+echo "[${x//*/-}][${x/#/-}][${x/%/-}][${1/#/-}][${list[5]/#/-}]"
+## stdout: [][][][][]
+
+#### set +B turns brace expansion off
+echo {a,b}; set +B; echo {a,b} {1..3} x{1,2}
+f() { set -B; echo {a,b}; set +B; echo {a,b}; }; f
+set -o braceexpand; echo {a,b}; set +o braceexpand; echo {a,b}
+x=q; echo $x{1,2}
+list=({a,b}); echo "${#list[@]}"
+for i in {a,b}; do echo "$i"; done
+echo $(set -B; echo {a,b}) {a,b}
+eval 'set -B; echo {a,b}'
+## STDOUT:
+a b
+{a,b} {1..3} x{1,2}
+a b
+{a,b}
+a b
+{a,b}
+q{1,2}
+1
+{a,b}
+a b {a,b}
+a b
+## END
+
+#### the state of brace expansion shows, and local - puts it back
+show() { case $- in *B*) printf 'B ';; *) printf -- '- ';; esac; [[ -o braceexpand ]] && printf on || printf off; echo " $SHELLOPTS" | grep -c braceexpand; }
+show; set +B; show; set +o | grep braceexpand; set -B
+f() { local -; set +B; echo {a,b}; }
+f; echo {a,b}
+## STDOUT:
+B on1
+- off0
+set +o braceexpand
+{a,b}
+a b
+## END
+
+#### the shell starts without brace expansion if asked
+/proc/$$/exe +B -c 'echo {a,b}'; /proc/$$/exe +o braceexpand -c 'echo {a,b}'
+## STDOUT:
+{a,b}
+{a,b}
+## END
+
+#### an indirect expansion of a variable that is not there is an error
+( echo "${!nope}"; echo no ) 2> err; echo $?
+( echo ${!nope:-d}; echo no ) 2>> err; echo $?
+( y=${!nope}; echo no ) 2>> err; echo $?
+( echo ${!nope[0]}; echo no ) 2>> err; echo $?
+( set -u; echo ${!nope}; echo no ) 2>> err; echo $?
+sed 's/^.*nope/nope/' err
+## STDOUT:
+1
+1
+1
+1
+1
+nope: invalid indirect expansion
+nope: invalid indirect expansion
+nope: invalid indirect expansion
+nope[0]: invalid indirect expansion
+nope: invalid indirect expansion
+## END
+
+#### an indirect expansion of a variable without a value is empty
+declare x; declare -i i; empty=(); list=(a); declare -A map
+f() { local l; echo "[${!l}]"; }; f
+echo "[${!x}][${!i}][${!empty}][${!list[4]}][${!map}][${!1}][${!x:-d}]"
+## STDOUT:
+[]
+[][][][][][][d]
+## END
+
+#### ~ swaps the case of characters
+x=aBc
+echo "${x~}" "${x~~}" ${x~~}
+echo "${x~[a]}" "${x~~b}" "${x~~[ab]}" "${x~~[B]}" "${x~*}" "${x~B}"
+p='[aB]'; echo "${x~~$p}" "${x~~"$p"}"
+list=(ab Cd); echo "${list[@]~}" "${list[*]~~}" "${list[1]~~}"
+set -- xY Zw; echo "${@~}" "${1~~}"
+n=x; echo "[${!n~~}][${none~~}]"
+## STDOUT:
+ABc AbC AbC
+ABc aBc ABc abc ABc aBc
+Abc aBc
+Ab cd AB cD cD
+XY zw Xy
+[AbC][]
+## END
+
+#### ~ swaps the case of characters of several bytes
+LC_ALL=C.UTF-8
+x='éÀß'; echo "${x~}" "${x~~}"
+x='ŉıİſ'; echo "${x~~}"
+## STDOUT:
+ÉÀß Éàß
+ŉIiS
+## END
+
+#### quotes quote in the replacement of a pattern, also in double quotes
+x=abc; y='&'; z='\&'; w='\\&'; v='\n'
+echo "${x/b/'q'}" "${x/b/'a"b'}" "${x/b/'}'}" "${x/b/"}"}" "${x/b/'$x'}" "${x/b/$'<\x41>'}"
+echo "${x/b/<&>}" "${x/b/'&'}" "${x/b/"&"}" "${x/b/\&}" "${x/b/\\&}" "${x/b/$'<'&$'>'}"
+echo "${x/b/$y}" "${x/b/$z}" "${x/b/$w}" "${x/b/$v}" "${x/b/"$y"}" "${x/b/"$z"}"
+echo ${x/b/$y} ${x/b/$z} ${x/b/$w} ${x/b/$v} ${x/b/"$y"} ${x/b/"$z"}
+echo "${x/b/\n}" "${x/b/\\}" "${x/b/\"}" "${x/b/ a  b }" "${x/b/$(echo 'a  b')}"
+echo "${x/b/${none:-'q'}}" "${x:+${x/b/'}'}}"
+cat <<END
+${x/b/'q'} ${x/b/$'\x41'} ${x/b/"&"}
+END
+q="a'b"; echo "${q//\'/\'\\\'\'}" "${q//\'/'"'}" "${q//"'"/"'\''"}"
+## STDOUT:
+aqc aa"bc a}c a}c a$xc a<A>c
+a<b>c a&c a&c a&c a\bc a<b>c
+abc a&c a\bc a\nc a&c a\&c
+abc a&c a\bc a\nc a&c a\&c
+anc a\c a"c a a  b c aa  bc
+aqc a}c
+aqc aAc a&c
+a'\''b a"b a'\''b
+## END
+
+#### quotes in a pattern can hold a brace, also in double quotes
+x='}a}'; list=('}b')
+echo "${x#'}'}" "${x%'}'}" "${x/'}'/<}" "${list[0]#'}'}" "${list[@]/'}'/'}}'}"
+## STDOUT:
+a} }a <a} b }}b
+## END
+
+#### dollar quotes in the word of a test inside double quotes
+x=1; unset y
+echo "${x:+$'a\tb'}" "${y:-$'a\tb'}" "${y-$'<\x41>'}" "${x:+$"a b"}"
+echo "${y:=$'a\tb'}" "$y"; unset y
+( : "${y:?$'a\tb'}" ) 2>&1 | sed 's/.*y: //'
+echo "${x:+<$'a'"$'b'"$'c'>}" "${x:+${x:+$'a\tb'}}"
+echo pre"${x:+$'a
+b'}"post
+## STDOUT:
+a	b a	b <A> a b
+a	b a	b
+a	b
+<a$'b'c> a	b
+prea
+bpost
+## END
+
+#### dollar quotes stand for themselves elsewhere inside double quotes
+x=1
+echo "$'a\tb'" "${x:+\$'b'}" "${x:+a$ }" "${x:+'$'}" "${x:+'$'a'$'}"
+echo "${x:+'q' $'\x41'}" "${x:+\' $'\x41'}" "${x:+'${x:+$'\x41'}'}"
+cat <<END
+${x:+$'\x41'} ${y:-$'\x41'} $'\x41'
+END
+## STDOUT:
+$'a\tb' $'b' a$  '$' '$'a'$'
+'q' A \' A '$'\x41''
+$'\x41' $'\x41' $'\x41'
+## END
+
+#### a failed indirect expansion ends the shell under set -e
+trap 'echo "trap $?"' EXIT
+set -e
+echo ${!nope} || echo or
+echo no
+## status: 1
+## stdout: trap 1
+
+#### a name that is none ends the shell under set -e too
+x=1a; set -e
+if echo ${!x}; then :; fi
+echo no
+## status: 1
+## stdout:
+
+#### under set -e, a tested eval gives up only the line of a failed indirect expansion
+set -e
+eval 'echo ${!nope}' || echo no
+eval 'echo ${!nope} || echo inner' || echo no
+eval 'x=1a; echo ${!x}' || echo no
+command eval 'echo ${!nope}' || echo no
+if eval 'echo ${!nope}'; then echo yes; else echo no; fi
+! eval 'echo ${!nope}'
+while eval 'echo ${!nope}'; do echo body; done
+eval 'echo ${!nope}' && echo and
+eval 'echo a
+echo ${!nope}; echo same line
+echo b' || echo no
+eval "eval 'echo \${!nope}'; echo c" || echo no
+printf '%s\n' 'echo ${!nope}' 'echo second' > lines
+. ./lines || echo no
+f() { eval 'echo ${!nope}' || echo no; eval 'echo ${!nope}'; echo in; }
+f || echo no
+g() { echo ${!nope}; echo not here; }
+eval g || echo no
+echo next
+## STDOUT:
+no
+no
+no
+no
+no
+a
+b
+c
+second
+no
+in
+no
+next
+## END
+
+#### under set -e, an eval that is not tested ends the shell with the indirect expansion
+set -e
+printf '%s\n' 'set -e' "eval 'echo \${!nope} || echo inner'" 'echo no' > one
+printf '%s\n' 'set -e' "eval 'echo ok' || :" 'echo ${!nope} || echo no' 'echo no' > two
+printf '%s\n' 'echo ${!nope}' 'echo no' > three
+( . ./one ) || echo one
+( . ./two ) || echo two
+. ./three
+echo no
+## status: 1
+## STDOUT:
+one
+ok
+two
+## END
+
+#### a here-document that cannot be expanded does not keep the script from running
+y=foo; unset e
+{
+cat <<END; echo "status $?"
+${y/foo/it's}
+END
+cat <<END; echo "status $?"
+${y#*'} z
+END
+cat <<END; echo "status $?"
+${e:-${y%'}}
+END
+cat <<END; echo "status $?"
+"${y//'}"
+END
+cat <<END; echo "status $?"
+$(echo "${y%'}")
+END
+f() {
+  cat <<END
+${y%'}
+END
+  echo "in f $?"
+}
+f
+if false; then
+  cat <<END
+${y%'}
+END
+fi
+} 2> /dev/null
+cat <<END
+${y#*'} and ${y%'} ${y/f/'g'}
+END
+echo last
+## STDOUT:
+status 1
+status 1
+status 1
+status 1
+status 1
+in f 1
+foo goo
+last
+## END
+
+#### double quotes in an expansion of a here-document leave dollar quotes alone
+x=1; unset e
+cat <<END
+${e:-"${e:-$'b'}"} ${x:+"${x:+$'b'}"}
+$(echo "${e:-$'\x41'}")
+END
+echo "${e:-"${e:-$'\x41'}"}"
+## STDOUT:
+$'b' $'b'
+A
+A
+## END
+
+#### a name that braces complete is that of the subshell in a substitution
+here=$BASHPID
+v=$(echo $BASH{PID,x}); [ "${v%% *}" = "$here" ] && echo same || echo other
+v=$(echo {$BASH,x}PID); [ "${v%% *}" = "$here" ] && echo same || echo other
+v=$(printf '%s ' $BASH{PID,x}); [ "${v%% *}" = "$here" ] && echo same || echo other
+echo $(echo $BASH_SUB{SHELL,x})
+f() { echo $BASH{PID,x}; }
+v=$(f); [ "${v%% *}" = "$here" ] && echo same || echo other
+## STDOUT:
+other
+other
+other
+1
+other
+## END

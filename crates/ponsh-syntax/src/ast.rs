@@ -489,10 +489,10 @@ pub enum ParamOp {
         /// The length expression.
         length: Option<Word>,
     },
-    /// `${name^pattern}`, `^^`, `,`, `,,`.
+    /// `${name^pattern}`, `^^`, `,`, `,,`, `~`, `~~`.
     Case {
-        /// Whether the conversion is to upper case.
-        upper: bool,
+        /// What a character becomes.
+        change: CaseChange,
         /// Whether every character is converted, not just the first.
         all: bool,
         /// The pattern a character must match to be converted.
@@ -540,4 +540,15 @@ pub enum ReplaceScope {
     Prefix,
     /// `/%`: a match at the end.
     Suffix,
+}
+
+/// How `${name^pattern}` and its like change the case of a character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseChange {
+    /// `^`: to upper case.
+    Upper,
+    /// `,`: to lower case.
+    Lower,
+    /// `~`: to the other case.
+    Toggle,
 }

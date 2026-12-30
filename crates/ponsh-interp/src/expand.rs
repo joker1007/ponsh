@@ -8,8 +8,8 @@ use ponsh_expand::brace::{self, Unit};
 use ponsh_expand::split::Ifs;
 use ponsh_pattern::{GlobOptions, MatchOptions, Pattern};
 use ponsh_syntax::ast::{
-    HereDoc, Param, ParamOp, ReplaceScope, Subscript, TestKind, TrimSide, Word, WordPart,
-    WordPartKind,
+    CaseChange, HereDoc, Param, ParamOp, ReplaceScope, Subscript, TestKind, TrimSide, Word,
+    WordPart, WordPartKind,
 };
 
 use crate::escape::{self, Dialect};
@@ -57,6 +57,19 @@ impl Val {
     }
 }
 
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// The name in `part` if it is a variable written without braces, as in `$name`.
+pub(crate) fn bare_name<'c>(chunk: &'c Chunk, part: &WordPart) -> Option<&'c str> {
+    let WordPartKind::Param(param) = &part.kind else {
+        return None;
+    };
+    let written = part.span.bytes(&chunk.source).get(1)?;
+    (written.is_ascii_alphabetic() || *written == b'_').then(|| chunk.word(param.name))
+}
+
 fn is_literal(part: &WordPart) -> bool {
     matches!(part.kind, WordPartKind::Literal)
 }
@@ -67,16 +80,36 @@ fn is_special_literal(text: &[u8]) -> bool {
         .any(|byte| matches!(byte, b'~' | b'{' | b'*' | b'?' | b'[' | b'('))
 }
 
-fn change_case(text: &[u8], upper: bool, all: bool, pattern: Option<&Pattern>) -> Bytes {
+/// The character that `${name~}` makes of `character`.
+fn toggled(character: char) -> char {
+    // Only one capital, the dotted I, has a small form of two characters, the first of which
+    // is the letter.
+    let lower = character.to_lowercase().next().unwrap_or(character);
+    if lower != character {
+        return lower;
+    }
+    // A capital form of several characters is none for a single one.
+    let mut upper = character.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(upper), None) => upper,
+        _ => character,
+    }
+}
+
+fn change_case(text: &[u8], change: CaseChange, all: bool, pattern: Option<&Pattern>) -> Bytes {
     let mut out = Bytes::with_capacity(text.len());
     for (index, character) in chars(text).enumerate() {
         let selected =
             (all || index == 0) && pattern.is_none_or(|pattern| pattern.matches(character));
         match std::str::from_utf8(character) {
-            Ok(character) if selected && upper => {
-                out.extend_from_slice(character.to_uppercase().as_bytes());
+            Ok(character) if selected => {
+                let changed = match change {
+                    CaseChange::Upper => character.to_uppercase(),
+                    CaseChange::Lower => character.to_lowercase(),
+                    CaseChange::Toggle => character.chars().map(toggled).collect(),
+                };
+                out.extend_from_slice(changed.as_bytes());
             }
-            Ok(character) if selected => out.extend_from_slice(character.to_lowercase().as_bytes()),
             _ => out.extend_from_slice(character),
         }
     }
@@ -84,21 +117,25 @@ fn change_case(text: &[u8], upper: bool, all: bool, pattern: Option<&Pattern>) -
 }
 
 /// Splits the replacement of `${name/pattern/replacement}` at each `&` that stands for the
-/// matched text. In double quotes a backslash makes the `&` literal; elsewhere any quoting
-/// does.
-fn replacement_pieces(field: &Field, in_quotes: bool) -> Vec<Bytes> {
+/// matched text. Quoting makes the `&` literal, and so does a backslash that came out of an
+/// expansion.
+fn replacement_pieces(field: &Field) -> Vec<Bytes> {
     let text = &field.text;
     let mut pieces = vec![Bytes::new()];
     let mut current = Bytes::new();
     let mut index = 0;
     while let Some(&byte) = text.get(index) {
         let next = text.get(index + 1).copied();
-        if in_quotes && byte == b'\\' && matches!(next, Some(b'&' | b'\\')) {
+        if byte == b'\\'
+            && matches!(next, Some(b'&' | b'\\'))
+            && !field.is_quoted(index)
+            && !field.is_quoted(index + 1)
+        {
             current.extend(next);
             index += 2;
             continue;
         }
-        if byte == b'&' && (in_quotes || !field.is_quoted(index)) {
+        if byte == b'&' && !field.is_quoted(index) {
             pieces.push(std::mem::take(&mut current));
         } else {
             current.push(byte);
@@ -256,10 +293,9 @@ impl Shell {
             assignment: false,
         };
         let mut fields = Fields::new(true);
-        let braces = word
-            .parts
-            .iter()
-            .any(|part| is_literal(part) && source[part.span.range()].contains(&b'{'));
+        let has_brace =
+            |part: &WordPart| is_literal(part) && source[part.span.range()].contains(&b'{');
+        let braces = self.options.braceexpand && word.parts.iter().any(has_brace);
         let alternatives = if braces {
             Self::brace_words(cx, word)
         } else {
@@ -298,8 +334,9 @@ impl Shell {
         let mut text = Bytes::new();
         // Whether nothing of the word precedes the text being collected.
         let mut first = true;
-        for unit in units {
-            match *unit {
+        let mut units = units.iter().copied().peekable();
+        while let Some(unit) = units.next() {
+            match unit {
                 Unit::Byte(byte) => text.push(byte),
                 Unit::Opaque(part) => {
                     if !text.is_empty() {
@@ -307,7 +344,23 @@ impl Shell {
                         text.clear();
                     }
                     first = false;
-                    self.part_into(cx, &word.parts[part], out)?;
+                    let part = &word.parts[part];
+                    // The braces are gone before names are read: in `$x{1,2}` they are
+                    // `x1` and `x2`.
+                    if let Some(name) = bare_name(cx.chunk, part)
+                        && let Some(&Unit::Byte(byte)) = units.peek()
+                        && is_name_byte(byte)
+                    {
+                        let mut name = name.to_owned();
+                        while let Some(Unit::Byte(byte)) = units
+                            .next_if(|unit| matches!(unit, Unit::Byte(byte) if is_name_byte(*byte)))
+                        {
+                            name.push(char::from(byte));
+                        }
+                        self.variable_into(cx, &name, out)?;
+                    } else {
+                        self.part_into(cx, part, out)?;
+                    }
                 }
             }
         }
@@ -721,7 +774,7 @@ impl Shell {
             || is_name(name.as_bytes())
             || !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit());
         if !valid {
-            return self.fail(format_args!("{text}: invalid variable name"));
+            return self.fail_indirect(format_args!("{text}: invalid variable name"));
         }
         match subscript {
             None => self.base_value(cx, name, None),
@@ -732,6 +785,19 @@ impl Shell {
                 Err(error) => self.fail_for(&error),
             },
         }
+    }
+
+    /// Reports that `${!name}` leads to no parameter. Unlike for other mistakes in
+    /// expansions, `set -e` then ends the shell, even where the status is tested; only an
+    /// `eval` or `.` whose own status is tested goes on with its next line.
+    fn fail_indirect<T>(&mut self, message: std::fmt::Arguments<'_>) -> Exec<T> {
+        self.report(message);
+        self.status = 1;
+        Err(if self.options.errexit && !self.tested_text {
+            Flow::Exit
+        } else {
+            Flow::Abort
+        })
     }
 
     fn param_value(&mut self, cx: Cx, param: &Param, name: &str) -> Exec<Val> {
@@ -756,8 +822,30 @@ impl Shell {
         }
         match self.base_value(cx, name, param.subscript.as_ref())? {
             Val::Scalar(Some(target)) => self.reference_value(cx, &target),
+            // One that is declared may lack a value; the positional parameters may too.
+            Val::Scalar(None) if is_name(name.as_bytes()) && self.vars.get(name).is_none() => {
+                let subject = match &param.subscript {
+                    Some(Subscript::Index(word)) => {
+                        format!("{name}[{}]", lossy(word.span.bytes(&cx.chunk.source)))
+                    }
+                    _ => name.to_owned(),
+                };
+                self.fail_indirect(format_args!("{subject}: invalid indirect expansion"))
+            }
             _ => Ok(Val::Scalar(None)),
         }
+    }
+
+    /// Expands the variable `name`, as in `$name`.
+    fn variable_into(&mut self, cx: Cx, name: &str, out: &mut Fields) -> Exec {
+        if let Some(value) = self.lookup(name) {
+            Self::emit(cx, &value, out);
+            return Ok(());
+        }
+        if self.options.nounset {
+            return self.fail_for(&ArithError::unset(name));
+        }
+        Ok(())
     }
 
     fn param_into(&mut self, cx: Cx, param: &Param, out: &mut Fields) -> Exec {
@@ -769,15 +857,7 @@ impl Shell {
                 .first()
                 .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
         {
-            if let Some(value) = self.lookup(name) {
-                Self::emit(cx, &value, out);
-                return Ok(());
-            }
-            return if self.options.nounset {
-                self.fail_for(&ArithError::unset(name))
-            } else {
-                Ok(())
-            };
+            return self.variable_into(cx, name, out);
         }
         let value = self.param_value(cx, param, name)?;
         if self.options.nounset && self.lacks_value(cx, param, name, &value) {
@@ -971,18 +1051,28 @@ impl Shell {
                 let pattern = self.expand_pattern(cx.chunk, pattern)?;
                 let replacement = match replacement {
                     Some(word) => {
-                        let field = self.string_field(cx.chunk, word, cx.quoted, false)?;
-                        replacement_pieces(&field, cx.quoted)
+                        let field = self.string_field(cx.chunk, word, false, false)?;
+                        replacement_pieces(&field)
                     }
                     None => vec![Bytes::new()],
                 };
                 // An empty pattern matches where the text starts or ends, and nowhere else.
                 let anchored = matches!(scope, ReplaceScope::Prefix | ReplaceScope::Suffix);
-                if pattern.is_empty() && !anchored {
+                if pattern.is_empty() && !anchored || matches!(value, Val::Scalar(None)) {
                     value
                 } else {
+                    // An empty match replaces nothing, except that a pattern which starts
+                    // with a star replaces an empty value.
+                    let starred = pattern.starts_with(b"*");
                     let pattern = Pattern::new(&pattern, self.match_options());
-                    value.map(|text| replace(text, &pattern, &replacement, *scope))
+                    value.map(|text| {
+                        let scope = if text.is_empty() && starred {
+                            ReplaceScope::Prefix
+                        } else {
+                            *scope
+                        };
+                        replace(text, &pattern, &replacement, scope)
+                    })
                 }
             }
             ParamOp::Substring { offset, length } => {
@@ -1018,9 +1108,6 @@ impl Shell {
                         if matches!(name, "@" | "*") {
                             // The positional parameters are numbered from one; zero is $0.
                             items.insert(0, self.name.clone());
-                            if offset < 0 && length.is_none() {
-                                items.remove(0);
-                            }
                         }
                         if length.is_some_and(|length| length < 0) {
                             return self.fail(format_args!("{name}: substring expression < 0"));
@@ -1047,7 +1134,7 @@ impl Shell {
                 }
             }
             ParamOp::Case {
-                upper,
+                change,
                 all,
                 pattern,
             } => {
@@ -1058,7 +1145,7 @@ impl Shell {
                     }
                     None => None,
                 };
-                value.map(|text| change_case(text, *upper, *all, pattern.as_ref()))
+                value.map(|text| change_case(text, *change, *all, pattern.as_ref()))
             }
             ParamOp::Transform(operator) => {
                 let operator = cx.chunk.word(*operator);
@@ -1067,9 +1154,9 @@ impl Shell {
                         Val::Scalar(None) => Val::Scalar(None),
                         value => value.map(escape::quote_single),
                     },
-                    "U" => value.map(|text| change_case(text, true, true, None)),
-                    "u" => value.map(|text| change_case(text, true, false, None)),
-                    "L" => value.map(|text| change_case(text, false, true, None)),
+                    "U" => value.map(|text| change_case(text, CaseChange::Upper, true, None)),
+                    "u" => value.map(|text| change_case(text, CaseChange::Upper, false, None)),
+                    "L" => value.map(|text| change_case(text, CaseChange::Lower, true, None)),
                     "E" => value.map(|text| escape::unescape(text, Dialect::AnsiC).0),
                     "P" => value.map(|text| {
                         self.expand_prompt(&lossy(text), Marks::Dropped)

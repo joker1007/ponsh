@@ -115,10 +115,6 @@ set -u ... BASH_EXECUTION_STRING
 set -u ... DIRSTACK
 set -u ... GROUPS
 
-# #20
-# $'...' inside "${x:+...}" stands for itself.
-"${x:+$'
-
 # #23
 # `read` empties its variable also when the input is closed.
 read ... <&-
@@ -127,17 +123,9 @@ read ... <&-
 # The DEBUG trap runs less often than in bash, as for the conditions of loops.
 stdout: DEBUG
 
-# #20
-# ${!x} without a name in x is empty.
-${!x}
-
 # #23
 # {v}>&- without a number in v is no error.
 {v}>&-
-
-# #20
-# ${@: -1} without arguments is not $0.
-${@: -1}
 
 # #17, #21
 # Text with control characters: `trap` quotes it with $'...' and `declare -p` does not.
@@ -172,7 +160,3 @@ readonly x ... local x
 # #22
 # An assignment in front of `let` hides what `let` assigns.
 x=a let
-
-# #20
-# `${x//*/-}` of an empty value is empty.
-//*/-

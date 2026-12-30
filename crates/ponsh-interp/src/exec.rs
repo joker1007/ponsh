@@ -220,10 +220,18 @@ impl Shell {
     /// lines are numbered from that of the builtin.
     pub(crate) fn run_as_builtin(&mut self, source: &[u8]) -> Exec {
         let lines_before = self.line_number() - 1;
-        if !self.run_any_lines(source, Extent::Nested, lines_before)? {
+        if !self.run_builtin_lines(source, lines_before)? {
             self.status = 0;
         }
         Ok(())
+    }
+
+    /// Does what [`Shell::run_any_lines`] does for the text of `eval` or `.`.
+    pub(crate) fn run_builtin_lines(&mut self, source: &[u8], lines_before: i64) -> Exec<bool> {
+        let outer = std::mem::replace(&mut self.tested_text, self.no_errexit > 0);
+        let result = self.run_any_lines(source, Extent::Nested, lines_before);
+        self.tested_text = outer;
+        result
     }
 
     /// Runs `source` as a script and returns the exit status.
