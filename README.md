@@ -1,5 +1,7 @@
 # ponsh
 
+[![CI](https://github.com/joker1007/ponsh/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/joker1007/ponsh/actions/workflows/ci.yml?query=branch%3Amain)
+
 A shell that runs bash scripts and bash configuration as they are, with the interactive
 comfort of a tuned zsh setup built in, and that is much faster than either.
 
