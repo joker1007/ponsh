@@ -6,7 +6,7 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
 label=${1:?usage: summarize.sh LABEL}
-dir=$root/bench/results/$label
+dir=$results/$label
 
 if [[ -d $dir/scripts ]]; then
   {

@@ -2,6 +2,12 @@
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
+# Where the results are kept. A worktree has none of its own: set BENCH_RESULTS to the
+# directory of the main checkout to add to those or to compare them.
+results=${BENCH_RESULTS:-$root/bench/results}
+# The benchmarks change their directory.
+[[ $results == /* ]] || results=$PWD/$results
+
 # The shells that take part: names in shell_names, command lines in shell_commands.
 # zsh and bash are required. dash and the builds of ponsh join when they are available.
 shell_names=(zsh bash)
@@ -22,7 +28,7 @@ fi
 
 # results_dir LABEL: creates and prints the directory for one set of results.
 results_dir() {
-  local dir=$root/bench/results/$1
+  local dir=$results/$1
   mkdir -p "$dir"
   printf '%s\n' "$dir"
 }

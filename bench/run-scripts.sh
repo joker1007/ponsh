@@ -2,7 +2,7 @@
 # Times non-interactive workloads in every available shell with hyperfine.
 #
 # usage: bench/run-scripts.sh LABEL
-# Results go to bench/results/LABEL/scripts/*.json.
+# Results go to LABEL/ in bench/results or $BENCH_RESULTS: scripts/*.json.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
