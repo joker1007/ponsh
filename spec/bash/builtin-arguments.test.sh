@@ -362,6 +362,24 @@ mapfile -t -u 8 list 8<<< new; echo "$? ${list[*]}"
 0 new
 ## END
 
+#### read and mapfile fail with 1 for a descriptor that is no number
+for fd in abc -1 5x '' 9999999999; do
+  read -u "$fd" a; echo "read $?"
+  mapfile -u "$fd" a; echo "mapfile $?"
+done 2>/dev/null
+## STDOUT:
+read 1
+mapfile 1
+read 1
+mapfile 1
+read 1
+mapfile 1
+read 1
+mapfile 1
+read 1
+mapfile 1
+## END
+
 #### closing the descriptor in a variable needs a number in it
 for v in '' abc -1 3x - 0x5 999999999999999999999999; do
   echo no {v}>&-; echo "[$v] $?"
