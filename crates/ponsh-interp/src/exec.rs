@@ -1016,8 +1016,7 @@ impl Shell {
             }
             CommandKind::Cond(expression) => {
                 self.locate(command);
-                let holds = self.eval_cond(chunk, expression)?;
-                self.status = i32::from(!holds);
+                self.status = self.eval_cond(chunk, expression)?.status();
                 Ok(())
             }
             CommandKind::Arith(expression) => {
