@@ -221,7 +221,7 @@ fn readline_keys(notation: &str) -> Vec<u8> {
     parse_keys(notation.replace('^', "\\^").as_bytes())
 }
 
-/// Writes `text` between quotes in the notation of readline.
+/// Writes the keys or the command `text` between quotes in the notation of readline.
 fn show_readline(text: &[u8]) -> String {
     let mut shown = String::with_capacity(text.len() + 2);
     shown.push('"');
@@ -250,8 +250,8 @@ fn command_bindings(shell: &Shell) -> String {
             && widget.starts_with(COMMAND_WIDGET)
             && let Some(Action::Command(command)) = shell.line.widgets.get(widget)
         {
-            let command = command.replace('\\', "\\\\").replace('"', "\\\"");
-            let _ = writeln!(listing, "{} \"{command}\"", show_readline(keys));
+            let command = show_readline(command.as_bytes());
+            let _ = writeln!(listing, "{} {command}", show_readline(keys));
         }
     }
     listing
@@ -260,30 +260,48 @@ fn command_bindings(shell: &Shell) -> String {
 /// How the name of a widget starts that `bind -x` makes for a command.
 const COMMAND_WIDGET: &str = "bind -x ";
 
+/// What stands between the quotes that `text` starts with, and what comes after them. A
+/// backslash protects a quote.
+fn split_quoted(text: &str) -> Option<(&str, &str)> {
+    let quoted = text.strip_prefix('"')?;
+    let mut escaped = false;
+    for (offset, character) in quoted.char_indices() {
+        match character {
+            '"' if !escaped => return Some((&quoted[..offset], &quoted[offset + 1..])),
+            '\\' if !escaped => escaped = true,
+            _ => escaped = false,
+        }
+    }
+    None
+}
+
+/// Splits `"keys" "command"`, which is how `bind -X` lists a command, into the two.
+fn split_listed(line: &str) -> Option<(Vec<u8>, String)> {
+    let (keys, rest) = split_quoted(line.trim())?;
+    let (command, rest) = split_quoted(rest.trim_start())?;
+    let command = String::from_utf8(readline_keys(command)).ok()?;
+    rest.is_empty().then(|| (readline_keys(keys), command))
+}
+
 /// Splits `"keys": what` into the key sequence and what it is bound to.
 fn split_binding(line: &str) -> Option<(Vec<u8>, &str)> {
     let line = line.trim();
-    let (keys, rest) = if let Some(quoted) = line.strip_prefix('"') {
-        let mut end = None;
-        let mut escaped = false;
-        for (offset, character) in quoted.char_indices() {
-            match character {
-                '"' if !escaped => {
-                    end = Some(offset);
-                    break;
-                }
-                '\\' if !escaped => escaped = true,
-                _ => escaped = false,
-            }
-        }
-        let end = end?;
-        (&quoted[..end], &quoted[end + 1..])
+    let (keys, rest) = if line.starts_with('"') {
+        split_quoted(line)?
     } else {
         let (keys, _) = line.split_once(':')?;
         (keys, &line[keys.len()..])
     };
     let rest = rest.trim_start().strip_prefix(':')?.trim();
     Some((readline_keys(keys), rest))
+}
+
+/// Binds `keys` to the shell command `command`.
+fn bind_command(shell: &mut Shell, keys: &[u8], command: String) {
+    let widget = format!("{COMMAND_WIDGET}{}", show_keys(keys));
+    let action = Action::Command(command);
+    shell.line.widgets.insert(widget.clone(), action);
+    shell.line.keymap.bind(keys, Binding::Widget(widget));
 }
 
 pub(super) fn bind(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
@@ -317,16 +335,19 @@ pub(super) fn bind(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         if line.trim_start().starts_with("set ") {
             continue;
         }
+        if command && let Some((keys, bound)) = split_listed(&line) {
+            bind_command(shell, &keys, bound);
+            continue;
+        }
         let Some((keys, bound)) = split_binding(&line) else {
             shell.report(format_args!("bind: {line}: not a key binding"));
             return Ok(1);
         };
-        let binding = if command {
-            let widget = format!("{COMMAND_WIDGET}{}", show_keys(&keys));
-            let action = Action::Command(bound.to_owned());
-            shell.line.widgets.insert(widget.clone(), action);
-            Binding::Widget(widget)
-        } else if let Some(text) = bound.strip_prefix('"') {
+        if command {
+            bind_command(shell, &keys, bound.to_owned());
+            continue;
+        }
+        let binding = if let Some(text) = bound.strip_prefix('"') {
             Binding::Text(readline_keys(text.strip_suffix('"').unwrap_or(text)))
         } else {
             Binding::Widget(readline_widget(bound).to_owned())

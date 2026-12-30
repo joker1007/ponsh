@@ -463,6 +463,26 @@ bind -X; echo $?
 0
 ## END
 
+#### bind -x takes what bind -X lists
+{
+bind -x '"\C-t": echo "hi"	a
+b \n ^x'
+bind -X | tee list
+bind -r '\C-t'
+bind -X
+while IFS= read -r line; do bind -x "$line"; echo $?; done < list
+bind -X | cmp - list; echo $?
+bind -x '"\ea"   "ls"'; bind -X | tail -n 1
+bind -x '"\C-g" ls'; echo $?
+} 2>/dev/null
+## STDOUT:
+"\C-t" "echo \"hi\"\C-ia\C-jb \\n ^x"
+0
+0
+"\ea" "ls"
+1
+## END
+
 #### time and ! can stand alone
 {
 time; echo "time $?"
