@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Times non-interactive workloads in every available shell with hyperfine.
+# Times non-interactive workloads with hyperfine, in the shells that
+# $BENCH_SHELLS names (see lib.sh).
 #
 # usage: bench/run-scripts.sh LABEL
 # Results go to LABEL/ in bench/results or $BENCH_RESULTS: scripts/*.json.
@@ -9,6 +10,9 @@ source "$(dirname "$0")/lib.sh"
 label=${1:?usage: run-scripts.sh LABEL}
 out=$(results_dir "$label/scripts")
 write_meta "$(results_dir "$label")"
+need_shells
+# What an earlier run under this label measured is not a part of this one.
+rm -f "$out"/*.json
 
 # run NAME SUFFIX: benchmarks "<shell command> SUFFIX" for every shell.
 run() {
@@ -34,7 +38,9 @@ for script in "$root"/bench/scripts/*.sh; do
 done
 
 # Interactive startup with the user's real configuration, for the shells that have one.
-hyperfine --shell=none --warmup 3 --min-runs 10 --export-json "$out/startup-interactive.json" \
-  --command-name zsh "zsh -i -c exit" \
-  --command-name bash "bash -i -c exit"
-strip_runs "$out/startup-interactive.json"
+if [[ $bench_shells == all ]]; then
+  hyperfine --shell=none --warmup 3 --min-runs 10 --export-json "$out/startup-interactive.json" \
+    --command-name zsh "zsh -i -c exit" \
+    --command-name bash "bash -i -c exit"
+  strip_runs "$out/startup-interactive.json"
+fi

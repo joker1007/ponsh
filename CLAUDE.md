@@ -45,7 +45,7 @@ zsh で使っていた機能と補完の水準を保ったまま、zsh より桁
 | `make fuzz FUZZ_TIME=秒` | 構文解析器のファジング |
 | `make spec-tools` / `make spec-completion` | 外部ツールの初期化 / bash-completion のテスト (取得にネットワークが要る) |
 | `make lean` | 証明の検査。モデルがないと、照合のテストは何も比べずに通る |
-| `make bench LABEL=名前` / `make bench-summary LABEL=名前` | 計測 / 表示 |
+| `make bench LABEL=名前` / `make bench-summary LABEL=名前` | 計測 / 表示。測るのは ponsh だけ。`BENCH_SHELLS=all` で zsh、bash、dash も測る |
 | `make bench-compare BASE=前の名前 LABEL=今の名前` | 2 つの計測の比較。遅くなったものに `SLOWER` が付く |
 | `make man` | `docs/man/*.md` から `man/*.1` を作る |
 
@@ -54,7 +54,7 @@ zsh で使っていた機能と補完の水準を保ったまま、zsh より桁
 - **言語やビルトイン**: `spec/bash/` に話題ごとのファイルでケースを足し、ponsh と bash の両方で通す。行番号や行の切り方に依存するものは `line-sensitive.test.sh` に置く。`spec/differ/known.txt` の項目を直したら、そこから消す。
 - **オプション、ビルトイン、ウィジェットの追加**: `docs/man/*.md` を直して `make man` し、両方コミットする (書き忘れるとテストが落ちる)。
 - **速い経路 (fork の省略など)**: `crates/ponsh/tests/processes.rs` にプロセスの数のテストを足す。出力だけでは、経路が使われなくなったことに気づけない。
-- **性能に関わる場所**: 変更の前後を同じマシンで `make bench` し、`make bench-compare` で比べる。実時間で判断し、命令数は、時間の差が揺れなのか仕事が増えたのかを見分けるのに使う。worktree で測るときは、`BENCH_RESULTS` に本体の `bench/results` を指定すると前の結果と比べられる。機能を使わないスクリプトの費用を増やさない。
+- **性能に関わる場所**: 変更の前後を同じマシンで `make bench` し、`make bench-compare` で比べる。ほかのシェルは変更の前後で変わらないので測らない (`BENCH_SHELLS=all` は、シェルどうしを比べる表を作り直すときだけ)。実時間で判断し、命令数は、時間の差が揺れなのか仕事が増えたのかを見分けるのに使う。worktree で測るときは、`BENCH_RESULTS` に本体の `bench/results` を指定すると前の結果と比べられる。機能を使わないスクリプトの費用を増やさない。
 - **シグナルや待ち合わせ**: 1 回動いただけでは足りない。シグナルの時機をランダムにして数百回以上流す。`fork` した子に状態 (トラップ、保留中のシグナル、fd) が残らないかも見る。
 - **pty のテスト**: CI は遅い。決まった時間だけ待つのでなく、画面に現れるはずのものを待ってから次のキーを送る (補完は `Terminal::complete`)。
 - **マージの衝突を直したあと**: 自動で解決されたものも `cargo fmt --check` とビルドで確かめる。

@@ -4,7 +4,7 @@
 # usage: bench/run-interactive.sh LABEL [RUNS]
 # Results go to LABEL/ in bench/results or $BENCH_RESULTS: interactive/*.json.
 #
-# zsh runs with the user's real configuration. Set ZSH_PROMPT_MARKER to the text that ends
+# With BENCH_SHELLS=all, zsh runs too, with the user's real configuration. Set ZSH_PROMPT_MARKER to the text that ends
 # its prompt (default: the last line of the starship prompt in ~/dotfiles).
 # The shells start in BENCH_CWD (default: the home directory), because the prompt's cost
 # depends on the directory.
@@ -18,6 +18,8 @@ write_meta "$(results_dir "$label")"
 
 cargo build --quiet --release --manifest-path "$root/Cargo.toml" --package ponsh-testkit --bin ponsh-ptybench
 ptybench=$root/target/release/ponsh-ptybench
+# What an earlier run under this label measured is not a part of this one.
+rm -f "$out"/*.json
 
 cd "${BENCH_CWD:-$HOME}"
 
@@ -27,14 +29,16 @@ cd "${BENCH_CWD:-$HOME}"
 # (zsh: hist_ignore_space, as in ~/dotfiles).
 isolate=(--unset-env HERDR_ENV --unset-env HERDR_TAB_ID --unset-env HERDR_PANE_ID --unset-env ZELLIJ)
 
-"$ptybench" --label zsh --runs "$runs" "${isolate[@]}" \
-  --prompt-marker "${ZSH_PROMPT_MARKER:-└>}" \
-  --completion-input "git checko" \
-  --output "$out/zsh.json" -- zsh -i
+if [[ $bench_shells == all ]]; then
+  "$ptybench" --label zsh --runs "$runs" "${isolate[@]}" \
+    --prompt-marker "${ZSH_PROMPT_MARKER:-└>}" \
+    --completion-input "git checko" \
+    --output "$out/zsh.json" -- zsh -i
 
-"$ptybench" --label bash-norc --runs "$runs" "${isolate[@]}" --env HISTFILE=/dev/null \
-  --prompt-marker '$ ' \
-  --output "$out/bash-norc.json" -- bash --norc --noprofile -i
+  "$ptybench" --label bash-norc --runs "$runs" "${isolate[@]}" --env HISTFILE=/dev/null \
+    --prompt-marker '$ ' \
+    --output "$out/bash-norc.json" -- bash --norc --noprofile -i
+fi
 
 # ponsh adds every line that does not start with a blank to its history, so set
 # PONSH_HISTFILE to a copy of the history to keep the real one as it is.

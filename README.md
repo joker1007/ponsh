@@ -104,7 +104,7 @@ rewrite when you come from zsh.
 
 Measured on the author's machine against bash 5.3, zsh 5.9 and dash. The scripts are in
 `bench/scripts/`, and how they are taken is in `docs/design.md`. Times are milliseconds;
-`make bench` takes them on yours.
+`make bench BENCH_SHELLS=all` takes them on yours.
 
 | Workload | ponsh | ponsh (PGO) | bash | zsh | dash |
 |---|---|---|---|---|---|
@@ -222,8 +222,8 @@ commit both.
 | `make lean` | Checks the Lean 4 proofs in `formal/` and builds the models of the pattern matcher and of quoting (`printf %q`, `${x@Q}`). `make test` then compares the Rust code with the proved models on generated inputs. Needs [elan](https://github.com/leanprover/elan). |
 | `make fail-calls` | Runs a list of short commands and lets some kinds of system calls (opening, reading, writing, copying descriptors, pipes, starting processes, waiting) fail or be interrupted, the first of each process, then the second and so on, with the fault injection of strace. A call that is refused has to be an error of the command and leave the descriptors of the shell as they were; one that is interrupted may make no difference. `make test` tries part of the refusals, if strace is there. |
 | `make fuzz FUZZ_TIME=60 JOBS=1` | Feeds the parser made-up scripts with libFuzzer, on a stable toolchain: no input may make it panic, a printed script has to parse to the same tree, and reading line by line has to agree with reading the whole. An input that fails is kept in `crates/ponsh-syntax/fuzz/artifacts/`. Not part of `make check`. |
-| `make bench LABEL=name` | All benchmarks, kept in `bench/results/name/`, which git ignores. Needs hyperfine, strace and jq; dash and the PGO build take part when they are there. |
-| `make bench-scripts` | Times `bench/scripts/*.sh` in every shell. |
+| `make bench LABEL=name` | All benchmarks, kept in `bench/results/name/`, which git ignores. Measures ponsh only, and its PGO build if there is one; `BENCH_SHELLS=all` adds zsh, bash and, if it is installed, dash, which takes several times as long. Needs hyperfine, strace and jq. |
+| `make bench-scripts` | Times `bench/scripts/*.sh`. |
 | `make bench-syscalls` | Counts the system calls and processes of start-up. |
 | `make bench-interactive` | Times prompts, keys and completion through a pseudoterminal, on a copy of your history. |
 | `make bench-summary LABEL=name` | Prints kept results as tables. |
