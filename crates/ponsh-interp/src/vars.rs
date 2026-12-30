@@ -44,6 +44,10 @@ impl Var {
     }
 }
 
+/// Variables that others took the place of for a while, oldest first. `None` stands for one
+/// that did not exist.
+pub(crate) type Hidden = Vec<(String, Option<Var>)>;
+
 /// The variables of a shell.
 ///
 /// There is one table. A function call opens a scope, and making a variable local saves the
@@ -53,7 +57,7 @@ impl Var {
 pub(crate) struct Vars {
     table: FastMap<String, Var>,
     /// For each open scope, the variables it hides, oldest first.
-    scopes: Vec<Vec<(String, Option<Var>)>>,
+    scopes: Vec<Hidden>,
     /// Bumped whenever a variable changes that the shell caches something about.
     watched_changes: u64,
     /// Bumped whenever the environment of a program started now may have changed.
@@ -210,6 +214,25 @@ impl Vars {
         self.table.insert(name.to_owned(), local);
         if let Some(hidden) = self.scopes.last_mut() {
             hidden.push((name.to_owned(), outer));
+        }
+    }
+
+    /// Makes the variable `name`, which an assignment in front of the command put there, local
+    /// to the innermost scope. Leaving the scope brings back `outer`, which it hid. As in bash,
+    /// the local is exported, and has no other attribute of what it hides.
+    pub(crate) fn adopt_local(&mut self, name: String, outer: Option<Var>) {
+        if self.is_local(&name) {
+            return;
+        }
+        let var = self.entry(&name);
+        *var = Var {
+            value: var.scalar().map(|text| Value::Scalar(text.to_vec())),
+            exported: true,
+            ..Var::default()
+        };
+        self.exports_changed();
+        if let Some(hidden) = self.scopes.last_mut() {
+            hidden.push((name, outer));
         }
     }
 
