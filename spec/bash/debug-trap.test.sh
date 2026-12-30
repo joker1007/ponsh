@@ -122,6 +122,26 @@ body
 1
 ## END
 
+#### break in front of the first expression of for (( ))
+trap '[[ $BASH_COMMAND == *=0* ]] && break' DEBUG
+for ((i=0; i<2; i++)); do echo body; done
+echo $i
+for x in 1 2; do for ((i=0; i<2; i++)); do echo body; done; echo $x; done
+## STDOUT:
+0
+1
+2
+## END
+
+#### PIPESTATUS is not changed by the trap
+trap ': | : | :' DEBUG
+trap ':' ERR
+(exit 3) | (exit 4)
+echo "${PIPESTATUS[*]}"
+## STDOUT:
+3 4
+## END
+
 #### continue in the condition of a loop that is over
 n=0
 until continue; do echo body; done

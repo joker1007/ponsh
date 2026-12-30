@@ -353,8 +353,8 @@ impl Shell {
     }
 
     /// Runs `command`, that of the trap `name`, in front of or after `interrupted`, which
-    /// `BASH_COMMAND` is meanwhile. An `exit` in it gives the status `found`. The status is
-    /// afterwards what it was before.
+    /// `BASH_COMMAND` is meanwhile. An `exit` in it gives the status `found`. The status and
+    /// `PIPESTATUS` are afterwards what they were before.
     fn run_trap_command(
         &mut self,
         name: &'static str,
@@ -363,6 +363,7 @@ impl Shell {
         found: TrapStatus,
     ) -> Exec {
         let status = self.status;
+        let pipestatus = self.pipestatus.clone();
         let lines_before = self.line_number() - 1;
         let outer = self.trap_command.replace(interrupted);
         self.running_traps.push(name);
@@ -373,6 +374,7 @@ impl Shell {
         let result = result.map(|_| ());
         self.running_traps.pop();
         self.trap_command = outer;
+        self.pipestatus = pipestatus;
         if result.is_ok() {
             self.status = status;
         }
@@ -1173,8 +1175,16 @@ impl Shell {
             }
             CommandKind::ArithFor(head) => {
                 // An error in one of the expressions ends the loop, which has failed then.
-                if self.eval_loop_part(chunk, command, &head.init)?.is_none() {
-                    return Ok(());
+                self.loop_depth += 1;
+                let started = self.eval_loop_part(chunk, command, &head.init);
+                self.loop_depth -= 1;
+                match started {
+                    // The `DEBUG` trap can leave the loop before it starts.
+                    Ok(None) | Err(Flow::Break(0 | 1)) => return Ok(()),
+                    Err(Flow::Break(levels)) => return Err(Flow::Break(levels - 1)),
+                    Err(Flow::Continue(levels)) => return Err(Flow::Continue(levels - 1)),
+                    Err(flow) => return Err(flow),
+                    Ok(Some(_)) => {}
                 }
                 let mut first = true;
                 let mut failed = false;
