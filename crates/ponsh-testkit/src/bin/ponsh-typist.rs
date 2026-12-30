@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use ponsh_testkit::runner::Shell;
-use ponsh_testkit::terminal::{Failure, Trouble, play};
+use ponsh_testkit::terminal::{Failure, Outcome, Trouble, play};
 use ponsh_testkit::typing::Typing;
 use rustix::process::{Resource, Rlimit, setrlimit};
 
@@ -68,20 +68,18 @@ struct Search {
 }
 
 impl Search {
-    fn play(&self, typing: &Typing, timeout: Duration) -> Result<Option<Failure>> {
+    fn play(&self, typing: &Typing, timeout: Duration) -> Result<Outcome> {
         play(&self.shell, typing, timeout).with_context(|| format!("running {}", self.shell))
     }
 
     fn play_again(&self, typing: &Typing) -> Result<Option<Failure>> {
-        self.play(typing, self.timeout.min(TIMEOUT_AGAIN))
+        let outcome = self.play(typing, self.timeout.min(TIMEOUT_AGAIN))?;
+        Ok(outcome.failure)
     }
 
-    /// Types the session of `seed`. If it fails, returns what is left of it and the failure.
-    fn try_seed(&self, seed: u64) -> Result<Option<(Typing, Finding)>> {
-        let typing = Typing::random(seed);
-        let Some(failure) = self.play(&typing, self.timeout)? else {
-            return Ok(None);
-        };
+    /// Types `typing`, the session of `seed`, again after `failure`. Returns what is left of it
+    /// and the failure.
+    fn cut_down(&self, seed: u64, typing: Typing, failure: Failure) -> Result<(Typing, Finding)> {
         let (mut failed, mut played) = (0, 0);
         while failed < ENOUGH && played < AGAIN && Instant::now() < self.end {
             let same = |now: Failure| now.trouble == failure.trouble;
@@ -127,9 +125,13 @@ impl Search {
             again: (failed, played),
             times: 1,
         };
-        Ok(Some((small, finding)))
+        Ok((small, finding))
     }
 }
+
+/// The steps that took the interrupt key more than once, by their kind: how many there were,
+/// and one of them.
+type PressedAgain = BTreeMap<String, (usize, String)>;
 
 /// By what is left of the session and what went wrong.
 type Findings = BTreeMap<(Trouble, String), Finding>;
@@ -166,6 +168,27 @@ fn search(args: &Args) -> Result<ExitCode> {
     let made = AtomicU64::new(0);
     let stopped = AtomicBool::new(false);
     let findings: Mutex<Findings> = Mutex::default();
+    let pressed: Mutex<PressedAgain> = Mutex::default();
+    let try_seed = |seed: u64| -> Result<()> {
+        let typing = Typing::random(seed);
+        let outcome = search.play(&typing, search.timeout)?;
+        for step in outcome.pressed_again {
+            let kind = step.split(':').next().unwrap_or_default().to_owned();
+            let mut pressed = pressed.lock().expect("no worker panics");
+            let one = || (0, format!("{step} (seed {seed})"));
+            pressed.entry(kind).or_insert_with(one).0 += 1;
+        }
+        if let Some(failure) = outcome.failure {
+            let (typing, finding) = search.cut_down(seed, typing, failure)?;
+            let key = (finding.failure.trouble, typing.to_string());
+            let mut findings = findings.lock().expect("no worker panics");
+            findings
+                .entry(key)
+                .and_modify(|known| known.times += 1)
+                .or_insert(finding);
+        }
+        Ok(())
+    };
     let work = || -> Result<()> {
         while Instant::now() < deadline && !stopped.load(Ordering::Relaxed) {
             let number = made.fetch_add(1, Ordering::Relaxed);
@@ -173,17 +196,10 @@ fn search(args: &Args) -> Result<ExitCode> {
                 made.fetch_sub(1, Ordering::Relaxed);
                 break;
             }
-            let found = search
-                .try_seed(first.wrapping_add(number))
+            let seed = first.wrapping_add(number);
+            try_seed(seed)
+                .with_context(|| format!("in the session of seed {seed}"))
                 .inspect_err(|_| stopped.store(true, Ordering::Relaxed))?;
-            if let Some((typing, finding)) = found {
-                let key = (finding.failure.trouble, typing.to_string());
-                let mut findings = findings.lock().expect("no worker panics");
-                findings
-                    .entry(key)
-                    .and_modify(|known| known.times += 1)
-                    .or_insert(finding);
-            }
         }
         Ok(())
     };
@@ -199,6 +215,10 @@ fn search(args: &Args) -> Result<ExitCode> {
 
     let findings = findings.into_inner().expect("no worker panics");
     report(&findings);
+    let pressed = pressed.into_inner().expect("no worker panics");
+    for (kind, (times, one)) in &pressed {
+        println!("{kind}: {times} steps took the interrupt key more than once, such as {one}");
+    }
     println!(
         "{} sessions from seed {first}: {} failures",
         made.into_inner(),

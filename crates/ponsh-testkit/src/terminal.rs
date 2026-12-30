@@ -147,6 +147,17 @@ pub struct Failure {
     pub output: String,
 }
 
+/// What became of a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// What went wrong, if anything did.
+    pub failure: Option<Failure>,
+    /// The steps that the interrupt key had to be pressed more than once to get out of. That
+    /// may be right, as for a completion and then the line, but it also hides an interrupt
+    /// that was lost.
+    pub pressed_again: Vec<String>,
+}
+
 /// Why a session was left early.
 enum Stop {
     Trouble(Trouble, String),
@@ -166,30 +177,48 @@ fn trouble<T>(trouble: Trouble, detail: impl Into<String>) -> Played<T> {
 }
 
 /// Types `typing` at `shell`, in a home directory of its own. Whatever the shell has to do
-/// may take it `limit`. Returns what went wrong, if anything did.
+/// may take it `limit`.
 ///
 /// # Errors
 ///
 /// Fails when the shell cannot be started or the system does not tell about it.
-pub fn play(shell: &Shell, typing: &Typing, limit: Duration) -> io::Result<Option<Failure>> {
+pub fn play(shell: &Shell, typing: &Typing, limit: Duration) -> io::Result<Outcome> {
     let mut terminal = Terminal::start(shell, limit)?;
     let mut step = 0;
     let played = terminal.play(typing, &mut step);
+    let pressed_again = std::mem::take(&mut terminal.pressed_again);
     let (trouble, detail) = match played {
-        Ok(()) => return Ok(None),
+        Ok(()) => {
+            return Ok(Outcome {
+                failure: None,
+                pressed_again,
+            });
+        }
         Err(Stop::Trouble(trouble, detail)) => (trouble, detail),
+        // The terminal tells nothing any more when the shell has just ended.
+        Err(Stop::Io(error)) if terminal.is_over() => {
+            (Trouble::Ended, format!("there is no shell: {error}"))
+        }
         Err(Stop::Io(error)) => return Err(error),
     };
     let output = terminal.session.output();
     // A panic shows as something else first.
-    let panicked = memmem::find(output, b"panicked at").is_some();
+    let panicked = has_panicked(output);
     let last = &output[output.len().saturating_sub(300)..];
-    Ok(Some(Failure {
+    let failure = Failure {
         trouble: if panicked { Trouble::Panic } else { trouble },
         step,
         detail,
         output: String::from_utf8_lossy(last).into_owned(),
-    }))
+    };
+    Ok(Outcome {
+        failure: Some(failure),
+        pressed_again,
+    })
+}
+
+fn has_panicked(output: &[u8]) -> bool {
+    memmem::find(output, b"panicked at").is_some()
 }
 
 /// What `/proc` tells of a process.
@@ -261,6 +290,8 @@ struct Terminal {
     limit: Duration,
     /// How often the shell was probed.
     probes: usize,
+    /// See [`Outcome`].
+    pressed_again: Vec<String>,
     _home: TempDir,
 }
 
@@ -323,6 +354,7 @@ impl Terminal {
             session,
             limit,
             probes: 0,
+            pressed_again: Vec::new(),
             _home: home,
         })
     }
@@ -336,11 +368,33 @@ impl Terminal {
         self.probe()?;
         let baseline = self.baseline()?;
         for next in typing.steps() {
-            self.step(next)?;
+            if self.step(next)? > 1 {
+                self.pressed_again.push(next.to_string());
+            }
             self.check(&baseline)?;
             *step += 1;
         }
-        self.leave()
+        self.leave()?;
+        self.check_copies()
+    }
+
+    /// Whether the shell has ended, or does so within the limit.
+    fn is_over(&mut self) -> bool {
+        let shell = self.shell.as_raw_nonzero().get();
+        let ended = self.wait(|_| {
+            let ended = Process::read(shell).is_none_or(|process| process.state == 'Z');
+            Ok(ended.then_some(()))
+        });
+        matches!(ended, Ok(Some(())) | Err(Stop::Trouble(Trouble::Ended, _)))
+    }
+
+    /// Looks for the panic of a copy of the shell, as for a substitution or a pipeline: the
+    /// shell itself goes on after it.
+    fn check_copies(&self) -> Played<()> {
+        if has_panicked(self.session.output()) {
+            return trouble(Trouble::Panic, "a copy of the shell panicked");
+        }
+        Ok(())
     }
 
     /// Waits until `met` returns something.
@@ -405,16 +459,17 @@ impl Terminal {
     }
 
     /// Presses the interrupt key until there is a prompt in the output after `from`, once
-    /// for everything that may go on.
-    fn interrupt(&mut self, from: usize) -> Played<()> {
-        for _ in 0..INTERRUPTS {
+    /// for everything that may go on. Returns how often it was pressed.
+    fn interrupt(&mut self, from: usize) -> Played<usize> {
+        for pressed in 0..INTERRUPTS {
             self.look()?;
             if self.find(MARK, from).is_some() {
-                return Ok(());
+                return Ok(pressed);
             }
             self.keys(INTERRUPT)?;
         }
-        self.prompt_after(from).map(drop)
+        self.prompt_after(from)?;
+        Ok(INTERRUPTS)
     }
 
     /// Whether something other than the shell has the terminal and is running.
@@ -429,8 +484,10 @@ impl Terminal {
         Ok(!members.is_empty() && members.iter().all(|process| process.state != 'T'))
     }
 
-    fn step(&mut self, step: &Step) -> Played<()> {
+    /// Returns how often the interrupt key was pressed to get back to the prompt.
+    fn step(&mut self, step: &Step) -> Played<usize> {
         let start = self.session.output().len();
+        let mut interrupts = 0;
         match step {
             Step::Lines(lines) => {
                 for line in lines {
@@ -472,33 +529,33 @@ impl Terminal {
                     None => return trouble(Trouble::Stuck, "neither a job nor a prompt came"),
                 }
             }
-            Step::Edit(presses) => self.edit(presses)?,
+            Step::Edit(presses) => interrupts = self.edit(presses)?,
             Step::Recall(presses) => {
                 self.press(presses)?;
                 self.look()?;
                 self.keys("\r")?;
-                self.interrupt(start)?;
+                interrupts = self.interrupt(start)?;
             }
             Step::Open(line) => {
                 self.keys(line)?;
                 self.keys("\r")?;
-                self.interrupt(start)?;
+                interrupts = self.interrupt(start)?;
             }
             Step::Hurried(line, presses) => {
                 self.keys(line)?;
                 self.keys("\r")?;
                 self.press(presses)?;
-                self.interrupt(start)?;
+                interrupts = self.interrupt(start)?;
             }
             Step::Signals(presses) => {
                 self.press(presses)?;
-                self.interrupt(start)?;
+                interrupts = self.interrupt(start)?;
             }
         }
-        Ok(())
+        Ok(interrupts)
     }
 
-    fn edit(&mut self, presses: &[Press]) -> Played<()> {
+    fn edit(&mut self, presses: &[Press]) -> Played<usize> {
         self.press(presses)?;
         // The interrupt key right after an escape would be taken for a part of one key.
         self.keys("\x05")?;
@@ -506,7 +563,7 @@ impl Terminal {
         self.look()?;
         let start = self.session.output().len();
         self.keys(INTERRUPT)?;
-        self.interrupt(start)
+        Ok(self.interrupt(start)? + 1)
     }
 
     /// Runs a program that tells what it finds. Returns that, and the jobs of the shell.
@@ -572,6 +629,7 @@ impl Terminal {
     /// Runs a command, and compares how the shell is then with how it was.
     fn check(&mut self, baseline: &Baseline) -> Played<()> {
         let (surroundings, jobs) = self.probe()?;
+        self.check_copies()?;
         if surroundings != baseline.surroundings {
             let detail = format!("{:?}, not {:?}", surroundings, baseline.surroundings);
             return trouble(Trouble::Surroundings, detail);

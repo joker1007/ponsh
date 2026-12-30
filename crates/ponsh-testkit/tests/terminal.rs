@@ -15,7 +15,9 @@ fn played(functions: &str, limit: Duration, steps: Vec<Step>) -> Option<Failure>
     let text = format!("set -a\n{functions}\nexec bash --noprofile --norc -i\n");
     fs::write(&script, text).expect("the scratch directory can be written");
     let shell = Shell::new("bash").with_args([script]);
-    play(&shell, &Typing::from(steps), limit).expect("the shell starts")
+    play(&shell, &Typing::from(steps), limit)
+        .expect("the shell starts")
+        .failure
 }
 
 /// What is found when `true` does `damage`, in the second of three steps.
@@ -63,6 +65,17 @@ fn a_child_that_is_no_job_is_seen() {
 fn a_shell_that_ends_or_panics_is_seen() {
     assert_eq!(found("exit 0"), Some(Trouble::Ended));
     assert_eq!(found("echo panicked at; exit 0"), Some(Trouble::Panic));
+    // The shell itself goes on when a copy of it panics.
+    assert_eq!(found("(echo panicked at)"), Some(Trouble::Panic));
+}
+
+#[test]
+fn a_shell_that_ends_while_a_job_keeps_the_terminal_is_seen() {
+    // The terminal is still there, but belongs to no session any more.
+    let functions = "true() { trap '' HUP; sleep 100 & exit 0; }";
+    let steps = vec![Step::Resume("true", Vec::new(), End::Interrupt)];
+    let failure = played(functions, Duration::from_secs(20), steps);
+    assert_eq!(failure.map(|failure| failure.trouble), Some(Trouble::Ended));
 }
 
 #[test]
