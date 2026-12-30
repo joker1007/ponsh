@@ -142,3 +142,23 @@ same
 ( set -u; x=q; echo $x{1,2}; echo no ) 2> err
 grep -c 'x1: unbound variable' err
 ## stdout: 1
+
+#### a negative offset into the positional parameters counts $0
+show() { for word; do [ "$word" = "$0" ] && word=zero; printf '[%s]' "$word"; done; echo; }
+set --
+show "${@: -1}" "${*: -1}"
+show ${@: -2}
+set -- a b
+show "${@: -1}"; show "${@: -2}"; show "${@: -3}"; show ${*: -3}; show "${@: -4}"
+show "${@:0}"; show "${@: -3:2}"
+## STDOUT:
+[zero][zero]
+
+[b]
+[a][b]
+[zero][a][b]
+[zero][a][b]
+
+[zero][a][b]
+[zero][a]
+## END

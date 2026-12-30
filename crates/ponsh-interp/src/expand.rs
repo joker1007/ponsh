@@ -1052,9 +1052,6 @@ impl Shell {
                         if matches!(name, "@" | "*") {
                             // The positional parameters are numbered from one; zero is $0.
                             items.insert(0, self.name.clone());
-                            if offset < 0 && length.is_none() {
-                                items.remove(0);
-                            }
                         }
                         if length.is_some_and(|length| length < 0) {
                             return self.fail(format_args!("{name}: substring expression < 0"));
