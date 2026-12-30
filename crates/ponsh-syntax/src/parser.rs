@@ -413,6 +413,8 @@ impl<'s> Parser<'s> {
     fn pipeline(&mut self) -> Result<Pipeline> {
         let mut timed = None;
         let mut negated = false;
+        // Whether there is a `!`, also if another one takes it back.
+        let mut marked = false;
         loop {
             match self.peek()? {
                 Peek::Word("time") => {
@@ -422,13 +424,35 @@ impl<'s> Parser<'s> {
                         self.next()?;
                         timed = Some(TimeFormat::Posix);
                     }
+                    if self.peek()? == Peek::Word("--") {
+                        self.next()?;
+                        timed = Some(TimeFormat::Posix);
+                    }
                 }
                 Peek::Word("!") => {
                     self.next()?;
                     negated = !negated;
+                    marked = true;
                 }
                 _ => break,
             }
+        }
+        // `time` and `!` can stand alone where the command ends.
+        let ends = matches!(
+            self.peek()?,
+            Peek::Op(Op::Semi | Op::Amp) | Peek::Newline | Peek::Eof
+        );
+        if ends && (timed.is_some() || marked) {
+            return Ok(Pipeline {
+                timed,
+                negated,
+                first: Command {
+                    span: Span::new(self.last_end, self.last_end),
+                    kind: CommandKind::Simple(SimpleCommand::default()),
+                    redirects: Vec::new(),
+                },
+                rest: Vec::new(),
+            });
         }
         let first = self.command()?;
         let mut rest = Vec::new();

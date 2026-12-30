@@ -149,6 +149,8 @@ enum Stderr {
 struct Node<'a> {
     timed: Option<TimeFormat>,
     negated: bool,
+    /// Whether it is two `!` that take each other back, with nothing after them.
+    cancelled: bool,
     kind: Kind<'a>,
 }
 
@@ -163,6 +165,7 @@ impl<'a> Node<'a> {
         Node {
             timed: None,
             negated: false,
+            cancelled: false,
             kind: Kind::Leaf(command, stderr),
         }
     }
@@ -171,6 +174,7 @@ impl<'a> Node<'a> {
         Node {
             timed: None,
             negated: false,
+            cancelled: false,
             kind: Kind::Pair(Box::new(first), joint, second.map(Box::new)),
         }
     }
@@ -197,6 +201,7 @@ fn pipeline_node(pipeline: &Pipeline) -> Node<'_> {
     }
     node.timed = pipeline.timed;
     node.negated = pipeline.negated;
+    node.cancelled = pipeline.timed.is_none() && !pipeline.negated && pipeline.first.is_empty();
     node
 }
 
@@ -389,6 +394,10 @@ impl<'a> Printer<'a> {
         }
         if node.negated {
             self.push("! ");
+        }
+        // bash leaves nothing, which cannot be read again.
+        if node.cancelled {
+            self.push("! ! ");
         }
         match &node.kind {
             Kind::Leaf(command, stderr) => self.command(command, *stderr),

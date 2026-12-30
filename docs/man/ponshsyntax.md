@@ -20,8 +20,8 @@ details.
 
 A simple command is a list of words, with assignments in front and redirections
 anywhere. A pipeline joins commands by `|`, or by `|&` to pass the standard error too.
-`!` in front turns its status around, and `time` measures it. Lists join pipelines by
-`;`, `&`, `&&` and `||`.
+`!` in front turns its status around, and `time` measures it. Both can stand without a
+command. Lists join pipelines by `;`, `&`, `&&` and `||`.
 
 - `( list )`: Runs in a subshell.
 - `{ list; }`: Groups commands in the shell itself.

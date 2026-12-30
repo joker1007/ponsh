@@ -381,3 +381,96 @@ bind -X; echo $?
 "\ea" "ls \\n"
 0
 ## END
+
+#### time and ! can stand alone
+{
+time; echo "time $?"
+false; time; echo "after false $?"
+time -p; echo "time -p $?"
+!; echo "! $?"
+! !; echo "! ! $?"
+time !; echo "time ! $?"
+! time; echo "! time $?"
+time # a comment
+time --
+time &
+wait $!; echo "background $?"
+true && time; echo "&& $?"
+if time; then echo then; fi
+until !; do echo until; break; done
+(time;); { time; }
+f() { !; }; f; echo "function $?"
+x=$(f); echo "substitution $?"
+eval time; echo "eval $?"
+set -e; !; echo "errexit"
+} 2>/dev/null
+time
+## STDOUT:
+time 0
+after false 0
+time -p 0
+! 1
+! ! 0
+time ! 1
+! time 1
+background 0
+&& 0
+then
+until
+function 1
+substitution 1
+eval 0
+errexit
+## END
+
+#### what time writes when it stands alone
+TIMEFORMAT=took
+{ time; time !; time & wait; time; } 2>&1
+{ time -p; time --; time -p -- true; } 2>&1 | cut -d ' ' -f 1
+## STDOUT:
+took
+took
+took
+took
+real
+user
+sys
+real
+user
+sys
+real
+user
+sys
+## END
+
+#### time and ! need a command before an operator
+for script in 'time | a' 'time && a' '! || a' '(time)' 'time;;'; do
+  eval "$script" 2>/dev/null; echo $?
+done
+## STDOUT:
+2
+2
+2
+2
+2
+## END
+
+#### a function shows time and ! that stand alone
+f() { time; a; time -p; time -- b; time !; !; time & c; if time; then !; fi; time -- -p d; }
+declare -f f
+## STDOUT:
+f () 
+{ 
+    time ;
+    a;
+    time -p ;
+    time -p b;
+    time ! ;
+    ! ;
+    time  & c;
+    if time ; then
+        ! ;
+    fi;
+    time -p -p d
+}
+## END

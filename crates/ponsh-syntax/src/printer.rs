@@ -212,21 +212,35 @@ impl<'a> Printer<'a> {
     }
 
     fn pipeline(&mut self, pipeline: &Pipeline) {
+        let mut prefix = String::new();
         match pipeline.timed {
-            // An argument `-p` right after `time` would read as its option. Two negations
-            // cancel out and keep the two apart.
+            // An argument `-p` or `--` right after `time` would read as its option. Two
+            // negations cancel out and keep the two apart.
             Some(TimeFormat::Default)
-                if !pipeline.negated && self.starts_with_p(&pipeline.first) =>
+                if !pipeline.negated && self.starts_with(&pipeline.first, &["-p", "--"]) =>
             {
-                self.out.push_str("time ! ! ");
+                prefix.push_str("time ! ! ");
             }
-            Some(TimeFormat::Default) => self.out.push_str("time "),
-            Some(TimeFormat::Posix) => self.out.push_str("time -p "),
+            Some(TimeFormat::Posix)
+                if !pipeline.negated && self.starts_with(&pipeline.first, &["--"]) =>
+            {
+                prefix.push_str("time -p ! ! ");
+            }
+            Some(TimeFormat::Default) => prefix.push_str("time "),
+            Some(TimeFormat::Posix) => prefix.push_str("time -p "),
             None => {}
         }
         if pipeline.negated {
-            self.out.push_str("! ");
+            prefix.push_str("! ");
+        } else if pipeline.timed.is_none() && pipeline.first.is_empty() {
+            // Two that take each other back, with nothing after them.
+            prefix.push_str("! ! ");
         }
+        if pipeline.first.is_empty() {
+            self.out.push_str(prefix.trim_end());
+            return;
+        }
+        self.out.push_str(&prefix);
         self.command(&pipeline.first);
         for (pipe, command) in &pipeline.rest {
             self.out.push_str(match pipe {
@@ -374,8 +388,8 @@ impl<'a> Printer<'a> {
         self.command(&function.body);
     }
 
-    /// Returns whether the first thing `command` prints is the word `-p`.
-    fn starts_with_p(&self, command: &Command) -> bool {
+    /// Returns whether the first thing `command` prints is one of `words`.
+    fn starts_with(&self, command: &Command, words: &[&str]) -> bool {
         let CommandKind::Simple(simple) = &command.kind else {
             return false;
         };
@@ -383,7 +397,7 @@ impl<'a> Printer<'a> {
         else {
             return false;
         };
-        plain_text(word, self.source) == "-p"
+        words.contains(&plain_text(word, self.source))
             && command
                 .redirects
                 .first()
