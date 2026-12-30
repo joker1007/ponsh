@@ -383,6 +383,11 @@ impl Launch {
         self.pids.push(pid);
     }
 
+    /// Whether its processes are a job of their own, which the terminal can stop.
+    pub(crate) fn is_job(&self) -> bool {
+        self.grouped
+    }
+
     /// The process group the processes are in, if it is one of their own.
     pub(crate) fn group(&self) -> Option<Pid> {
         (self.grouped && self.group != 0).then_some(self.group)

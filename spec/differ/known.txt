@@ -104,9 +104,6 @@ message: let
 # An assignment in front of `readonly` is gone after it.
 x=a readonly
 
-# A command in the background does not read the input that a group around it was given.
-{ cat\n} & wait ... <<<
-
 # `read` empties its variable also when the input is closed.
 read ... <&-
 
@@ -118,9 +115,6 @@ status: EXIT
 
 # The DEBUG trap runs less often than in bash, as for the conditions of loops.
 stdout: DEBUG
-
-# `read` in a pipeline in the background does not get the input that is around it.
-read ... | cat ... & wait
 
 # A trap for EXIT that a part of a pipeline sets decides its status.
 EXIT ... |
