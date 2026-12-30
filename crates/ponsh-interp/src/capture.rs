@@ -408,9 +408,21 @@ impl Shell {
         launch: &mut Launch,
         streams: &[(Fd, Fd)],
     ) -> Exec<Started> {
-        let Some(program) = self.program_of(chunk, command)? else {
-            return Ok(Started::Nothing);
-        };
+        match self.program_of(chunk, command)? {
+            Some(program) => self.spawn_program(chunk, command, &program, launch, streams),
+            None => Ok(Started::Nothing),
+        }
+    }
+
+    /// Does what [`Shell::spawn_command`] does for `program`, which is what `command` runs.
+    fn spawn_program(
+        &mut self,
+        chunk: &Chunk,
+        command: &Command,
+        program: &Program,
+        launch: &mut Launch,
+        streams: &[(Fd, Fd)],
+    ) -> Exec<Started> {
         // The descriptors are set up here, for the program to start with, and put back.
         let mut saved = Vec::new();
         let diverted = streams
@@ -453,13 +465,17 @@ impl Shell {
         if !lone {
             return Ok(None);
         }
+        // Most of what comes here is no program, and has no use for a pipe.
+        let Some(program) = self.program_of(chunk, &pipeline.first)? else {
+            return Ok(None);
+        };
         let Ok((read, write)) = ponsh_sys::pipe() else {
             return Ok(None);
         };
         // The program stays in the group of the shell, as a subshell would.
         let mut launch = Launch::shared();
         let streams = [(write, ponsh_sys::STDOUT)];
-        let started = self.spawn_command(chunk, &pipeline.first, &mut launch, &streams);
+        let started = self.spawn_program(chunk, &pipeline.first, &program, &mut launch, &streams);
         ponsh_sys::close(write);
         let output = match started {
             Ok(Started::Program) => {

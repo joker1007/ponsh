@@ -6,38 +6,49 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
+/// Runs `script` with strace, which gets `options` too, and returns the output of the script and
+/// what strace wrote. `None` if strace cannot be used here.
+fn meddled(home: &Path, options: &[&str], script: &str) -> Option<(String, String)> {
+    let strace = |log: &Path, program: &[&str]| {
+        Command::new("strace")
+            .args(["-f", "-qq", "-e", "signal=none"])
+            .args(options)
+            .arg("-o")
+            .arg(log)
+            .args(program)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home)
+            .current_dir(home)
+            .output()
+    };
+    let works = strace(Path::new("/dev/null"), &["true"]);
+    if !works.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: strace cannot trace the shell here");
+        return None;
+    }
+    let log = home.join("strace.log");
+    let output = strace(&log, &[env!("CARGO_BIN_EXE_ponsh"), "-c", script]).expect("it ran before");
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    let written = std::fs::read_to_string(&log).expect("strace wrote its log");
+    let output = String::from_utf8(output.stdout).expect("the output is text");
+    Some((output, written))
+}
+
+/// What strace writes of `calls` while the shell runs `script`, which must succeed. `None` if
+/// strace cannot be used here.
+fn traced(home: &Path, calls: &str, script: &str) -> Option<String> {
+    let (_, log) = meddled(home, &["-e", &format!("trace={calls}")], script)?;
+    Some(log)
+}
+
 /// The processes `script` made, as the lines of strace for the calls that make one. The
 /// thread the shell starts with is left out. `None` if strace cannot be used here.
 fn processes(home: &Path, script: &str) -> Option<Vec<String>> {
-    let log = home.join("strace.log");
-    let traced = Command::new("strace")
-        .args([
-            "-f",
-            "-qq",
-            "-e",
-            "trace=clone,clone3,fork,vfork",
-            "-e",
-            "signal=none",
-            "-o",
-        ])
-        .arg(&log)
-        .arg(env!("CARGO_BIN_EXE_ponsh"))
-        .args(["-c", script])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", home)
-        .current_dir(home)
-        .output();
-    let traced = match traced {
-        Ok(traced) if traced.status.success() => traced,
-        // No strace, or no leave to trace: there is nothing to count with.
-        _ => {
-            eprintln!("skipped: strace cannot trace the shell here");
-            return None;
-        }
-    };
-    assert!(traced.stderr.is_empty(), "{traced:?}");
-    let log = std::fs::read_to_string(&log).expect("strace wrote its log");
+    let log = traced(home, "clone,clone3,fork,vfork", script)?;
     let made = log
         .lines()
         .filter(|line| line.contains("clone") || line.contains("fork"))
@@ -65,7 +76,7 @@ fn the_output_of_echo_and_printf_is_taken_without_a_process() {
 fn a_program_alone_in_a_command_substitution_is_started_without_a_copy_of_the_shell() {
     let home = home();
     let script = "x=$(/bin/echo a) y=$(/bin/echo \"b $x\" 2>/dev/null; ); \
-                  z=$(ls /nonexistent 2>&1 >/dev/null); [ \"$x $y $?\" = 'a b a 0' ] && [ -n \"$z\" ]";
+                  z=$(ls /nonexistent 2>&1 >/dev/null); [ \"$x $y $?\" = 'a b a 2' ] && [ -n \"$z\" ]";
     let Some(made) = processes(home.path(), script) else {
         return;
     };
@@ -178,5 +189,23 @@ fn a_function_that_changes_the_shell_is_called_in_a_copy_of_it() {
         };
         // The pipeline and the subshell make processes of their own besides.
         assert!(!made.is_empty(), "{body}: {made:?}");
+    }
+}
+
+#[test]
+fn a_substitution_makes_no_pipe_that_it_does_not_use() {
+    let home = home();
+    for (command, pipes) in [
+        ("echo a; echo a", 1),
+        ("{ echo a; }", 1),
+        ("eval echo a", 1),
+        ("/bin/echo a", 1),
+        ("echo a", 0),
+    ] {
+        let script = format!("x=$({command}); [ -n \"$x\" ]");
+        let Some(log) = traced(home.path(), "pipe2", &script) else {
+            return;
+        };
+        assert_eq!(log.matches("pipe2").count(), pipes, "{command}: {log}");
     }
 }
