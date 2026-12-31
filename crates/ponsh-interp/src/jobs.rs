@@ -383,6 +383,13 @@ impl Launch {
         self.pids.push(pid);
     }
 
+    /// Whether its processes get the keys that send signals along with the shell. A job of its
+    /// own in the foreground gets an earlier interrupt handed on with the terminal, and what
+    /// runs in the background is not what the key is for.
+    fn shares_keys(&self) -> bool {
+        !self.grouped && self.ground == Ground::Fore
+    }
+
     /// Whether its processes are a job of their own, which the terminal can stop.
     pub(crate) fn is_job(&self) -> bool {
         self.grouped
@@ -415,7 +422,10 @@ impl Shell {
                 self.forked(Group::Shared);
                 Ok(Fork::Child)
             }
-            Ok(fork) => Ok(fork),
+            Ok(Fork::Parent(pid)) => {
+                self.hand_on_interrupt(pid);
+                Ok(Fork::Parent(pid))
+            }
             Err(error) => self.fail(format_args!("fork: {}", describe(&error))),
         }
     }
@@ -445,6 +455,9 @@ impl Shell {
             }
             Ok(Fork::Parent(pid)) => {
                 launch.started(pid);
+                if launch.shares_keys() {
+                    self.hand_on_interrupt(pid);
+                }
                 Ok(Fork::Parent(pid))
             }
             Err(error) => self.fail(format_args!("fork: {}", describe(&error))),
@@ -481,12 +494,24 @@ impl Shell {
         };
         let pid = ponsh_sys::spawn(path, args, environment, &setup)?;
         launch.started(pid);
-        // A program in a group of its own gets the interrupt handed on with the terminal.
-        // One that shares the group of the shell missed what came before it was there.
-        if !launch.grouped && self.is_interrupted() {
-            let _ = ponsh_sys::kill(pid, ponsh_sys::SIGINT);
+        if launch.shares_keys() {
+            self.hand_on_interrupt(pid);
         }
         Ok(pid)
+    }
+
+    /// Interrupts `pid`, which the shell has just started, if the interrupt key was hit
+    /// before the process was there to get the signal: the shell would wait for it, and it
+    /// for keys that nobody types any more.
+    ///
+    /// A copy of the shell knows of a signal that the shell took note of before it made the
+    /// copy, but the C library holds signals back while it does that. A process that got the
+    /// signal too has most likely died of it, and its number is not used again before the shell
+    /// waits for it. Only one that has set a trap by now would run that twice.
+    fn hand_on_interrupt(&self, pid: Pid) {
+        if self.is_interrupted() {
+            let _ = ponsh_sys::kill(pid, ponsh_sys::SIGINT);
+        }
     }
 
     /// Makes a fresh copy of the shell take signals the way a program does.

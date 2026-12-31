@@ -509,6 +509,104 @@ fn the_interrupt_key_ends_what_the_shell_itself_waits_for() {
 }
 
 #[test]
+fn the_interrupt_key_ends_a_substitution_in_a_function() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    let waiting = "asks() { local v; echo \"$(read -r v)\"; }; echo \"$(asks) $(asks)\"";
+    for pause in [0, 100, 20_000] {
+        terminal.send(&format!("printf '<%s>' up; {waiting}; echo not reached\r"));
+        terminal.expect("<up>");
+        std::thread::sleep(Duration::from_micros(pause));
+        terminal.send(CTRL_C);
+        terminal.expect(PROMPT);
+        terminal.run("echo status:$?", "status:130");
+    }
+    assert!(!String::from_utf8_lossy(terminal.session.output()).contains("\r\nnot reached"));
+}
+
+/// Runs `line` in an interactive shell after `setup`. The shell is hit by the interrupt signal at
+/// the moment when it makes its first process: too late for the process to know of it, and too
+/// early for the signal to reach that as well. `None` if strace cannot be used here.
+fn interrupted_in_fork(home: &Path, setup: &str, line: &str) -> Option<Terminal> {
+    // It is delivered when the call begins. The C library holds signals back around it.
+    let strace = "strace -f -qq -o /dev/null -e trace=clone -e inject=clone:signal=INT:when=1";
+    let works = Command::new("sh")
+        .args(["-c", &format!("{strace} true")])
+        .output();
+    if !works.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: strace cannot trace the shell here");
+        return None;
+    }
+    let ponsh = env!("CARGO_BIN_EXE_ponsh");
+    // The `sh` in between does not hand on the prompt by itself.
+    let script = format!("PS1='{PROMPT}' {strace} '{ponsh}' --norc -i");
+    let mut terminal = Terminal::start_script(home, &script);
+    terminal.expect(PROMPT);
+    terminal.send(&format!("{setup}\r"));
+    terminal.expect(PROMPT);
+    terminal.send(&format!("{line}\r"));
+    Some(terminal)
+}
+
+#[test]
+fn an_interrupt_that_comes_in_the_middle_of_a_fork_ends_the_new_process() {
+    let home = home();
+    for (setup, line) in [
+        (":", "x=$(read -r v)"),
+        (":", "x=$(read -r v; echo a)"),
+        ("f() { local v; echo \"$(read -r v)\"; }", "x=$(f)"),
+        // Processes that share the group of the shell.
+        ("set +m", "(read -r v)"),
+        ("set +m", "read -r v < /dev/tty | :"),
+        // And a job of its own, which gets the terminal.
+        (":", "(read -r v)"),
+    ] {
+        let line = format!("{line}; echo not reached");
+        let Some(mut terminal) = interrupted_in_fork(home.path(), setup, &line) else {
+            return;
+        };
+        terminal.expect(PROMPT);
+        terminal.run("echo status:$?", "status:130");
+        let output = String::from_utf8_lossy(terminal.session.output()).into_owned();
+        assert!(!output.contains("\nnot reached"), "{line}: {output:?}");
+    }
+}
+
+#[test]
+fn an_interrupt_in_the_middle_of_a_fork_leaves_alone_what_it_is_not_for() {
+    let home = home();
+    for (setup, line, shown) in [
+        // The trap runs for it, once and in the shell alone.
+        (
+            "trap 'echo trapped' INT",
+            "x=$(sleep 0.1; echo a); echo \"got $x\"",
+            "\r\ntrapped\r\ngot a\r\n",
+        ),
+        (
+            "set +m; trap 'echo trapped' INT",
+            "(sleep 0.1; echo b); echo c",
+            "\r\nb\r\ntrapped\r\nc\r\n",
+        ),
+        (
+            "trap '' INT",
+            "x=$(sleep 0.1; echo a); echo \"got $x\"",
+            "\r\ngot a\r\n",
+        ),
+        // What runs in the background goes on, whether it has a group of its own or not.
+        (":", "{ sleep 0.3; echo done > made; } &", "ready> "),
+        ("set +m", "{ sleep 0.3; echo done > made; } &", "ready> "),
+    ] {
+        let Some(mut terminal) = interrupted_in_fork(home.path(), setup, line) else {
+            return;
+        };
+        terminal.expect(shown);
+        if line.ends_with('&') {
+            terminal.run("wait; cat made; rm made", "done");
+        }
+    }
+}
+
+#[test]
 fn what_a_command_substitution_collects_goes_to_no_terminal() {
     let home = home();
     let mut terminal = Terminal::start(home.path());
