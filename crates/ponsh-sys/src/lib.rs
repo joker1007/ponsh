@@ -704,22 +704,117 @@ pub fn parent_pid() -> Pid {
     unsafe { libc::getppid() }
 }
 
-/// Returns whether `fd` is a file with contents on a disk: one whose read position can be
-/// moved back to return what was read. A device may accept that and not do it, and a file
-/// that the kernel makes up when it is read (in `/proc`, where the size is zero) is made
-/// again from its start.
+/// What can be done with input that is read, besides reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputKind {
+    /// A file with contents on a disk: its read position can be moved back to return what was
+    /// read. A device may accept that and not do it, and a file that the kernel makes up when
+    /// it is read (in `/proc`, where the size is zero) is made again from its start.
+    Stored,
+    /// A pipe, with a name or without, which can be looked into with [`peek`]. Its device and
+    /// its inode are what [`identity`] returns.
+    Pipe((u64, u64)),
+    /// Anything else, or nothing that is open: what is read is gone.
+    Other,
+}
+
+/// What kind of input `fd` is.
 #[must_use]
-pub fn is_stored_file(fd: Fd) -> bool {
+pub fn input_kind(fd: Fd) -> InputKind {
     // SAFETY: `stat` is integers, for which all zeros is a value, and fstat is given a
     // pointer to a whole one.
     let status = unsafe {
         let mut status: libc::stat = std::mem::zeroed();
         if libc::fstat(fd, &raw mut status) != 0 {
-            return false;
+            return InputKind::Other;
         }
         status
     };
-    status.st_mode & libc::S_IFMT == libc::S_IFREG && status.st_size > 0
+    match status.st_mode & libc::S_IFMT {
+        libc::S_IFREG if status.st_size > 0 => InputKind::Stored,
+        libc::S_IFIFO => InputKind::Pipe((status.st_dev, status.st_ino)),
+        _ => InputKind::Other,
+    }
+}
+
+/// Those of `fds`, of which there are at most `N`, that are open. It takes one call to find out.
+///
+/// # Panics
+///
+/// Panics if `N` is more than the system can count.
+pub fn open_among<const N: usize>(fds: std::ops::Range<Fd>) -> impl Iterator<Item = Fd> {
+    let mut polled = [libc::pollfd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }; N];
+    let mut asked = 0;
+    for (entry, fd) in polled.iter_mut().zip(fds) {
+        entry.fd = fd;
+        asked += 1;
+    }
+    let count = libc::nfds_t::try_from(asked).expect("a handful of descriptors");
+    // SAFETY: `polled` has at least `count` entries, which poll fills in place. It does not
+    // wait.
+    let known = unsafe { libc::poll(polled.as_mut_ptr(), count, 0) } != -1;
+    // If the system does not say, any of them may be open.
+    let open = move |entry: &libc::pollfd| {
+        entry.fd >= 0 && !(known && entry.revents & libc::POLLNVAL != 0)
+    };
+    polled.into_iter().filter(open).map(|entry| entry.fd)
+}
+
+/// Whether `fd` is open for writing, whatever else it is open for.
+#[must_use]
+pub fn is_writable(fd: Fd) -> bool {
+    // SAFETY: this command of fcntl takes no argument and no pointer.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags != -1 && flags & libc::O_ACCMODE != libc::O_RDONLY
+}
+
+/// Copies the first bytes that the pipe `fd` has into `buffer` without taking them from it,
+/// and returns how many: zero if there are none and nobody can write any. This never waits.
+///
+/// The bytes go by way of `through`, the read end and the write end of another pipe, which has
+/// to be empty and that nobody else uses. It is empty again afterwards, but for an error of
+/// another kind than [`io::ErrorKind::WouldBlock`].
+///
+/// Whoever else reads from the pipe may take the bytes before the caller does.
+///
+/// # Errors
+///
+/// Returns the system's error; its kind is [`io::ErrorKind::WouldBlock`] when there is nothing
+/// in the pipe now.
+#[cfg(target_os = "linux")]
+pub fn peek(fd: Fd, through: (Fd, Fd), buffer: &mut [u8]) -> io::Result<usize> {
+    let (from, to) = through;
+    // SAFETY: tee takes integers and no pointers.
+    let count = unsafe { libc::tee(fd, to, buffer.len(), libc::SPLICE_F_NONBLOCK) };
+    let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
+    let mut rest = &mut buffer[..count];
+    while !rest.is_empty() {
+        match read_now(from, rest) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => rest = &mut rest[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            // It must not look like a pipe that has nothing: the copy is still in `through`.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(count)
+}
+
+/// Copies the first bytes that a pipe has without taking them from it, where the system can.
+///
+/// # Errors
+///
+/// Always fails here.
+#[cfg(not(target_os = "linux"))]
+pub fn peek(_fd: Fd, _through: (Fd, Fd), _buffer: &mut [u8]) -> io::Result<usize> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Returns whether `fd` is a terminal.
@@ -2140,6 +2235,52 @@ mod tests {
         close(keyboard);
         let error = read.expect_err("nothing was left to read");
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn descriptors_that_are_not_open_are_left_out() {
+        let (from, to) = pipe().expect("a pipe is made");
+        let from = dup_above(from, 200).expect("there is room");
+        assert!(open_among::<8>(from..from + 1).eq([from]));
+        close(from);
+        assert_eq!(open_among::<8>(from..from + 1).count(), 0);
+        close(to);
+    }
+
+    #[test]
+    fn a_look_into_a_pipe_takes_nothing_and_leaves_nothing_behind() {
+        let _alone = SIGNALS.lock().expect("no test panicked");
+        let (from, to) = pipe().expect("a pipe is made");
+        let through = pipe().expect("a pipe is made");
+        let mut seen = [0; 8];
+        let empty = peek(from, through, &mut seen).expect_err("there is nothing");
+        assert_eq!(empty.kind(), io::ErrorKind::WouldBlock);
+        write_all(to, b"some words").expect("there is room");
+        for _ in 0..2 {
+            assert_eq!(peek(from, through, &mut seen).expect("a look"), 8);
+            assert_eq!(&seen, b"some wor");
+        }
+        let left = wait_readable(&[through.0], Some(std::time::Duration::ZERO));
+        assert_eq!(left.expect("it is open"), [false]);
+        close(to);
+        let mut all = [0; 16];
+        assert_eq!(read(from, &mut all).expect("it is open"), 10);
+        assert_eq!(&all[..10], b"some words");
+        // The child of another test may have the end to write to for a moment.
+        let start = std::time::Instant::now();
+        let end = loop {
+            match peek(from, through, &mut seen) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && start.elapsed() < std::time::Duration::from_secs(5) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                end => break end,
+            }
+        };
+        assert_eq!(end.expect("a look at the end"), 0);
+        [from, through.0, through.1].into_iter().for_each(close);
     }
 
     #[test]

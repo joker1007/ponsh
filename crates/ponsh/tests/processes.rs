@@ -1,5 +1,6 @@
-//! How many processes the shell makes for what it runs, counted with strace. A fast path
-//! that stops being taken gives the same output as before, so only a count shows it.
+//! How many processes the shell makes for what it runs, and how many calls it takes to read a
+//! line, counted with strace. A fast path that stops being taken gives the same output as before,
+//! so only a count shows it.
 
 use std::path::Path;
 use std::process::Command;
@@ -59,6 +60,286 @@ fn processes(home: &Path, script: &str) -> Option<Vec<String>> {
 
 fn home() -> TempDir {
     tempfile::tempdir().expect("a scratch directory")
+}
+
+#[test]
+fn a_line_of_a_pipe_is_read_with_a_few_calls_however_long_it_is() {
+    let home = home();
+    let script = "x=; while [ ${#x} -lt 1000 ]; do x=${x}xxxxxxxxxx; done; \
+                  while [ ${#n} -lt 100 ]; do echo \"$x\"; n=${n}n; done | \
+                  { while read -r y; do [ \"$x\" = \"$y\" ] && n=${n}n; done; [ ${#n} = 100 ]; } && \
+                  read -rd '' y < <(echo \"$x\"; echo \"$x\"); [ ${#y} = 2001 ]";
+    let Some(log) = traced(home.path(), "read,preadv2", script) else {
+        return;
+    };
+    // The looks into the pipe are among them, and the bytes that are read before the first. Read one
+    // at a time, there would be more than 100000.
+    let reads = log.lines().count();
+    assert!(reads < 2000, "{reads} calls for 102 lines");
+}
+
+/// The time between a look into a pipe and the read is made long, so that others come first.
+const SLOW_LOOKS: &[&str] = &["-e", "trace=tee", "-e", "inject=tee:delay_exit=3000"];
+
+#[test]
+fn processes_that_share_a_pipe_lose_no_line_of_it() {
+    let home = home();
+    // Each is a shell of its own, which cannot know of the others.
+    let worker = "n=0; while read -r x; do n=$((n + 1)); done; echo $n >>out";
+    std::fs::write(home.path().join("worker"), worker).expect("the directory is writable");
+    let script = "{ n=0; while [ $((n += 1)) -le 1000 ]; do echo job; echo 'a longer job name'; \
+                  done; } | { for w in 1 2 3 4; do /proc/$$/exe worker & done; wait; }; \
+                  t=0; while read -r n; do t=$((t + n)); done <out; echo $t";
+    let Some((output, log)) = meddled(home.path(), SLOW_LOOKS, script) else {
+        return;
+    };
+    assert!(log.contains("tee("), "nothing was looked into");
+    assert_eq!(output, "2000\n");
+}
+
+/// Feeds the shell a pipe of which a program takes a line that the shell has seen, so that the
+/// shell gets several short ones in its place. `body` reads them. Whoever is first, and wherever
+/// that cuts the lines, each byte is there once. The program is in a process
+/// substitution, of which the shell does not expect that.
+fn raced(home: &Path, body: &str) {
+    let script = format!(
+        r#"{{ printf '%0600d\n' 0; echo 'the second line is the long one'
+        n=10; while [ $((n += 1)) -le 99 ]; do echo "l $n"; done; }} >in
+        bytes() {{ od -An -v -tx1 -w1 | sort; }}
+        cat in | {{
+            exec 5< <(while ! [ -e go ]; do sleep 0.01; done; sleep 0.1; head -c 32 >taken)
+            for once in 1; do
+                read -r a; echo "$a"; : >go
+                {body}
+            done
+            mapfile a; printf '%s' "${{a[@]}}"
+            read -r a <&5
+        }} >seen
+        cat seen taken | bytes >all; bytes <in | cmp - all && echo same"#
+    );
+    let slow = ["-e", "trace=tee", "-e", "inject=tee:delay_exit=400000"];
+    let Some((output, log)) = meddled(home, &slow, &script) else {
+        return;
+    };
+    assert_eq!(output, "same\n", "{log}");
+    assert!(log.contains("tee("), "nothing was looked into");
+}
+
+#[test]
+fn what_was_read_after_a_line_is_for_the_next_reader_and_not_for_copies_of_the_shell() {
+    let home = home();
+    raced(
+        home.path(),
+        r#"read -rn 40 a; echo "$a"
+        read -t 0 && ready=y
+        (read -r a; echo "$a")
+        read -rd 2 a; printf '%s2' "$a"; read -r a; echo "$a"
+        mapfile -n 2 a; printf '%s' "${a[@]}"
+        read -rN 3 a; printf '%s' "$a""#,
+    );
+}
+
+#[test]
+fn a_function_that_reads_for_a_substitution_gets_what_was_read_after_a_line() {
+    let home = home();
+    // It runs in the shell itself, and what it leaves is for the shell and for the next.
+    raced(
+        home.path(),
+        r#"take() { local l; read -r l; echo "$l"; }
+        for i in 1 2 3 4; do a=$(take); b=$(take); read -r c; printf '%s\n' "$a" "$b" "$c"; done >some
+        cat some; grep '^l [0-9][0-9]$' some | sort -c || echo 'out of order'"#,
+    );
+}
+
+#[test]
+fn a_pipe_that_is_open_for_writing_too_is_not_looked_into() {
+    let home = home();
+    let script = "mkfifo f; exec 9<>f; \
+                  for i in 1 2 3 4; do printf '%0300d\\n' $i >&9; read -ru 9 x; done; echo ${#x}";
+    let Some((output, log)) = meddled(home.path(), &["-e", "trace=tee"], script) else {
+        return;
+    };
+    assert_eq!(output, "300\n");
+    assert!(!log.contains("tee("), "{log}");
+}
+
+#[test]
+fn the_pipe_that_the_shell_looks_through_is_not_open_for_a_script() {
+    let home = home();
+    let script = "for i in 1 2 3 4; do printf '%0600d\\n' $i; done | while read -r x; do \
+                  for fd in 50 51; do [ -e /proc/self/fd/$fd ] && n=$((n + 1)); \
+                  read -t 0 -u $fd || read -ru $fd y || mapfile -u $fd || echo \"$n closed\"; done; \
+                  done 2>/dev/null | tail -n 1";
+    let Some((output, _)) = meddled(home.path(), &["-e", "trace=tee"], script) else {
+        return;
+    };
+    // Both are there each time, and none of the three takes them.
+    assert_eq!(output, "8 closed\n");
+}
+
+#[test]
+fn a_pipe_that_others_may_read_at_the_same_time_is_not_looked_into() {
+    let home = home();
+    let input = "for i in 1 2 3 4 5 6 7 8; do printf '%0300d\\n' $i; done";
+    // It is over before the end of the input or after it, whoever is first.
+    let read = "for i in 1 2 3; do read -r x || :; done";
+    let shared = [
+        format!("{input} | {{ {{ {read}; }} & {read}; wait; cat; }}"),
+        format!("{input} | {{ while read -r x; do :; done & wait; }}"),
+        format!("{input} | {{ exec 3<&0 </dev/null; ({read} <&3) & {read} <&3; wait; }}"),
+        format!(
+            "{input} | {{ exec {{n}}<&0; coproc {{ {read} <&\"$n\"; }}; {read} <&\"$n\"; wait; }}"
+        ),
+        format!("{input} | {{ sleep 0 & {read}; {read}; wait; }}"),
+        format!("exec 30< <({input}); {{ {read}; }} <&30 & wait"),
+        format!(": & exec 30< <({input}); {{ {read}; }} <&30 & wait"),
+        format!(": & f() {{ {{ {read}; }} <$1 & wait; }}; f <({input})"),
+        format!("/proc/$$/exe -c '{{ {{ {read}; }} <&30; }} & wait' 30< <({input})"),
+        // The commands of a pipeline run at the same time.
+        format!("exec 4< <({input}); {{ {read}; }} <&4 | {{ {read}; }} <&4 | {{ {read}; }} <&4"),
+        format!("shopt -s lastpipe; exec 4< <({input}); {{ {read}; }} <&4 | {{ {read}; }} <&4"),
+        // A pipe with a name is for others to open.
+        format!("mkfifo p; {{ {input}; }} >p & while read -r x; do :; done <p; rm p"),
+        format!("mkfifo p; {{ {input}; }} >p & {{ {read}; {read}; cat; }} <p & wait; rm p"),
+    ];
+    for script in shared {
+        let Some((_, log)) = meddled(home.path(), &["-e", "trace=tee"], &script) else {
+            return;
+        };
+        assert!(!log.contains("tee("), "{script}: {log}");
+    }
+    // Nobody else has these at that time.
+    let own = [
+        format!("{{ {input} | {{ {read}; }}; }} & wait"),
+        format!("{input} | while read -r x; do :; done & wait"),
+        format!("{{ {read} < <({input}); while read -r x; do :; done < <({input}); }} & wait"),
+        format!("sleep 0 & {input} | while read -r x; do :; done; wait"),
+        format!("coproc {{ {input}; }}; while read -r x; do :; done <&\"${{COPROC[0]}}\""),
+        format!("{input} | while read -r x; do :; done"),
+        // The shell waits for a pipeline, a subshell and a substitution.
+        format!("{input} | {{ while read -r x; do :; done | cat; }}"),
+        format!("shopt -s lastpipe; {input} | while read -r x; do :; done"),
+        format!("exec 4< <({input}); : <&4 | :; while read -r x; do :; done <&4"),
+        format!(
+            "{input} | {{ (read -r x); y=$(read -r x; cat </dev/null); while read -r x; do :; done; }}"
+        ),
+        format!("exec 4< <({input}); while read -r x; do :; done </dev/fd/4"),
+        format!("exec 4< <({input}); while read -r x; do :; done </proc/self/fd/4"),
+    ];
+    for script in own {
+        let Some((_, log)) = meddled(home.path(), &["-e", "trace=tee"], &script) else {
+            return;
+        };
+        assert!(log.contains("tee("), "{script}");
+    }
+}
+
+#[test]
+fn commands_in_the_background_that_read_a_line_each_leave_the_others() {
+    let home = home();
+    let script = "mkfifo go; for i in 1 2 3 4 5 6 7 8 9 10; do \
+                  for i in 1 2 3 4 5; do echo ok; printf '%0300d\\n' 0; done; done >in; \
+                  cat in | { for w in 1 2 3 4 5 6 7 8 9 10; do \
+                  { : <go; for i in 1 2 3 4 5; do read -r x; done; } & done; \
+                  sleep 0.1; : >go; wait; wc -l; }";
+    let Some((output, _)) = meddled(home.path(), SLOW_LOOKS, script) else {
+        return;
+    };
+    assert_eq!(output.trim(), "50");
+}
+
+#[test]
+fn a_pipe_is_looked_into_after_the_first_512_bytes() {
+    let home = home();
+    // Lines of 64 bytes, of which the first eight are what is read one byte at a time.
+    let input = "while [ ${#n} -lt 40 ]; do n=${n}n; printf '%063d\\n' 0; done";
+    let few = "for i in 1 2 3 4 5 6 7 8; do read -r x; done";
+    let scripts = [
+        (false, format!("{input} | {{ {few}; }}")),
+        (
+            true,
+            format!("{input} | {{ {few}; read -r x; }}").replace("7 8", "7 8 9"),
+        ),
+        // A `read` outside of loops starts anew, also in a function that runs in the shell.
+        (
+            false,
+            format!("{input} | {{ {}}}", "read -r x; ".repeat(20)),
+        ),
+        (
+            false,
+            format!(
+                "f() {{ local l; read -r l; echo; }}; {input} | {{ {}}}",
+                "x=$(f); ".repeat(20)
+            ),
+        ),
+        (true, format!("{input} | {{ read -rd '' x; :; }}")),
+        (
+            false,
+            format!("{input} | {{ mapfile -n 8 x; mapfile -n 8 x; }}"),
+        ),
+        (true, format!("{input} | {{ mapfile -n 9 x; }}")),
+        // Each pipe counts for itself, and also a loop within another one goes on counting.
+        (
+            false,
+            format!(
+                "{few_of} < <({input}) 3< <({input})",
+                few_of = "for i in 1 2 3 4 5 6 7 8; do \
+                     read -r x; read -ru 3 x; done"
+            ),
+        ),
+        (
+            true,
+            format!("{input} | for j in 1 2 3; do for i in 1 2 3; do read -r x; done; done"),
+        ),
+        (false, format!("{input} | {{ {few}; {few}; }}")),
+        (
+            false,
+            format!("for j in 1 2 3; do {few} < <({input}); done"),
+        ),
+        (
+            true,
+            format!(
+                "{input} | {{ select x in a; do [ $REPLY = 1 ] && break; done 2>/dev/null; :; }}"
+            ),
+        ),
+    ];
+    for (looks, script) in scripts {
+        let Some((_, log)) = meddled(home.path(), &["-e", "trace=tee"], &script) else {
+            return;
+        };
+        assert_eq!(log.contains("tee("), looks, "{script}");
+    }
+}
+
+#[test]
+fn shells_that_were_started_apart_and_read_a_few_lines_leave_the_others() {
+    let home = home();
+    let worker = ": <go; for i in 1 2 3 4 5 6; do read -r x; done";
+    std::fs::write(home.path().join("worker"), worker).expect("the directory is writable");
+    let script = "mkfifo go; n=; while [ ${#n} -lt 100 ]; do n=${n}n; echo ok; \
+                  echo 'failed with a message'; done >in; \
+                  cat in | { for w in 1 2 3 4 5 6 7 8 9 10; do /proc/$$/exe worker & done; \
+                  sleep 0.2; : >go; wait; wc -l; }";
+    let Some((output, _)) = meddled(home.path(), SLOW_LOOKS, script) else {
+        return;
+    };
+    assert_eq!(output.trim(), "140");
+}
+
+#[test]
+fn a_system_that_refuses_looks_into_pipes_is_asked_once() {
+    let home = home();
+    let script = "for i in 1 2 3 4 5; do printf '%0300d\\n' $i; done | \
+                  while read -r x; do echo ${#x}; done | tail -n 1";
+    for error in ["EINVAL", "ENOSYS", "EPERM"] {
+        let refuse = format!("inject=tee:error={error}");
+        let options = ["-e", "trace=tee", "-e", &refuse];
+        let Some((output, log)) = meddled(home.path(), &options, script) else {
+            return;
+        };
+        assert_eq!(output, "300\n");
+        assert_eq!(log.matches("tee(").count(), 1, "{log}");
+    }
 }
 
 #[test]

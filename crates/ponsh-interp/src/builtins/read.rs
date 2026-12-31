@@ -1,7 +1,7 @@
 //! The builtins that read input: `read` and `mapfile`.
 
 use ponsh_expand::split::Ifs;
-use ponsh_sys::Fd;
+use ponsh_sys::{Fd, InputKind};
 
 use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant};
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use super::usage;
 use crate::escape;
 use crate::exec::read_into;
+use crate::redirect::OwnFds;
 use crate::shell::{Exec, Shell};
 use crate::util::{Bytes, char_width, describe, lossy, parse_int};
 
@@ -63,33 +64,255 @@ fn split_line(line: &[u8], escaped: &[bool], ifs: &Ifs, count: usize) -> Vec<Byt
 /// little: the pages are in memory already.
 const AHEAD: usize = 4096;
 
+/// How many bytes of a pipe are read one at a time before the shell looks into it. That is not
+/// only to save the calls that make a pipe to look through, which a few short lines are not
+/// worth. Shells that were started apart may share a pipe without knowing, and one that gets
+/// more than its line and ends there takes the rest with it. Most that read just a few lines,
+/// as workers that take a job each do, are done before this.
+const SINGLY: usize = 512;
+
+/// Of how many pipes that are read by turns it is known how much was read of them.
+const COUNTED_PIPES: usize = 4;
+
+/// Where the descriptors of that pipe start. A script sees the numbers from 10 on that
+/// `exec {name}>file` gets, and they are not to depend on what was read.
+const PEEK_FDS_FROM: Fd = 50;
+
+/// How many calls it takes to look into a pipe and read what was seen. A line of no more bytes
+/// than that is read as fast one at a time.
+const LOOK_CALLS: usize = 4;
+
+/// Up to where descriptors are looked at for pipes that another copy of the shell gets. Those of
+/// coprocesses come next, which copies do not get.
+const SHARED_FDS_TO: u8 = 60;
+
+/// Up to where they are looked at if the script has given no descriptor a higher number.
+const FEW_FDS_TO: Fd = 10;
+
+/// How many pipes are remembered as shared, but for those that something is left of. Those that
+/// were not used for longest are most likely closed by now.
+const SHARED_PIPES: usize = 32;
+
+/// What the shell knows of the pipes that it reads, and the pipe of its own through which it
+/// looks into them. That one is kept from one `read` to the next while a loop runs, and is
+/// empty in between.
+#[derive(Debug, Default)]
+pub(crate) struct Peeking {
+    /// The ends to read from and to write to, as [`OwnFds`] knows them.
+    ends: Option<(Fd, Fd)>,
+    /// How many bytes were read one at a time of the pipes that were read last, by their device
+    /// and inode, the latest at the end. It counts from zero when the outermost loop ends, and
+    /// for every `read` outside of loops.
+    singly: Vec<((u64, u64), usize)>,
+    /// How many bytes the last line took. The next one is likely to be about as long.
+    last: usize,
+    /// Whether the system does not let the shell look into pipes.
+    refused: bool,
+    /// The device that pipes without a name are on, once the shell has made one.
+    nameless: Option<u64>,
+    /// Up to where there may be descriptors that a script uses. Not known before it matters: the
+    /// shell may have been started with some.
+    fds_to: Option<Fd>,
+    /// The pipes that others may read from at the same time, the latest at the end.
+    shared: Vec<SharedPipe>,
+}
+
+/// A pipe that is read a byte at a time as others may read from it: another copy of the shell
+/// that runs at the same time has it too, or another process took bytes that the shell had seen
+/// and was about to read, so that it got more than its line.
+#[derive(Debug)]
+struct SharedPipe {
+    /// Its device and inode.
+    identity: (u64, u64),
+    /// What the shell got after its line, which goes to whatever it reads from there next.
+    /// Mostly nothing.
+    rest: Bytes,
+}
+
+impl Peeking {
+    /// What is known of the pipe `identity`, if it is shared.
+    fn shared(&mut self, identity: (u64, u64)) -> Option<&mut SharedPipe> {
+        let mut known = self.shared.iter_mut();
+        known.find(|pipe| pipe.identity == identity)
+    }
+
+    /// Like [`Peeking::shared`], for the pipe that is open at `fd`.
+    fn shared_at(&mut self, fd: Fd) -> Option<&mut SharedPipe> {
+        if self.shared.is_empty() {
+            return None;
+        }
+        self.shared(ponsh_sys::identity(fd).ok()?)
+    }
+
+    /// Remembers that the pipe `identity` is shared, and returns it.
+    fn share(&mut self, identity: (u64, u64)) -> &mut SharedPipe {
+        let known = self
+            .shared
+            .iter()
+            .position(|pipe| pipe.identity == identity);
+        let pipe = match known {
+            Some(at) => self.shared.remove(at),
+            None => SharedPipe {
+                identity,
+                rest: Bytes::new(),
+            },
+        };
+        if self.shared.len() >= SHARED_PIPES
+            && let Some(unused) = self.shared.iter().position(|pipe| pipe.rest.is_empty())
+        {
+            self.shared.remove(unused);
+        }
+        self.shared.push_mut(pipe)
+    }
+
+    /// Remembers the pipes that are open for reading at `first` and above as shared: another copy
+    /// of the shell that runs at the same time has them too, or is about to get them.
+    pub(crate) fn share_open(&mut self, first: Fd) {
+        let fds = first..self.fds_to.unwrap_or(SHARED_FDS_TO.into());
+        let mut used_to = FEW_FDS_TO;
+        for fd in ponsh_sys::open_among::<{ SHARED_FDS_TO as usize }>(fds) {
+            if self.ends.is_some_and(|(from, to)| fd == from || fd == to) {
+                continue;
+            }
+            used_to = used_to.max(fd + 1);
+            if let InputKind::Pipe(identity) = ponsh_sys::input_kind(fd)
+                && !ponsh_sys::is_writable(fd)
+            {
+                self.share(identity);
+            }
+        }
+        self.fds_to.get_or_insert(used_to);
+    }
+
+    /// Takes note that a script may use the descriptor `fd` from now on.
+    pub(crate) fn note_use(&mut self, fd: Fd) {
+        if let Some(fds_to) = &mut self.fds_to {
+            // The number may be the highest there is.
+            *fds_to = (*fds_to).max(fd.min(Fd::from(SHARED_FDS_TO) - 1) + 1);
+        }
+    }
+
+    /// Takes what is left of the pipe `fd` from when more than a line was read.
+    fn take_rest(&mut self, fd: Fd) -> Bytes {
+        let pipe = self.shared_at(fd);
+        pipe.map_or_else(Bytes::new, |pipe| std::mem::take(&mut pipe.rest))
+    }
+
+    /// Whether there is something that [`Peeking::take_rest`] would take.
+    fn has_rest(&mut self, fd: Fd) -> bool {
+        self.shared_at(fd).is_some_and(|pipe| !pipe.rest.is_empty())
+    }
+
+    /// Leaves everything to the shell that this one is a copy of: both would read what the
+    /// other sees in the pipe, and what was read already would be handled twice.
+    pub(crate) fn leave_to_parent(&mut self, own_fds: &mut OwnFds) {
+        self.end(own_fds);
+        for pipe in &mut self.shared {
+            pipe.rest.clear();
+        }
+    }
+
+    /// How many bytes of the pipe `identity` were read one at a time.
+    fn singly(&self, identity: (u64, u64)) -> usize {
+        let mut counted = self.singly.iter().rev();
+        let known = counted.find(|(pipe, _)| *pipe == identity);
+        known.map_or(0, |&(_, count)| count)
+    }
+
+    /// Takes note of what [`Peeking::singly`] is to return.
+    fn count_singly(&mut self, identity: (u64, u64), count: usize) {
+        if let Some(latest) = self.singly.last_mut()
+            && latest.0 == identity
+        {
+            latest.1 = count;
+            return;
+        }
+        self.singly.retain(|(pipe, _)| *pipe != identity);
+        if self.singly.len() >= COUNTED_PIPES {
+            self.singly.remove(0);
+        }
+        self.singly.push((identity, count));
+    }
+
+    /// The ends of the pipe to look through, which is made if there is none. `None` if there
+    /// are no descriptors for it.
+    fn ends(&mut self, own_fds: &mut OwnFds) -> Option<(Fd, Fd)> {
+        if self.ends.is_none() {
+            let (from, to) = ponsh_sys::pipe().ok()?;
+            self.nameless = ponsh_sys::identity(from).ok().map(|(device, _)| device);
+            let kept_from = own_fds.copy(from, PEEK_FDS_FROM);
+            let kept_to = own_fds.copy(to, PEEK_FDS_FROM);
+            ponsh_sys::close(from);
+            ponsh_sys::close(to);
+            match (kept_from, kept_to) {
+                (Ok(from), Ok(to)) => self.ends = Some((from, to)),
+                (kept_from, kept_to) => {
+                    let kept = [kept_from, kept_to].into_iter().flatten();
+                    kept.for_each(|end| own_fds.close(end));
+                }
+            }
+        }
+        let (from, to) = self.ends?;
+        Some((own_fds.now(from), own_fds.now(to)))
+    }
+
+    /// Closes the pipe, if there is one, and starts to count anew.
+    pub(crate) fn end(&mut self, own_fds: &mut OwnFds) {
+        self.singly.clear();
+        if let Some((from, to)) = self.ends.take() {
+            own_fds.close(from);
+            own_fds.close(to);
+        }
+    }
+}
+
 /// The input of `read`, which takes no more of it than its line: what follows belongs to
 /// the next reader, which may be another program.
 ///
-/// From a pipe or a terminal that means reading a byte at a time. A file is read ahead,
-/// and its position moved back to where the line ended.
+/// A file is read ahead, and its position moved back to where the line ended. The shell looks
+/// into a pipe to see how long the line is, and then takes just that. If another process was
+/// faster it gets something else, maybe more than a line, and keeps what is too much for the
+/// next that it reads there. From a terminal or a device it reads a byte at a time, and also
+/// from a pipe that has a name, which is there for processes to share, or that it can write to
+/// as well: such a pipe hands tokens around, and one that the shell keeps would be missed.
 struct Input {
     fd: Fd,
+    kind: InputKind,
     chunk: [u8; AHEAD],
     /// The bytes of the chunk that were read and not taken.
     ahead: std::ops::Range<usize>,
-    /// How many bytes are asked for at once.
-    step: usize,
+    /// The byte that ends a line: none after it is taken from a pipe.
+    delimiter: u8,
+    /// The most bytes that may be taken of anything but a file.
+    wanted: usize,
+    /// Whether that many are taken whatever they are.
+    exact: bool,
+    /// Whether a pipe is not to be looked into.
+    blind: bool,
+    /// Whether it is known if the pipe is shared, and nothing of it is left with the shell.
+    settled: bool,
+    /// How many bytes the line took from a pipe so far.
+    taken: usize,
+    /// How many bytes of the pipe were read one at a time.
+    singly: usize,
     /// When to stop waiting for more.
     deadline: Option<Instant>,
 }
 
 impl Input {
-    fn of(fd: Fd, deadline: Option<Instant>) -> Self {
+    fn of(fd: Fd, delimiter: u8, deadline: Option<Instant>) -> Self {
         Input {
             fd,
+            kind: ponsh_sys::input_kind(fd),
             chunk: [0; AHEAD],
             ahead: 0..0,
-            step: if ponsh_sys::is_stored_file(fd) {
-                AHEAD
-            } else {
-                1
-            },
+            delimiter,
+            wanted: AHEAD,
+            exact: false,
+            blind: false,
+            settled: false,
+            taken: 0,
+            singly: 0,
             deadline,
         }
     }
@@ -97,9 +320,9 @@ impl Input {
     /// The next byte, or `None` at the end of the input. An error of the kind `TimedOut`
     /// means that the deadline came first.
     #[inline]
-    fn next(&mut self) -> io::Result<Option<u8>> {
+    fn next(&mut self, shell: &mut Shell) -> io::Result<Option<u8>> {
         if self.ahead.is_empty() {
-            self.fill()?;
+            self.fill(shell)?;
         }
         Ok(self.ahead.next().map(|index| self.chunk[index]))
     }
@@ -107,31 +330,153 @@ impl Input {
     /// Waits for more input and reads it. Kept apart from [`Input::next`], which runs for
     /// every byte and is to stay small.
     #[inline(never)]
-    fn fill(&mut self) -> io::Result<()> {
+    fn fill(&mut self, shell: &mut Shell) -> io::Result<()> {
+        if !self.settled && self.take_rest(shell) {
+            return Ok(());
+        }
+        let result = self.read_more(shell);
+        if let Err(error) = &result
+            && error.kind() == ErrorKind::Interrupted
+        {
+            // A trap that runs now may read from the same pipe, or share it.
+            self.settled = false;
+        }
+        result
+    }
+
+    /// Finds out whether the pipe is shared, and whether the shell has something left of it,
+    /// which is what comes next then.
+    fn take_rest(&mut self, shell: &mut Shell) -> bool {
+        self.settled = true;
+        let InputKind::Pipe(identity) = self.kind else {
+            return false;
+        };
+        self.singly = self.singly.max(shell.peeking.singly(identity));
+        let Some(pipe) = shell.peeking.shared(identity) else {
+            return false;
+        };
+        self.blind = true;
+        // It came with one read, and so fits.
+        let rest = std::mem::take(&mut pipe.rest);
+        self.chunk[..rest.len()].copy_from_slice(&rest);
+        self.ahead = 0..rest.len();
+        !rest.is_empty()
+    }
+
+    /// Reads what comes next, once there is something.
+    fn read_more(&mut self, shell: &mut Shell) -> io::Result<()> {
         if let Some(deadline) = self.deadline {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() || !has_input(self.fd, left)? {
                 return Err(ErrorKind::TimedOut.into());
             }
         }
-        let chunk = &mut self.chunk[..self.step];
-        let count = if self.step == AHEAD {
-            ponsh_sys::read_stored(self.fd, chunk)?
-        } else {
-            ponsh_sys::read_once(self.fd, chunk)?
+        let count = match self.kind {
+            InputKind::Stored => ponsh_sys::read_stored(self.fd, &mut self.chunk)?,
+            _ if self.exact => {
+                let length = self.wanted.min(AHEAD);
+                ponsh_sys::read_once(self.fd, &mut self.chunk[..length])?
+            }
+            InputKind::Pipe(_) => {
+                let length = self.look_ahead(shell);
+                // Another process may have taken what was seen there: what counts is what
+                // this gets.
+                ponsh_sys::read_once(self.fd, &mut self.chunk[..length])?
+            }
+            InputKind::Other => ponsh_sys::read_once(self.fd, &mut self.chunk[..1])?,
         };
         self.ahead = 0..count;
+        self.taken += count;
         Ok(())
     }
 
-    /// Returns what was read ahead to the file.
-    fn give_back(&mut self) {
-        if !self.ahead.is_empty() {
-            // Only a file is read ahead, and the position of a file can be moved.
-            let _ = ponsh_sys::unread(self.fd, self.ahead.len());
-            self.ahead = 0..0;
+    /// How many bytes to read from the pipe: as many as are in it up to the end of the line,
+    /// and one if that is not known. Waiting for the first is left to reading it.
+    fn look_ahead(&mut self, shell: &mut Shell) -> usize {
+        let wanted = self.wanted.min(AHEAD);
+        let is_short = shell.peeking.last <= LOOK_CALLS && self.taken < LOOK_CALLS;
+        let looks = self.singly >= SINGLY && !self.blind && !shell.peeking.refused;
+        if looks && wanted > 1 && !is_short {
+            if self.has_name(shell) || ponsh_sys::is_writable(self.fd) {
+                self.blind = true;
+                return 1;
+            }
+            let Some(through) = shell.peeking.ends(&mut shell.own_fds) else {
+                // It is tried again after as many bytes.
+                self.singly = 1;
+                return 1;
+            };
+            // Whether it has a name is only known now, if this is the first.
+            if self.has_name(shell) {
+                self.blind = true;
+                return 1;
+            }
+            match ponsh_sys::peek(self.fd, through, &mut self.chunk[..wanted]) {
+                Ok(0) => {}
+                Ok(count) => {
+                    let mut seen = self.chunk[..count].iter();
+                    let end = seen.position(|&byte| byte == self.delimiter);
+                    return end.map_or(count, |end| end + 1);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) if is_refusal(&error) => {
+                    shell.peeking.end(&mut shell.own_fds);
+                    shell.peeking.refused = true;
+                }
+                // Something may be left in the pipe of the shell's own.
+                Err(_) => {
+                    shell.peeking.end(&mut shell.own_fds);
+                    self.singly = 0;
+                }
+            }
+        }
+        self.singly += 1;
+        1
+    }
+
+    /// Whether the pipe is known to have a name. It takes no call to find out: such a pipe is on
+    /// the device of its file, and the others are all on one of their own.
+    fn has_name(&self, shell: &Shell) -> bool {
+        let InputKind::Pipe((device, _)) = self.kind else {
+            return false;
+        };
+        let nameless = shell.peeking.nameless;
+        nameless.is_some_and(|known| known != device)
+    }
+
+    /// Takes note that a line has ended.
+    fn end_line(&mut self, shell: &mut Shell) {
+        if let InputKind::Pipe(identity) = self.kind {
+            shell.peeking.count_singly(identity, self.singly);
+            shell.peeking.last = std::mem::take(&mut self.taken);
         }
     }
+
+    /// Returns what was read and not taken to the file, or keeps it for the next that reads
+    /// from the pipe.
+    fn give_back(&mut self, shell: &mut Shell) {
+        // What runs before the next line may read there as well.
+        self.settled = false;
+        let rest = std::mem::take(&mut self.ahead);
+        if rest.is_empty() {
+            return;
+        }
+        if let InputKind::Pipe(identity) = self.kind {
+            shell.peeking.share(identity).rest = self.chunk[rest].to_vec();
+        } else {
+            // Of anything else but a file no more is read than is taken, and the position of
+            // a file can be moved.
+            let _ = ponsh_sys::unread(self.fd, rest.len());
+        }
+    }
+}
+
+/// Whether `error` says that the system does not let the shell look into any pipe.
+fn is_refusal(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::InvalidInput | ErrorKind::Unsupported | ErrorKind::PermissionDenied
+    )
 }
 
 /// Whether `fd` can be read without waiting, now or once at most `wait` has passed.
@@ -296,11 +641,17 @@ struct ReadOptions {
     prompt: Option<Bytes>,
 }
 
+pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let result = read_line(shell, args);
+    shell.end_peeking();
+    result
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the options, the input loop and the assignment share their state"
 )]
-pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+fn read_line(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut options = ReadOptions {
         raw: false,
         silent: false,
@@ -365,10 +716,18 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         .iter()
         .map(|name| lossy(name).into_owned())
         .collect();
+    // What the shell keeps for itself is not open, as a script sees it.
+    if shell.is_own_fd(options.fd) {
+        if !options.timeout.is_some_and(|timeout| timeout.is_zero()) {
+            shell.report(format_args!("read: {}: Bad file descriptor", options.fd));
+        }
+        return Ok(1);
+    }
     // Without any time to wait, the question is only whether there is something to read.
     if options.timeout.is_some_and(|timeout| timeout.is_zero()) {
         let ready = ponsh_sys::is_open(options.fd)
-            && has_input(options.fd, Duration::ZERO).unwrap_or(false);
+            && (shell.peeking.has_rest(options.fd)
+                || has_input(options.fd, Duration::ZERO).unwrap_or(false));
         return Ok(i32::from(!ready));
     }
     let mut typing = Typing::begin(&options);
@@ -382,20 +741,25 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let deadline = options
         .timeout
         .and_then(|timeout| Instant::now().checked_add(timeout));
-    let mut input = Input::of(options.fd, deadline);
+    let mut input = Input::of(options.fd, options.delimiter, deadline);
     let mut line = Line::default();
     let mut status = 1;
     let exact = options.limit.is_some_and(|(_, exact)| exact);
+    input.exact = exact;
     let mut backslash = false;
     loop {
-        if options.limit.is_some_and(|(limit, _)| line.is_full(limit)) {
-            status = 0;
-            break;
+        if let Some((limit, _)) = options.limit {
+            if line.is_full(limit) {
+                status = 0;
+                break;
+            }
+            // A character has at least one byte, so none of these is too much.
+            input.wanted = limit.saturating_sub(line.chars).max(1);
         }
         if typing.as_ref().is_some_and(Typing::is_over) {
             break;
         }
-        let byte = match input.next() {
+        let byte = match input.next(shell) {
             Ok(Some(byte)) => byte,
             // A signal may end the wait for input: it ends the shell, its trap runs, or the
             // interrupt key of an interactive shell abandons the command.
@@ -449,7 +813,8 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         }
     }
 
-    input.give_back();
+    input.end_line(shell);
+    input.give_back(shell);
     drop(typing);
     let Line {
         bytes: line,
@@ -491,9 +856,9 @@ pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 /// when nothing was read, and after an error, which is reported. The interrupt key of an
 /// interactive shell ends the wait for it.
 pub(crate) fn line_of_input(shell: &mut Shell) -> Exec<Option<Bytes>> {
-    let mut input = Input::of(ponsh_sys::STDIN, None);
+    let mut input = Input::of(ponsh_sys::STDIN, b'\n', None);
     let line = next_line(shell, &mut input, b'\n')?;
-    input.give_back();
+    input.give_back(shell);
     match line {
         Ok(Some(mut line)) => {
             line.pop_if(|last| *last == b'\n');
@@ -517,7 +882,7 @@ fn next_line(
 ) -> Exec<io::Result<Option<Bytes>>> {
     let mut line = Bytes::new();
     loop {
-        match input.next() {
+        match input.next(shell) {
             Ok(Some(byte)) => {
                 line.push(byte);
                 if byte == delimiter {
@@ -529,6 +894,7 @@ fn next_line(
             Err(error) => return Ok(Err(error)),
         }
     }
+    input.end_line(shell);
     Ok(Ok((!line.is_empty()).then_some(line)))
 }
 
@@ -538,11 +904,17 @@ fn unreadable(shell: &mut Shell, fd: Fd, error: &io::Error) -> i32 {
     1
 }
 
+pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let result = read_lines(shell, args);
+    shell.end_peeking();
+    result
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the options and the two ways to take the lines share their state"
 )]
-pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+fn read_lines(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut trim = false;
     let mut delimiter = b'\n';
     let (mut limit, mut origin, mut skip) = (usize::MAX, None, 0_usize);
@@ -586,7 +958,9 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 (b'O', Some(_)) => origin = number,
                 (b's', Some(number)) => skip = number,
                 (b'u', _) => match number.and_then(|number| Fd::try_from(number).ok()) {
-                    Some(number) if ponsh_sys::is_open(number) => fd = number,
+                    Some(number) if ponsh_sys::is_open(number) && !shell.is_own_fd(number) => {
+                        fd = number;
+                    }
                     _ => return Ok(refuse_descriptor(shell, args, &value)),
                 },
                 _ => return usage(shell, args, "invalid option"),
@@ -613,7 +987,7 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let first = origin.unwrap_or(0);
 
     if limit == usize::MAX && callback.is_none() {
-        let mut input = Bytes::new();
+        let mut input = shell.peeking.take_rest(fd);
         let status = match read_into(fd, &mut input, ponsh_sys::read_or_give_up) {
             Ok(()) => 0,
             Err(error) => {
@@ -634,7 +1008,7 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     }
 
     // The lines after the last one are for others, and a callback sees each as it comes.
-    let mut input = Input::of(fd, None);
+    let mut input = Input::of(fd, delimiter, None);
     for _ in 0..skip {
         match next_line(shell, &mut input, delimiter)? {
             Ok(Some(_)) => {}
@@ -655,7 +1029,7 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             && (read + 1).is_multiple_of(quantum)
         {
             // It may read from the same input.
-            input.give_back();
+            input.give_back(shell);
             let quoted = escape::quote_single(&line);
             let command = [
                 callback.as_slice(),
@@ -666,8 +1040,11 @@ pub(super) fn mapfile(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             ];
             shell.run_text(&command.concat())?;
         }
-        shell.assign(&name, Some(subscript.as_bytes()), line, false)?;
+        if let Err(end) = shell.assign(&name, Some(subscript.as_bytes()), line, false) {
+            input.give_back(shell);
+            return Err(end);
+        }
     }
-    input.give_back();
+    input.give_back(shell);
     Ok(0)
 }
