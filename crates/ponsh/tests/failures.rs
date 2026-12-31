@@ -68,6 +68,11 @@ const SCRIPTS: &[(&str, &str)] = &[
         "process substitution",
         "read -r x < <(echo a) && echo \"$x\"",
     ),
+    (
+        "lines of a pipe",
+        "n=0; while read -r x; do n=$((n + 1)); done < <(printf 'line %0300d\n' 1 2 3) && \
+         [ \"$n\" = 3 ] && read -r x < <(echo 'a line of some length') && echo \"$x\"",
+    ),
     ("background", "{ echo a >out & } && wait $! && echo done"),
     ("sourced file", ". ./library && echo \"$sourced\""),
     ("lines of a file", "mapfile -t x <lines && echo \"${x[*]}\""),
@@ -158,6 +163,8 @@ const REFUSED_MOST: &[Failure] = &[
     all("fcntl", "EMFILE"),
     all("pipe2", "EMFILE"),
     all("memfd_create", "EMFILE"),
+    all("tee", "ENOMEM"),
+    all("tee", "EINVAL"),
     PROCESSES,
     of_files("execve", "ENOMEM"),
     of_files("openat", "ENFILE"),
@@ -173,6 +180,7 @@ const INTERRUPTED: &[Failure] = &[
     all("read", "EINTR"),
     all("write", "EINTR"),
     all("wait4", "EINTR"),
+    all("tee", "EINTR"),
     of_files("openat", "EINTR"),
     of_files("read", "EINTR"),
     of_files("write", "EINTR"),
@@ -644,4 +652,14 @@ kill \"$killer\"; wait \"$killer\"; [ \"$n\" -gt 5 ] || echo \"only $n signals\"
         (0, ""),
         "{outcome:?}"
     );
+}
+
+#[test]
+fn a_descriptor_with_the_highest_number_there_is_does_no_harm() {
+    // The job makes the shell keep track of the numbers that are used.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ponsh"))
+        .args(["-c", ": & : 2147483647</dev/null; echo \"status:$?\""])
+        .output()
+        .expect("the shell starts");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "status:1\n");
 }

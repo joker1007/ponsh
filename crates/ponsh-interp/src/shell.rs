@@ -381,6 +381,9 @@ pub struct Shell {
     pub(crate) exit_trap_ran: bool,
     /// The descriptors the shell keeps where a script does not see them.
     pub(crate) own_fds: crate::redirect::OwnFds,
+    /// How the shell looks into the pipes that `read` reads. Apart from the rest, which every
+    /// command uses and is to stay close together.
+    pub(crate) peeking: Box<crate::builtins::read::Peeking>,
     /// The options that `setopt` turned on, by their names in zsh.
     pub(crate) zsh_options: std::collections::BTreeSet<&'static str>,
     /// The builtins that `enable -n` turned off.
@@ -428,6 +431,8 @@ pub struct Shell {
     /// Where `getopts` stopped.
     pub(crate) getopts_state: crate::builtins::GetoptsState,
     pub(crate) loop_depth: u32,
+    /// How many loops run, also those around the function that does.
+    pub(crate) loops_running: u32,
     /// How many `.` files are being read.
     pub(crate) source_depth: u32,
     /// The directories of `pushd`, most recent last. The current directory is not in it.
@@ -546,6 +551,7 @@ impl Shell {
             shopts: Shopts::default(),
             traps: BTreeMap::new(),
             own_fds: crate::redirect::OwnFds::default(),
+            peeking: Box::default(),
             zsh_options: crate::builtins::ZSH_OPTIONS_ON.into_iter().collect(),
             disabled_builtins: std::collections::BTreeSet::new(),
             local_options: Vec::new(),
@@ -568,6 +574,7 @@ impl Shell {
             line_runs: false,
             getopts_state: crate::builtins::GetoptsState::default(),
             loop_depth: 0,
+            loops_running: 0,
             source_depth: 0,
             dir_stack: Vec::new(),
             history: None,

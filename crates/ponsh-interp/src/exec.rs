@@ -602,6 +602,16 @@ impl Shell {
             self.debug_parts(chunk, parts(&list.first))?;
         }
         let mut launch = self.launch(Ground::Back);
+        // A background command does not take the input of the script or the terminal away from
+        // the shell. One that was given input for the commands around it may read that, and
+        // job control stops what reads the terminal.
+        let gets_input = launch.is_job() || self.input_given || asks_for_input(list);
+        let first = if gets_input {
+            ponsh_sys::STDIN
+        } else {
+            ponsh_sys::STDOUT
+        };
+        self.peeking.share_open(first);
         match self.fork_in(&mut launch)? {
             Fork::Child => {
                 self.enter_subshell();
@@ -609,12 +619,7 @@ impl Shell {
                     && announced
                     && (!list.first.rest.is_empty()
                         || matches!(list.first.first.kind, CommandKind::Simple(_)));
-                // A background command does not take the input of the script or the terminal
-                // away from the shell. One that was given input for the commands around it
-                // may read that, and job control stops what reads the terminal.
-                if !launch.is_job()
-                    && !self.input_given
-                    && !asks_for_input(list)
+                if !gets_input
                     && let Ok(null) = ponsh_sys::open(c"/dev/null", ponsh_sys::OpenMode::Read)
                     && null != ponsh_sys::STDIN
                 {
@@ -785,6 +790,10 @@ impl Shell {
             self.debug_pipeline(chunk, pipeline)?;
         }
         let in_shell = self.keeps_last_pipe();
+        if in_shell {
+            // The last command runs here, at the same time as the others.
+            self.peeking.share_open(ponsh_sys::STDERR);
+        }
         let mut launch = self.launch(Ground::Fore);
         let mut input: Option<Fd> = None;
         for (index, command) in parts(pipeline).enumerate() {
@@ -848,19 +857,11 @@ impl Shell {
                     } else {
                         Input::Inherited
                     };
-                    if let Some(input) = input {
-                        let _ = ponsh_sys::dup2(input, ponsh_sys::STDIN);
-                        ponsh_sys::close(input);
-                    }
-                    if let Some((kind, (read, write))) = output {
-                        ponsh_sys::close(read);
-                        let _ = ponsh_sys::dup2(write, ponsh_sys::STDOUT);
-                        if kind == Pipe::StdoutAndStderr {
-                            let _ = ponsh_sys::dup2(write, ponsh_sys::STDERR);
-                        }
-                        ponsh_sys::close(write);
-                    }
+                    connect(input, output);
                     self.enter_subshell();
+                    // The other commands of the pipeline have the same descriptors, but for
+                    // the input and the output. The shell itself only waits.
+                    self.peeking.share_open(ponsh_sys::STDERR);
                     let simple = matches!(command.kind, CommandKind::Simple(_));
                     self.debug_ran = self.debug_armed && simple;
                     self.replace_next = simple;
@@ -1010,6 +1011,8 @@ impl Shell {
     /// its output, and names the shell's ends of them in an array.
     fn run_coproc(&mut self, chunk: &Chunk, command: &Command, coprocess: &Coproc) -> Exec {
         let name = coprocess.name.map_or("COPROC", |name| chunk.word(name));
+        // It has an input of its own, which nobody shares.
+        self.peeking.share_open(ponsh_sys::STDOUT);
         let (to_read, to_write) = self.pipe()?;
         let (from_read, from_write) = match self.pipe() {
             Ok(ends) => ends,
@@ -1123,10 +1126,19 @@ impl Shell {
         result
     }
 
+    /// Closes the pipe with which `read` looks into others, unless a loop runs that is likely
+    /// to read on.
+    pub(crate) fn end_peeking(&mut self) {
+        if self.loops_running == 0 {
+            self.peeking.end(&mut self.own_fds);
+        }
+    }
+
     /// Runs a loop: `step` runs the condition and the body of one iteration and returns
     /// `Ok(false)` when the loop is over. A break or continue for this loop is handled here.
     fn run_loop(&mut self, mut step: impl FnMut(&mut Self) -> Exec<bool>) -> Exec {
         self.loop_depth += 1;
+        self.loops_running += 1;
         let mut status = 0;
         let result = loop {
             // `continue` leaves the list before it looks for signals.
@@ -1149,6 +1161,8 @@ impl Shell {
             }
         };
         self.loop_depth -= 1;
+        self.loops_running -= 1;
+        self.end_peeking();
         if result.is_ok() {
             self.status = status;
         }
@@ -2658,6 +2672,7 @@ impl Shell {
                 };
                 // The command that gets the path must inherit the descriptor.
                 let _ = ponsh_sys::dup2(ours, ours);
+                self.peeking.note_use(ours);
                 self.process_fds.push(ours);
                 Ok(format!("/dev/fd/{ours}").into_bytes())
             }
@@ -2824,6 +2839,23 @@ fn sorted(environment: &Strings) -> Vec<&[u8]> {
     let mut strings: Vec<&[u8]> = environment.slices().collect();
     strings.sort_unstable();
     strings
+}
+
+/// Makes `input` the standard input of this process, a part of a pipeline, and the end to write
+/// to of `output` its standard output.
+fn connect(input: Option<Fd>, output: Option<(Pipe, (Fd, Fd))>) {
+    if let Some(input) = input {
+        let _ = ponsh_sys::dup2(input, ponsh_sys::STDIN);
+        ponsh_sys::close(input);
+    }
+    if let Some((kind, (read, write))) = output {
+        ponsh_sys::close(read);
+        let _ = ponsh_sys::dup2(write, ponsh_sys::STDOUT);
+        if kind == Pipe::StdoutAndStderr {
+            let _ = ponsh_sys::dup2(write, ponsh_sys::STDERR);
+        }
+        ponsh_sys::close(write);
+    }
 }
 
 /// Whether `list`, run in the background, is to have the input of the shell. As in bash, that is

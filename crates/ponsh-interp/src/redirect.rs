@@ -199,7 +199,7 @@ impl Shell {
     }
 
     /// Whether `fd` is a descriptor the shell keeps for itself.
-    fn is_own_fd(&self, fd: Fd) -> bool {
+    pub(crate) fn is_own_fd(&self, fd: Fd) -> bool {
         self.own_fds.has(fd) || self.terminal == Some(fd)
     }
 
@@ -379,6 +379,7 @@ impl Shell {
                 return self.redirect_variable(name, &source, saved, backup);
             }
         };
+        self.peeking.note_use(target);
         if let Err(error) = self.give_way(target) {
             self.report(format_args!("{target}: {}", describe(&error)));
             source.abandon();
@@ -471,6 +472,7 @@ impl Shell {
             Ok(copy) => {
                 // Unlike the shell's own descriptors, this one is passed on to commands.
                 let _ = ponsh_sys::dup2(copy, copy);
+                self.peeking.note_use(copy);
                 let subscript = subscript.map(str::as_bytes);
                 let done = self
                     .assign_or_report(name, subscript, int_bytes(i64::from(copy)))
