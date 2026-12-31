@@ -1,7 +1,7 @@
 # What the suites of run.sh need besides a shell. bash is the one of the image, and run.sh
 # puts ponsh in its place for the other half of the comparison. It is bash 5.2, the version
 # that ponsh says it is: some of the suites ask, and test other things for another one.
-FROM docker.io/library/debian:trixie-slim@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+FROM docker.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
 RUN apt-get update -qq \
   && apt-get install -y -qq --no-install-recommends \
     bc bsdextrautils file gawk git jq less locales locales-all make ncurses-bin \
