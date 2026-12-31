@@ -111,15 +111,16 @@ impl Job {
         self.processes.last().map_or(0, |process| process.pid)
     }
 
-    /// How many processes have not ended.
-    fn alive(&self) -> usize {
-        let ended = |process: &&Process| {
-            matches!(
+    /// The processes that have not ended.
+    pub(crate) fn alive(&self) -> Vec<Pid> {
+        let alive = |process: &&Process| {
+            !matches!(
                 process.status,
                 Some(WaitStatus::Exited(_) | WaitStatus::Signaled(_))
             )
         };
-        self.processes.len() - self.processes.iter().filter(ended).count()
+        let alive = self.processes.iter().filter(alive);
+        alive.map(|process| process.pid).collect()
     }
 
     /// Sends `signal` to the processes of the job.
@@ -800,7 +801,7 @@ impl Shell {
                     self.restore_terminal();
                 }
                 job.reported = true;
-                self.unreaped += job.alive();
+                self.leave_unwatched(&job.alive());
                 let id = self.jobs.add(job);
                 if let Some(job) = self.jobs.get(id) {
                     let line = self.jobs.line(job, Listing::Plain);
@@ -852,7 +853,7 @@ impl Shell {
     /// Starts keeping track of a command that was started in the background, and returns
     /// the number of its job.
     pub(crate) fn add_background(&mut self, launch: &Launch, command: String) -> usize {
-        self.unreaped += launch.pids.len();
+        self.leave_unwatched(&launch.pids);
         let job = Job::new(launch.group(), &launch.pids, command);
         self.last_background = Some(job.last_pid());
         let (pid, id) = (job.last_pid(), self.jobs.add(job));
@@ -867,6 +868,7 @@ impl Shell {
     fn record(&mut self, pid: Pid, status: WaitStatus) {
         if matches!(status, WaitStatus::Exited(_) | WaitStatus::Signaled(_)) {
             self.unreaped = self.unreaped.saturating_sub(1);
+            self.unwatched.retain(|&unwatched| unwatched != pid);
             self.coprocess_ended(pid);
         }
         // Without job control a process that stops still counts as running: nobody but
@@ -918,7 +920,10 @@ impl Shell {
                 Ok(None) => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 // There is no child left.
-                Err(_) => self.unreaped = 0,
+                Err(_) => {
+                    self.unreaped = 0;
+                    self.unwatched.clear();
+                }
             }
         }
         if !self.interactive {
@@ -930,6 +935,36 @@ impl Shell {
                 }
             }
         }
+    }
+
+    /// Notes that nothing waits for the children `pids` from here on.
+    pub(crate) fn leave_unwatched(&mut self, pids: &[Pid]) {
+        self.unreaped += pids.len();
+        // Only a prompt looks for each of them.
+        if self.interactive {
+            self.unwatched.extend(pids);
+        }
+    }
+
+    /// Does what `reap` does while the prompt waits for a key. Other children, such as the
+    /// program that makes the prompt, are waited for by whoever started them, so this looks
+    /// only for its own. Returns whether any of them still runs.
+    pub fn collect_children(&mut self) -> bool {
+        for pid in self.unwatched.clone() {
+            loop {
+                match ponsh_sys::wait_change(Some(pid), Wait::Poll) {
+                    Ok(Some((pid, status))) => self.record(pid, status),
+                    Ok(None) => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    // Something else has collected it.
+                    Err(_) => {
+                        self.unwatched.retain(|&unwatched| unwatched != pid);
+                        break;
+                    }
+                }
+            }
+        }
+        !self.unwatched.is_empty()
     }
 
     /// Waits until a child changes state. Returns the status for `wait` to end with if a
@@ -957,6 +992,7 @@ impl Shell {
                 Err(_) => {
                     // No child is left: whatever the table says runs has gone unseen.
                     self.unreaped = 0;
+                    self.unwatched.clear();
                     for id in self.jobs.ids() {
                         let Some(job) = self.jobs.get_mut(id) else {
                             continue;

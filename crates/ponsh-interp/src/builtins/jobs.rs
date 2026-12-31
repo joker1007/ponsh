@@ -121,16 +121,9 @@ pub(super) fn fg(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     };
     print(shell, format!("{}\n", job.command).as_bytes());
     // The processes are waited for from here on.
-    let alive = job
-        .processes
-        .iter()
-        .filter(|process| process.status.is_none())
-        .count();
-    let stopped = matches!(job.state(), State::Stopped(_));
-    shell.unreaped =
-        shell
-            .unreaped
-            .saturating_sub(if stopped { job.processes.len() } else { alive });
+    let alive = job.alive();
+    shell.unreaped = shell.unreaped.saturating_sub(alive.len());
+    shell.unwatched.retain(|pid| !alive.contains(pid));
     if let (Some(terminal), Some(modes)) = (shell.terminal, job.modes.take()) {
         let _ = ponsh_sys::set_terminal_modes(terminal, &modes);
     }

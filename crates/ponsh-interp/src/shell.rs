@@ -485,6 +485,8 @@ pub struct Shell {
     pub(crate) finished: Vec<(Pid, i32)>,
     /// How many children run with nothing waiting for them; see `reap`.
     pub(crate) unreaped: usize,
+    /// Which children those are, in an interactive shell; see `collect_children`.
+    pub(crate) unwatched: Vec<Pid>,
     /// Where commands were found in `PATH`.
     pub(crate) command_paths: FastMap<Bytes, Bytes>,
     paths_stamp: u64,
@@ -616,6 +618,7 @@ impl Shell {
             environment: RefCell::new(None),
             finished: Vec::new(),
             unreaped: 0,
+            unwatched: Vec::new(),
             command_paths: FastMap::default(),
             paths_stamp: 0,
             arith_cache: FastMap::default(),

@@ -16,6 +16,7 @@ use std::ffi::{CStr, c_int};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering, compiler_fence};
 use std::time::Duration;
+use std::time::Instant;
 
 /// A file descriptor number.
 pub type Fd = c_int;
@@ -1886,45 +1887,73 @@ pub fn wait_unless_ending(pid: Pid, skipped: Option<i32>) -> io::Result<WaitStat
 /// state or a signal comes. None of these goes unseen: signals are held back while it looks,
 /// and let in only while the process sleeps.
 fn sleep_until<T>(mut look: impl FnMut() -> Option<T>) -> T {
-    extern "C" fn wake(_signal: c_int) {}
-    let handler: extern "C" fn(c_int) = wake;
-    let mask = block_signals();
-    // SAFETY: all-zero values are valid for sigaction to fill in or to read as "no flags
-    // and an empty mask"; the handler does nothing, which is async-signal-safe; the
-    // pointers are valid for the calls. A signal for a child that is ignored, as it is
-    // unless a trap is set for it, would not end the sleep: it is given a handler for as
-    // long as this waits.
-    let before = unsafe {
-        let mut before: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(libc::SIGCHLD, std::ptr::null(), &raw mut before);
-        let unhandled =
-            before.sa_sigaction == libc::SIG_DFL || before.sa_sigaction == libc::SIG_IGN;
-        unhandled.then(|| {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = handler as libc::sighandler_t;
-            libc::sigemptyset(&raw mut action.sa_mask);
-            libc::sigaction(libc::SIGCHLD, &raw const action, std::ptr::null_mut());
-            before
-        })
-    };
-    let mut sleeping = mask.0;
-    // SAFETY: the set is valid. Whatever the shell was started with, the sleep ends when
-    // a child changes state.
-    unsafe { libc::sigdelset(&raw mut sleeping, libc::SIGCHLD) };
-    let found = loop {
+    let children = ChildSignal::hold();
+    loop {
         if let Some(found) = look() {
-            break found;
+            return found;
         }
         // SAFETY: the set is valid. The signals that were held back since they were
         // blocked arrive now, and end the sleep at once.
-        unsafe { libc::sigsuspend(&raw const sleeping) };
-    };
-    if let Some(before) = before {
-        // SAFETY: `before` is what sigaction filled in above.
-        unsafe { libc::sigaction(libc::SIGCHLD, &raw const before, std::ptr::null_mut()) };
+        unsafe { libc::sigsuspend(&raw const children.sleeping) };
     }
-    restore_signals(&mask);
-    found
+}
+
+/// Whether the signal for a child came while a [`ChildSignal`] had a handler for it.
+static CHILD_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// While this is there, signals are held back, and a child that changes state ends a sleep
+/// that lets in the signals of `sleeping`. All is as before when it is dropped.
+struct ChildSignal {
+    before: Option<libc::sigaction>,
+    mask: SignalMask,
+    sleeping: libc::sigset_t,
+}
+
+impl ChildSignal {
+    fn hold() -> Self {
+        extern "C" fn wake(_signal: c_int) {
+            CHILD_CHANGED.store(true, Ordering::Relaxed);
+        }
+        let handler: extern "C" fn(c_int) = wake;
+        let mask = block_signals();
+        // SAFETY: all-zero values are valid for sigaction to fill in or to read as "no flags
+        // and an empty mask"; the handler only stores to an atomic, which is
+        // async-signal-safe; the pointers are valid for the calls. A signal for a child that
+        // is ignored, as it is unless a trap is set for it, would not end the sleep: it is
+        // given a handler for as long as this is there.
+        let before = unsafe {
+            let mut before: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGCHLD, std::ptr::null(), &raw mut before);
+            let unhandled =
+                before.sa_sigaction == libc::SIG_DFL || before.sa_sigaction == libc::SIG_IGN;
+            unhandled.then(|| {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = handler as libc::sighandler_t;
+                libc::sigemptyset(&raw mut action.sa_mask);
+                libc::sigaction(libc::SIGCHLD, &raw const action, std::ptr::null_mut());
+                before
+            })
+        };
+        let mut sleeping = mask.0;
+        // SAFETY: the set is valid. Whatever the shell was started with, the sleep ends when
+        // a child changes state.
+        unsafe { libc::sigdelset(&raw mut sleeping, libc::SIGCHLD) };
+        ChildSignal {
+            before,
+            mask,
+            sleeping,
+        }
+    }
+}
+
+impl Drop for ChildSignal {
+    fn drop(&mut self) {
+        if let Some(before) = &self.before {
+            // SAFETY: `before` is what sigaction filled in.
+            unsafe { libc::sigaction(libc::SIGCHLD, before, std::ptr::null_mut()) };
+        }
+        restore_signals(&self.mask);
+    }
 }
 
 /// Reads from `fd` into `buffer` once and returns how many bytes arrived; zero is the end.
@@ -2019,6 +2048,22 @@ fn poll_unless(
     timeout: Option<std::time::Duration>,
     stops: fn() -> bool,
 ) -> io::Result<()> {
+    let mask = block_signals();
+    let result = if stops() {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        poll_with(polled, timeout, &mask.0)
+    };
+    restore_signals(&mask);
+    result
+}
+
+/// Waits like poll, with the signals of `mask` blocked meanwhile and no others.
+fn poll_with(
+    polled: &mut [libc::pollfd],
+    timeout: Option<std::time::Duration>,
+    mask: &libc::sigset_t,
+) -> io::Result<()> {
     let timeout = timeout.map(|timeout| libc::timespec {
         tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
         tv_nsec: timeout.subsec_nanos().into(),
@@ -2027,17 +2072,9 @@ fn poll_unless(
         .as_ref()
         .map_or(std::ptr::null(), std::ptr::from_ref);
     let count = libc::nfds_t::try_from(polled.len()).expect("a handful of descriptors");
-    let mask = block_signals();
-    let result = if stops() {
-        Err(io::ErrorKind::Interrupted.into())
-    } else {
-        // SAFETY: the pointer and the count describe `polled`, which ppoll fills in place; the
-        // time is null or valid for the call, and so is the set.
-        check(unsafe { libc::ppoll(polled.as_mut_ptr(), count, timeout, &raw const mask.0) })
-            .map(drop)
-    };
-    restore_signals(&mask);
-    result
+    // SAFETY: the pointer and the count describe `polled`, which ppoll fills in place; the
+    // time is null or valid for the call, and so is the set.
+    check(unsafe { libc::ppoll(polled.as_mut_ptr(), count, timeout, mask) }).map(drop)
 }
 
 /// How a terminal treats what is typed and what is written.
@@ -2137,14 +2174,7 @@ pub fn terminal_size(fd: Fd) -> Option<(u16, u16)> {
 ///
 /// Panics if `fds` has more descriptors than the system can count, which no caller has.
 pub fn wait_readable(fds: &[Fd], timeout: Option<std::time::Duration>) -> io::Result<Vec<bool>> {
-    let mut polled: Vec<libc::pollfd> = fds
-        .iter()
-        .map(|&fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        })
-        .collect();
+    let mut polled = readable(fds);
     if may_give_up() {
         poll_unless(&mut polled, timeout, gives_up)?;
         return Ok(polled.iter().map(|entry| entry.revents != 0).collect());
@@ -2157,6 +2187,64 @@ pub fn wait_readable(fds: &[Fd], timeout: Option<std::time::Duration>) -> io::Re
     // SAFETY: the pointer and the count describe `polled`, which poll fills in place.
     check(unsafe { libc::poll(polled.as_mut_ptr(), count, wait) })?;
     Ok(polled.iter().map(|entry| entry.revents != 0).collect())
+}
+
+/// Waits as [`wait_readable`] does, and calls `collect` first and whenever a child changes
+/// state meanwhile. It is to collect the children that have ended, and to return whether there
+/// are others to wait for; if there are none, this is no different from [`wait_readable`].
+///
+/// Signals are held back while `collect` runs.
+///
+/// # Errors
+///
+/// Returns the system's error. One of the kind `Interrupted` means that a signal arrived
+/// first, other than the one for a child.
+///
+/// # Panics
+///
+/// Panics if `fds` has more descriptors than the system can count, which no caller has.
+pub fn wait_readable_collecting(
+    fds: &[Fd],
+    timeout: Option<std::time::Duration>,
+    collect: &mut dyn FnMut() -> bool,
+) -> io::Result<Vec<bool>> {
+    // Most of the time there is no child, and nothing more to do for it.
+    if !collect() {
+        return wait_readable(fds, timeout);
+    }
+    let end = timeout.map(|timeout| Instant::now() + timeout);
+    loop {
+        // However many children end, the wait takes no longer for it.
+        let left = end.map(|end| end.saturating_duration_since(Instant::now()));
+        let children = ChildSignal::hold();
+        CHILD_CHANGED.store(false, Ordering::Relaxed);
+        if !collect() {
+            drop(children);
+            return wait_readable(fds, left);
+        }
+        if gives_up() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut polled = readable(fds);
+        match poll_with(&mut polled, left, &children.sleeping) {
+            Ok(()) => return Ok(polled.iter().map(|entry| entry.revents != 0).collect()),
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    && CHILD_CHANGED.load(Ordering::Relaxed)
+                    && pending_signal().is_none() => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// What poll is to look for to find out which of `fds` can be read.
+fn readable(fds: &[Fd]) -> Vec<libc::pollfd> {
+    let entry = |&fd: &Fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    fds.iter().map(entry).collect()
 }
 
 #[cfg(test)]
@@ -2427,5 +2515,44 @@ mod tests {
         assert!(!is_open(saved));
         close(reader);
         close(writer);
+    }
+
+    #[test]
+    fn children_that_change_state_do_not_make_a_wait_longer() {
+        let _alone = SIGNALS.lock().expect("no test panicked");
+        let (reader, writer) = pipe().expect("a pipe");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        // SAFETY: pthread_self has no preconditions.
+        let waiting = unsafe { libc::pthread_self() };
+        let helper = std::thread::spawn({
+            let stop = std::sync::Arc::clone(&stop);
+            move || {
+                for _ in 0..200 {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // SAFETY: the thread runs until it has joined this one.
+                    unsafe { libc::pthread_kill(waiting, libc::SIGCHLD) };
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        });
+        let begun = Instant::now();
+        let limit = std::time::Duration::from_millis(200);
+        let mut looks = 0;
+        let ready = wait_readable_collecting(&[reader], Some(limit), &mut || {
+            looks += 1;
+            true
+        });
+        let took = begun.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        helper.join().expect("the helper ends");
+        close(reader);
+        close(writer);
+        assert_eq!(ready.expect("no other signal comes"), [false]);
+        assert!(looks > 2, "the signal ended no wait: {looks} looks");
+        assert!(took >= limit, "gave up after {took:?}");
+        // The signals go on for four seconds.
+        assert!(took < limit * 10, "waited for {took:?}");
     }
 }

@@ -172,6 +172,13 @@ pub trait Context {
         None
     }
 
+    /// Collects the children that have ended and that nothing waits for, so that none stays
+    /// around as a zombie while a key is waited for. Returns whether others still run, for
+    /// which this is called again when one of them ends.
+    fn collect_children(&mut self) -> bool {
+        false
+    }
+
     /// Whether there is work that was put off for when no key is waiting.
     fn has_idle_work(&self) -> bool {
         false
@@ -654,7 +661,9 @@ impl Editor {
             let watched = context.watch();
             let fds = [Some(self.input), watched];
             let fds: Vec<Fd> = fds.into_iter().flatten().collect();
-            let ready = match ponsh_sys::wait_readable(&fds, wait) {
+            let ready = match ponsh_sys::wait_readable_collecting(&fds, wait, &mut || {
+                context.collect_children()
+            }) {
                 Ok(ready) => ready,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     return Ok(Byte::Signal);
