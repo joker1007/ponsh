@@ -1066,9 +1066,11 @@ impl Shell {
                     .lookup("PS3")
                     .map_or_else(|| b"#? ".to_vec(), Cow::into_owned);
                 let _ = ponsh_sys::write_all(ponsh_sys::STDERR, &prompt);
-                let line = builtins::read::line_of_input(shell)?;
+                // The answer is read as that builtin does it, up to the variable it is left in.
+                let read = builtins::read::read(shell, &[b"read".to_vec()])?;
                 shell.end_if_told();
-                let Some(line) = line else {
+                let line = shell.lookup("REPLY").map(Cow::into_owned);
+                let Some(line) = line.filter(|_| read == 0) else {
                     // Not where the prompt is, but that is what bash does.
                     let _ = ponsh_sys::write_all(ponsh_sys::STDOUT, b"\n");
                     ended = true;
@@ -1087,7 +1089,6 @@ impl Shell {
                 refused = true;
                 return Ok(false);
             }
-            shell.set("REPLY", line);
             shell.run_list(chunk, &command.body)?;
             Ok(true)
         })?;

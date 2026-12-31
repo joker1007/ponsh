@@ -641,7 +641,7 @@ struct ReadOptions {
     prompt: Option<Bytes>,
 }
 
-pub(super) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+pub(crate) fn read(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let result = read_line(shell, args);
     shell.end_peeking();
     result
@@ -850,27 +850,6 @@ fn read_line(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         }
     }
     Ok(status)
-}
-
-/// The next line of the input without its end, for `select`. `None` at the end of the input
-/// when nothing was read, and after an error, which is reported. The interrupt key of an
-/// interactive shell ends the wait for it.
-pub(crate) fn line_of_input(shell: &mut Shell) -> Exec<Option<Bytes>> {
-    let mut input = Input::of(ponsh_sys::STDIN, b'\n', None);
-    let line = next_line(shell, &mut input, b'\n')?;
-    input.give_back(shell);
-    match line {
-        Ok(Some(mut line)) => {
-            line.pop_if(|last| *last == b'\n');
-            Ok(Some(line))
-        }
-        Ok(None) => Ok(None),
-        Err(error) => {
-            let fd = ponsh_sys::STDIN;
-            shell.report(format_args!("select: {fd}: {}", describe(&error)));
-            Ok(None)
-        }
-    }
 }
 
 /// The next line of `input` with the delimiter that ends it, or `None` at the end. The
