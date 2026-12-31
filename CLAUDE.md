@@ -55,6 +55,7 @@ zsh で使っていた機能と補完の水準を保ったまま、zsh より桁
 | `make fuzz-keys FUZZ_TIME=秒 JOBS=並列 [SEED=番号]` | 作った操作列を端末で打ち、シェルの状態を調べる。不具合が見つかると失敗で終わる |
 | `make fuzz FUZZ_TIME=秒` | 構文解析器のファジング |
 | `make spec-tools` / `make spec-completion` | 外部ツールの初期化 / bash-completion のテスト (取得にネットワークが要る) |
+| `make spec-suites` | bats-core、ble.sh、modernish のテストスイートを、コンテナの中で bash と ponsh に流して比べる (podman とネットワークが要る。2 分ほど)。直したら `spec/suites/run.sh --update` で一覧を縮める |
 | `make lean` | 証明の検査。モデルがないと、照合のテストは何も比べずに通る |
 | `make bench LABEL=名前` / `make bench-summary LABEL=名前` | 計測 / 表示。測るのは ponsh だけ。`BENCH_SHELLS=all` で zsh、bash、dash も測る |
 | `make bench-compare BASE=前の名前 LABEL=今の名前` | 2 つの計測の比較。遅くなったものに `SLOWER` が付く |
