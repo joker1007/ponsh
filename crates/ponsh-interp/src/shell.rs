@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use ponsh_expand::arith::{self, ArithError, Expr};
 use ponsh_expand::split::Ifs;
-use ponsh_syntax::ast::{Command, HereDoc, RedirectTarget};
-use ponsh_syntax::{ParseOptions, Span};
+use ponsh_syntax::ast::{Command, HereDoc, ListItem, RedirectTarget};
+use ponsh_syntax::{AliasTable, Expanded, ParseOptions, Replacements, Script, Span};
 use ponsh_sys::Pid;
 
 use crate::computed::Computed;
@@ -67,17 +67,6 @@ pub(crate) enum TrapStatus {
     Ending(i32),
 }
 
-/// What a simple command turned out to be.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ran {
-    /// A command by itself.
-    Command,
-    /// An alias, whose commands ran in its place.
-    Alias,
-    /// An alias that stands for no command at all.
-    EmptyAlias,
-}
-
 /// The result of running something: `Ok` when execution goes on with what follows.
 pub(crate) type Exec<T = ()> = Result<T, Flow>;
 
@@ -91,6 +80,23 @@ pub(crate) struct Chunk {
     pub(crate) heredocs: Rc<[HereDoc]>,
     /// How many lines come before its first one, for `LINENO`.
     pub(crate) lines_before: i64,
+    /// What the source was read from, if aliases were to be replaced in it.
+    pub(crate) written: Option<Rc<Written>>,
+}
+
+/// What was written where a source has the values of aliases. It is what lines are counted in.
+#[derive(Debug)]
+pub(crate) struct Written {
+    text: Rc<[u8]>,
+    replacements: Replacements,
+}
+
+impl Written {
+    /// Where `offset` of the source is in the text.
+    fn offset(&self, offset: u32) -> u32 {
+        let written = self.replacements.written(offset as usize);
+        u32::try_from(written).unwrap_or(u32::MAX)
+    }
 }
 
 /// Where in which text the command being run is.
@@ -100,11 +106,13 @@ pub(crate) struct Position {
     /// next ones are counted from there, so that a long script is not read for every line.
     pub(crate) counted: Cell<(u32, i64)>,
     pub(crate) source: Rc<[u8]>,
+    /// What the source was read from, as in a [`Chunk`].
+    pub(crate) written: Option<Rc<Written>>,
     pub(crate) offset: u32,
     /// Where the command ends.
     pub(crate) end: u32,
-    /// How many lines come before the first one of the text: the text of `eval`, of an alias
-    /// or of a trap is numbered from the line where it runs.
+    /// How many lines come before the first one of the text: the text of `eval` or of a trap
+    /// is numbered from the line where it runs.
     pub(crate) lines_before: i64,
 }
 
@@ -167,12 +175,43 @@ impl Interrupted {
 }
 
 impl Position {
-    /// How many line breaks come before `offset`.
+    /// The start of `source`, in front of which there are `lines_before`.
+    pub(crate) fn new(source: Rc<[u8]>, lines_before: i64) -> Self {
+        Position {
+            source,
+            written: None,
+            offset: 0,
+            end: 0,
+            lines_before,
+            counted: Cell::new((0, 0)),
+        }
+    }
+
+    /// Goes on to `chunk`, the next line of the text.
+    pub(crate) fn enter(&mut self, chunk: &Chunk) {
+        // Without aliases every line has the same source.
+        if let Some(written) = &self.written {
+            (self.offset, self.end) = (written.offset(self.offset), written.offset(self.end));
+        } else if chunk.written.is_none() {
+            return;
+        }
+        if chunk.written.is_some() {
+            (self.offset, self.end) = (0, 0);
+        }
+        self.source = Rc::clone(&chunk.source);
+        self.written.clone_from(&chunk.written);
+    }
+
+    /// How many line breaks were written before `offset`.
     pub(crate) fn breaks_before(&self, offset: u32) -> i64 {
+        let (text, offset) = match &self.written {
+            Some(written) => (&written.text, written.offset(offset)),
+            None => (&self.source, offset),
+        };
         let (counted, breaks) = self.counted.get();
         let between = |from: u32, to: u32| {
-            let end = self.source.len();
-            let text = &self.source[(from as usize).min(end)..(to as usize).min(end)];
+            let end = text.len();
+            let text = &text[(from as usize).min(end)..(to as usize).min(end)];
             let found = memchr::memchr_iter(b'\n', text).count();
             i64::try_from(found).unwrap_or(i64::MAX)
         };
@@ -188,7 +227,64 @@ impl Position {
     }
 }
 
+/// The commands of a substitution, in the text of a [`Chunk`].
+#[derive(Debug, Clone)]
+pub(crate) enum Commands<'a> {
+    /// They were read as they are written at `text`, where aliases are to be replaced now.
+    Written {
+        list: &'a [ListItem],
+        text: Range<usize>,
+    },
+    /// They were read with the aliases of this moment.
+    Read(&'a [ListItem]),
+    /// The text at this place is still to be read, line by line.
+    Text(Range<usize>),
+}
+
+impl<'a> Commands<'a> {
+    /// The commands `list` of the substitution at `span`, such as `$(...)` or `<(...)`.
+    pub(crate) fn written(list: &'a [ListItem], span: Span) -> Self {
+        let span = span.range();
+        Commands::Written {
+            list,
+            text: span.start + 2..span.end - 1,
+        }
+    }
+}
+
 impl Chunk {
+    /// The chunk of `script`, which was parsed from `source`. Takes its here-documents.
+    pub(crate) fn new(source: Rc<[u8]>, script: &mut Script, lines_before: i64) -> Self {
+        Chunk {
+            source,
+            heredocs: Rc::from(std::mem::take(&mut script.heredocs)),
+            lines_before,
+            written: None,
+        }
+    }
+
+    /// The chunk and the commands of `expanded`, which was read in `text`.
+    pub(crate) fn expanded(
+        expanded: Expanded,
+        text: &Rc<[u8]>,
+        lines_before: i64,
+    ) -> (Self, Script) {
+        let mut script = expanded.script;
+        let written = Written {
+            text: Rc::clone(text),
+            replacements: expanded.replacements,
+        };
+        let mut chunk = Chunk::new(expanded.text, &mut script, lines_before);
+        chunk.written = Some(Rc::new(written));
+        (chunk, script)
+    }
+
+    /// Where `offset` of the source is in what was written.
+    pub(crate) fn written_offset(&self, offset: u32) -> u32 {
+        let written = self.written.as_ref();
+        written.map_or(offset, |written| written.offset(offset))
+    }
+
     /// The text at `span`, where the grammar has a name or an operator. What is not text
     /// there is neither, and comes back empty.
     pub(crate) fn word(&self, span: Span) -> &str {
@@ -344,11 +440,7 @@ pub(crate) enum Key {
 pub struct Shell {
     pub(crate) vars: Vars,
     pub(crate) functions: FastMap<Bytes, Rc<Function>>,
-    pub(crate) aliases: BTreeMap<Bytes, Bytes>,
-    /// The commands of aliases that are being run.
-    pub(crate) expanding: Vec<crate::exec::AliasExpansion>,
-    /// What the last simple command was.
-    pub(crate) ran: Ran,
+    pub(crate) aliases: AliasTable,
     /// `$1` and up.
     pub(crate) positional: Vec<Bytes>,
     /// Whether `set` gave them anew, outside functions, in the file that `.` reads.
@@ -549,9 +641,7 @@ impl Shell {
         let mut shell = Shell {
             vars,
             functions: FastMap::default(),
-            aliases: BTreeMap::new(),
-            expanding: Vec::new(),
-            ran: Ran::Command,
+            aliases: AliasTable::new(),
             positional: args,
             positional_set: false,
             status_before_return: 0,

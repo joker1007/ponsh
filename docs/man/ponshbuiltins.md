@@ -220,7 +220,8 @@ The same as `test`, with `]` as the last argument.
 alias [-p] [name[=value] ...]
 ```
 
-Defines aliases, or shows them.
+Defines aliases, or shows them. A new one is known from the next line that is read on. See
+[ponshsyntax(1)](ponshsyntax.md).
 
 ## `bg`
 

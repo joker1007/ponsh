@@ -645,3 +645,21 @@ fn a_function_that_looks_at_other_files_is_called_without_a_copy_of_the_shell() 
         assert!(made.is_empty(), "{test}: {made:#?}");
     }
 }
+
+#[test]
+fn a_substitution_is_run_without_a_copy_of_the_shell_where_there_are_aliases() {
+    let home = home();
+    for (test, expected) in [
+        ("f() { echo hi; }; [ \"$(f)\" = hi ]", 0),
+        ("[ \"$(printf hi)\" = hi ]", 0),
+        ("[ \"$(e hi)\" = hi ]", 0),
+        ("[ \"$(true; e hi)\" = hi ]", 1),
+    ] {
+        let script = format!("shopt -s expand_aliases; alias e=echo\n{test} && : >done");
+        let Some(made) = processes(home.path(), &script) else {
+            return;
+        };
+        assert_eq!(made.len(), expected, "{test}: {made:#?}");
+        std::fs::remove_file(home.path().join("done")).expect("the output was right");
+    }
+}

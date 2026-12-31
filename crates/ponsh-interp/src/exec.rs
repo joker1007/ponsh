@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read as _};
+use std::ops::Range;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::rc::Rc;
@@ -18,14 +19,16 @@ use ponsh_syntax::ast::{
     RedirectFd, RedirectOp, RedirectTarget, SimpleCommand, TimeFormat, Word, WordPart,
     WordPartKind,
 };
-use ponsh_syntax::{ParseOptions, Script, Span};
+use ponsh_syntax::{Aliases, Lines, ParseError, ParseOptions, ReservedWords, Script, Span};
 use ponsh_sys::{Fd, Fork, Strings, Who};
 
 use crate::builtins;
 use crate::capture::Started;
 use crate::jobs::{Ground, Launch};
 use crate::redirect::FIRST_PRIVATE_FD;
-use crate::shell::{Chunk, Exec, Flow, Function, Interrupted, Position, Ran, Shell, TrapStatus};
+use crate::shell::{
+    Chunk, Commands, Exec, Flow, Function, Interrupted, Position, Shell, TrapStatus,
+};
 use crate::util::{Bytes, c_string, describe, lossy, parse_int};
 use crate::vars::{Hidden, Temporary, Value};
 
@@ -125,17 +128,6 @@ enum Input {
     Inherited,
 }
 
-/// A command in which aliases were replaced by what they stand for.
-#[derive(Debug, Default)]
-pub(crate) struct AliasExpansion {
-    /// The source of the command after the replacement.
-    text: Bytes,
-    /// Where in it the replacements are.
-    ranges: Vec<std::ops::Range<usize>>,
-    /// The aliases that were replaced, with those that led to them.
-    names: Vec<Bytes>,
-}
-
 /// What a text of commands is to the shell, which says how far an error in one of its lines
 /// reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,8 +140,76 @@ pub(crate) enum Extent {
     /// The text of `eval` or `.`, which is as `Nested`; see [`Shell::refuse`] for the
     /// difference.
     Builtin,
-    /// What an alias stands for: it is a part of the line that has the alias.
-    Alias,
+    /// The text of a substitution, which was shown under `set -v` when the line was read.
+    Substitution,
+}
+
+/// A text that is read one line of commands after the other, each with the aliases there are when
+/// its turn has come.
+struct Reader {
+    source: Rc<[u8]>,
+    /// How many lines come before its first one, for `LINENO`.
+    lines_before: i64,
+    /// Where the next line starts, unless aliases are replaced.
+    offset: usize,
+    /// What is left of the source, since there are aliases.
+    expanding: Option<Lines>,
+}
+
+impl Reader {
+    fn new(source: Rc<[u8]>, lines_before: i64) -> Self {
+        Reader {
+            source,
+            lines_before,
+            offset: 0,
+            expanding: None,
+        }
+    }
+
+    fn is_at_end(&self) -> bool {
+        self.expanding
+            .as_ref()
+            .map_or(self.offset >= self.source.len(), Lines::is_at_end)
+    }
+
+    /// Reads the next line with the options and the aliases of `shell`.
+    fn next_line(&mut self, shell: &Shell) -> Result<(Chunk, Script), ParseError> {
+        let options = shell.parse_options();
+        let aliases = shell.aliases_to_replace();
+        if aliases.is_none()
+            && let Some(lines) = self.expanding.take_if(|lines| !lines.is_within_value())
+        {
+            self.offset = lines.offset();
+        }
+        if self.expanding.is_none() && aliases.is_none() {
+            let (mut script, next) = ponsh_syntax::parse_line(&self.source, self.offset, options)?;
+            self.offset = next;
+            let chunk = Chunk::new(Rc::clone(&self.source), &mut script, self.lines_before);
+            return Ok((chunk, script));
+        }
+        let lines = self
+            .expanding
+            .get_or_insert_with(|| Lines::new(&self.source, self.offset));
+        // The rest of a value is left where the aliases have gone.
+        let expanded = lines.read(options, aliases.unwrap_or(Aliases::NONE))?;
+        Ok(Chunk::expanded(expanded, &self.source, self.lines_before))
+    }
+
+    /// How far the lines reach that have been read. One that has an alias whose value is not
+    /// read to its end counts as a whole.
+    fn lines_read(&self) -> usize {
+        match &self.expanding {
+            Some(lines) if lines.is_within_value() => line_end(&self.source, lines.offset()),
+            Some(lines) => lines.offset(),
+            None => self.offset,
+        }
+    }
+}
+
+/// Where the line of `source` ends that `offset` is in, with its line break.
+fn line_end(source: &[u8], offset: usize) -> usize {
+    let rest = source.get(offset..).unwrap_or_default();
+    memchr::memchr(b'\n', rest).map_or(source.len(), |length| offset + length + 1)
 }
 
 impl Shell {
@@ -159,17 +219,46 @@ impl Shell {
         options
     }
 
+    /// Whether there are aliases to replace in what is read now.
+    #[inline]
+    fn replaces_aliases(&self) -> bool {
+        self.shopts.expand_aliases && !self.aliases.is_empty()
+    }
+
+    /// The aliases to replace in what is read now, if there are any.
+    fn aliases_to_replace(&self) -> Option<Aliases<'_>> {
+        if !self.replaces_aliases() {
+            return None;
+        }
+        let reserved = if self.is_posix() {
+            ReservedWords::Kept
+        } else {
+            ReservedWords::Replaceable
+        };
+        Some(Aliases::new(&self.aliases, reserved))
+    }
+
+    /// Whether `source` is all of a command, so that no further line could complete it.
+    pub(crate) fn is_whole(&self, source: &[u8]) -> bool {
+        let options = self.parse_options();
+        let error = match self.aliases_to_replace() {
+            Some(aliases) => ponsh_syntax::parse_expanding(source, options, aliases).err(),
+            None => ponsh_syntax::parse_with(source, options).err(),
+        };
+        !error.is_some_and(|error| error.is_incomplete())
+    }
+
     /// Parses all of `source`. Reports a syntax error and returns `None` if there is one.
     pub(crate) fn parse(&mut self, source: &[u8]) -> Option<(Chunk, Script)> {
-        match ponsh_syntax::parse_with(source, self.parse_options()) {
-            Ok(mut script) => {
-                let chunk = Chunk {
-                    source: Rc::from(source),
-                    heredocs: Rc::from(std::mem::take(&mut script.heredocs)),
-                    lines_before: 0,
-                };
-                Some((chunk, script))
-            }
+        let options = self.parse_options();
+        let parsed = match self.aliases_to_replace() {
+            Some(aliases) => ponsh_syntax::parse_expanding(source, options, aliases)
+                .map(|expanded| Chunk::expanded(expanded, &Rc::from(source), 0)),
+            None => ponsh_syntax::parse_with(source, options)
+                .map(|mut script| (Chunk::new(Rc::from(source), &mut script, 0), script)),
+        };
+        match parsed {
+            Ok(parsed) => Some(parsed),
             Err(error) => {
                 self.report(format_args!("syntax error: {error}"));
                 self.status = 2;
@@ -201,34 +290,26 @@ impl Shell {
             self.refusals_pass = self.no_errexit > 0;
         }
         let nested = matches!(extent, Extent::Nested | Extent::Builtin);
-        let saved = self.position.replace(Position {
-            source: Rc::clone(&source),
-            offset: 0,
-            end: 0,
-            lines_before,
-            counted: Cell::new((0, 0)),
-        });
-        let mut offset = 0;
+        let position = Position::new(Rc::clone(&source), lines_before);
+        let saved = self.position.replace(position);
+        let mut reader = Reader::new(Rc::clone(&source), lines_before);
+        let mut shown = 0;
         let mut any = false;
         let mut result = Ok(());
-        while offset < source.len() {
-            match ponsh_syntax::parse_line(&source, offset, self.parse_options()) {
-                Ok((mut script, next)) => {
-                    self.show_input(&source, offset..next);
-                    offset = next;
-                    let items = script.items.len();
-                    self.ran = Ran::Command;
+        while !reader.is_at_end() {
+            match reader.next_line(self) {
+                Ok((chunk, script)) => {
+                    if extent != Extent::Substitution {
+                        self.show_input(&source, &mut shown, reader.lines_read());
+                    }
+                    any |= !script.items.is_empty();
                     if self.options.noexec {
                         continue;
                     }
-                    let chunk = Chunk {
-                        source: Rc::clone(&source),
-                        heredocs: Rc::from(std::mem::take(&mut script.heredocs)),
-                        lines_before,
-                    };
-                    let ran = self.run_list(&chunk, &script.items);
-                    any |= items > 1 || (items == 1 && self.ran != Ran::EmptyAlias);
-                    match ran {
+                    if let Some(position) = &mut self.position {
+                        position.enter(&chunk);
+                    }
+                    match self.run_list(&chunk, &script.items) {
                         Ok(()) => {}
                         Err(Flow::Abort | Flow::AbortAll) if extent == Extent::TopLevel => {}
                         // The rest is still searched for errors, but the caller stops.
@@ -242,12 +323,11 @@ impl Shell {
                     }
                 }
                 Err(error) => {
-                    // The line with the error was read too.
-                    let read = usize::try_from(error.span().start).unwrap_or(source.len());
-                    let rest = &source[read.min(source.len())..];
-                    let end = rest.iter().position(|&byte| byte == b'\n');
-                    let end = end.map_or(source.len(), |end| source.len() - rest.len() + end + 1);
-                    self.show_input(&source, offset..end.max(offset));
+                    if extent != Extent::Substitution {
+                        // The line with the error was read too.
+                        let read = usize::try_from(error.span().start).unwrap_or(source.len());
+                        self.show_input(&source, &mut shown, line_end(&source, read));
+                    }
                     self.report(format_args!("syntax error: {error}"));
                     self.status = 2;
                     any = true;
@@ -267,16 +347,12 @@ impl Shell {
         result.map(|()| any)
     }
 
-    /// Writes the lines of `source` that were just read to standard error under `set -v`.
-    fn show_input(&self, source: &[u8], read: std::ops::Range<usize>) {
-        // What an alias stands for was not read from anywhere.
-        let of_alias = || {
-            self.expanding
-                .last()
-                .is_some_and(|alias| alias.text == source)
-        };
-        let lines = &source[read];
-        if !self.options.verbose || lines.is_empty() || of_alias() {
+    /// Writes the lines of `source` up to `read` to standard error under `set -v`, but for those
+    /// up to `shown`, which came before.
+    fn show_input(&self, source: &[u8], shown: &mut usize, read: usize) {
+        let lines = source.get(*shown..read).unwrap_or_default();
+        *shown = read.max(*shown);
+        if !self.options.verbose || lines.is_empty() {
             return;
         }
         let end: &[u8] = if lines.ends_with(b"\n") { b"" } else { b"\n" };
@@ -764,9 +840,7 @@ impl Shell {
             self.status = i32::from(self.status == 0);
             return Ok(());
         }
-        let first = &pipeline.first.kind;
-        let from_alias = matches!(first, CommandKind::Simple(_)) && self.ran != Ran::Command;
-        if pipeline.rest.is_empty() && (from_alias || passes_status_on(first)) {
+        if pipeline.rest.is_empty() && passes_status_on(&pipeline.first.kind) {
             return Ok(());
         }
         self.heed_failure(chunk, trap)
@@ -1817,65 +1891,15 @@ impl Shell {
         commands: impl Iterator<Item = &'a Command>,
     ) -> Exec {
         for command in commands {
-            let CommandKind::Simple(simple) = &command.kind else {
+            if !matches!(command.kind, CommandKind::Simple(_)) {
                 continue;
-            };
+            }
             self.locate(command);
-            if self.expands_aliases()
-                && let Some(expansion) = self.aliased(chunk, command, simple)
-            {
-                self.debug_alias(expansion)?;
-            } else if let Some(flow) = self.run_debug_trap(self.interrupted(Some(chunk)))? {
+            if let Some(flow) = self.run_debug_trap(self.interrupted(Some(chunk)))? {
                 return Err(flow);
             }
         }
         Ok(())
-    }
-
-    /// Runs the `DEBUG` trap for the simple commands that `expansion` consists of, in front of
-    /// the process that runs them.
-    fn debug_alias(&mut self, expansion: AliasExpansion) -> Exec {
-        // An error in the text is reported where it runs.
-        let Ok(mut script) = ponsh_syntax::parse_with(&expansion.text, self.parse_options()) else {
-            return Ok(());
-        };
-        let chunk = Chunk {
-            source: Rc::from(expansion.text.as_slice()),
-            heredocs: Rc::from(std::mem::take(&mut script.heredocs)),
-            lines_before: self.line_number() - 1,
-        };
-        let outer = self.position.replace(Position {
-            source: Rc::clone(&chunk.source),
-            offset: 0,
-            end: 0,
-            lines_before: chunk.lines_before,
-            counted: Cell::new((0, 0)),
-        });
-        self.expanding.push(expansion);
-        let result = script.items.iter().try_for_each(|item| {
-            let rest = item.list.rest.iter().map(|(_, pipeline)| pipeline);
-            std::iter::once(&item.list.first)
-                .chain(rest)
-                .try_for_each(|pipeline| self.debug_parts(&chunk, parts(pipeline)))
-        });
-        self.expanding.pop();
-        self.position = outer;
-        result
-    }
-
-    /// Whether `source`, what an alias stands for, starts with a simple command.
-    #[cold]
-    fn starts_simple(&self, source: &[u8]) -> bool {
-        ponsh_syntax::parse_with(source, self.parse_options()).is_ok_and(|script| {
-            let first = script.items.first();
-            first.is_some_and(|item| matches!(item.list.first.first.kind, CommandKind::Simple(_)))
-        })
-    }
-
-    /// Whether there are aliases to look for.
-    #[inline]
-    fn expands_aliases(&self) -> bool {
-        self.shopts.expand_aliases && !self.aliases.is_empty()
     }
 
     fn run_simple(&mut self, chunk: &Chunk, command: &Command, simple: &SimpleCommand) -> Exec {
@@ -1886,26 +1910,6 @@ impl Shell {
         } else {
             Spawn::Fork
         };
-        if self.expands_aliases()
-            && let Some(expansion) = self.aliased(chunk, command, simple)
-        {
-            // The trap ran for the simple commands of the alias, not for those within others.
-            if self.debug_ran {
-                self.debug_ran = self.starts_simple(&expansion.text);
-            }
-            // The commands of an alias are read in its place, on the line it is on.
-            let lines_before = self.line_number() - 1;
-            let source = expansion.text.clone();
-            self.expanding.push(expansion);
-            let result = self.run_any_lines(&source, Extent::Alias, lines_before);
-            self.expanding.pop();
-            self.ran = if result == Ok(false) {
-                Ran::EmptyAlias
-            } else {
-                Ran::Alias
-            };
-            return result.map(|_| ());
-        }
         let after = if self.debug_armed && !std::mem::take(&mut self.debug_ran) {
             self.run_debug_trap(self.interrupted(Some(chunk)))?
         } else {
@@ -1913,91 +1917,10 @@ impl Shell {
         };
         self.substitution_status = None;
         let result = self.run_simple_inner(chunk, command, simple, spawn);
-        self.ran = Ran::Command;
         match after {
             None => result,
             Some(flow) => result.and(Err(flow)),
         }
-    }
-
-    /// The source of `command` with what its aliases stand for in their place; `None` if
-    /// its first word is no alias. After an alias that ends in a blank, the next word is
-    /// looked at too.
-    fn aliased(
-        &self,
-        chunk: &Chunk,
-        command: &Command,
-        simple: &SimpleCommand,
-    ) -> Option<AliasExpansion> {
-        let source: &[u8] = &chunk.source;
-        // In what an alias stands for, its name is the command of that name.
-        let around = self
-            .expanding
-            .iter()
-            .rev()
-            .find(|around| around.text == source);
-        let mut expansion = AliasExpansion::default();
-        let mut copied = command.span.start as usize;
-        for arg in &simple.args {
-            let Arg::Word(word) = arg else {
-                break;
-            };
-            let [part] = word.parts.as_slice() else {
-                break;
-            };
-            let name = word.span.bytes(source);
-            let inside = around.filter(|around| {
-                let start = word.span.start as usize;
-                around.ranges.iter().any(|range| range.contains(&start))
-            });
-            let known = |seen: &Bytes| seen == name;
-            let barred = inside.is_some_and(|around| around.names.iter().any(known));
-            if !matches!(part.kind, WordPartKind::Literal) || barred {
-                break;
-            }
-            if expansion.names.iter().any(known) {
-                break;
-            }
-            let Some(value) = self.aliases.get(name) else {
-                break;
-            };
-            expansion
-                .text
-                .extend_from_slice(&source[copied..word.span.start as usize]);
-            let start = expansion.text.len();
-            expansion.text.extend_from_slice(value);
-            expansion.ranges.push(start..expansion.text.len());
-            copied = word.span.end as usize;
-            expansion.names.push(name.to_owned());
-            if let Some(around) = inside {
-                expansion.names.extend(around.names.iter().cloned());
-            }
-            if !value.ends_with(b" ") && !value.ends_with(b"\t") {
-                break;
-            }
-        }
-        if expansion.names.is_empty() {
-            return None;
-        }
-        expansion
-            .text
-            .extend_from_slice(&source[copied..command.span.end as usize]);
-        // The text of a here-document is not part of the command's own text.
-        for redirect in &command.redirects {
-            let RedirectTarget::HereDoc(index) = redirect.target else {
-                continue;
-            };
-            let Some(document) = chunk.heredocs.get(index) else {
-                continue;
-            };
-            let body = document.body.span.start as usize..document.terminator.end as usize;
-            expansion.text.push(b'\n');
-            expansion
-                .text
-                .extend_from_slice(source.get(body).unwrap_or_default());
-            expansion.text.push(b'\n');
-        }
-        Some(expansion)
     }
 
     /// Adds what `assignment` expands to where the parser took it for the argument of a
@@ -2446,7 +2369,7 @@ impl Shell {
     /// alone, so that nothing in the environment gets to run.
     pub(crate) fn import_function(&mut self, name: &[u8], definition: &[u8]) {
         let source = [name, b" ", definition].concat();
-        let Some((_, script)) = self.parse(&source) else {
+        let Some((chunk, script)) = self.parse(&source) else {
             return;
         };
         let [item] = script.items.as_slice() else {
@@ -2458,7 +2381,7 @@ impl Shell {
             return;
         };
         // The function that is defined is the one the environment names.
-        if alone && definition.name.bytes(&source) == name {
+        if alone && definition.name.bytes(&chunk.source) == name {
             let _ = self.run_text(&source);
             let function = self.functions.get_mut(name).and_then(Rc::get_mut);
             if let Some(function) = function {
@@ -2563,12 +2486,14 @@ impl Shell {
         self.call_lines.push(self.line_number());
         let hidden_traps = self.hide_traps();
         let debug = self.debug_armed.then(|| self.interrupted(None));
+        let start = function.body.span.start;
         let position = self.position.replace(Position {
             source: Rc::clone(&function.chunk.source),
-            offset: function.body.span.start,
-            end: function.body.span.start,
+            written: function.chunk.written.clone(),
+            offset: start,
+            end: start,
             lines_before: function.chunk.lines_before,
-            counted: Cell::new((function.body.span.start, function.breaks)),
+            counted: Cell::new((function.chunk.written_offset(start), function.breaks)),
         });
         self.vars.push_scope(hidden);
         self.local_options.push(None);
@@ -2598,13 +2523,110 @@ impl Shell {
         }
     }
 
-    /// Runs `list` in a subshell and returns what it wrote, without the line breaks at the
-    /// end.
-    pub(crate) fn command_subst(&mut self, chunk: &Chunk, list: &[ListItem]) -> Exec<Bytes> {
-        self.nested(|shell| shell.run_substitution(chunk, list))
+    /// Runs `commands` in a subshell and returns what they wrote, without the line breaks at
+    /// the end.
+    pub(crate) fn command_subst(&mut self, chunk: &Chunk, commands: Commands) -> Exec<Bytes> {
+        self.nested(|shell| {
+            let text = match &commands {
+                // Of several commands, one can change the aliases for the next.
+                Commands::Written {
+                    list: [_],
+                    text: range,
+                } if shell.has_alias(&chunk.source[range.clone()]) => range.clone(),
+                _ => return shell.run_substitution(chunk, commands),
+            };
+            shell.run_with_aliases(chunk, text)
+        })
     }
 
-    fn run_substitution(&mut self, chunk: &Chunk, list: &[ListItem]) -> Exec<Bytes> {
+    /// Reads the text of a substitution at `text` with the aliases of now, and runs it.
+    #[cold]
+    fn run_with_aliases(&mut self, chunk: &Chunk, text: Range<usize>) -> Exec<Bytes> {
+        let lines_before = self.lines_before(chunk, text.start);
+        let source: Rc<[u8]> = Rc::from(&chunk.source[text.clone()]);
+        let mut reader = Reader::new(Rc::clone(&source), lines_before);
+        match reader.next_line(self) {
+            Ok((read, script)) if reader.is_at_end() => {
+                let mut position = Position::new(Rc::clone(&source), lines_before);
+                position.enter(&read);
+                let outer = self.position.replace(position);
+                let output = self.run_substitution(&read, Commands::Read(&script.items));
+                self.position = outer;
+                output
+            }
+            // The subshell reads the lines one after the other, and tells what is wrong.
+            Ok(_) | Err(_) => self.run_substitution(chunk, Commands::Text(text)),
+        }
+    }
+
+    /// Whether `text` may have an alias in it that is to be replaced. One word too many does
+    /// no harm: the text is only read once more.
+    fn has_alias(&self, text: &[u8]) -> bool {
+        self.replaces_aliases() && {
+            let ends_word = |byte: &u8| b" \t\n;&|()<>'\"`\\".contains(byte);
+            let mut words = text.split(ends_word);
+            // A word can go on in the next line.
+            words.any(|word| self.aliases.get(word).is_some())
+                || memchr::memmem::find(text, b"\\\n").is_some()
+        }
+    }
+
+    /// How many lines come before the one at `offset` of `chunk`.
+    fn lines_before(&self, chunk: &Chunk, offset: usize) -> i64 {
+        let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+        match &self.position {
+            Some(position) if Rc::ptr_eq(&position.source, &chunk.source) => position
+                .breaks_before(offset)
+                .saturating_add(position.lines_before),
+            _ => self.line_number() - 1,
+        }
+    }
+
+    /// Runs the commands of a substitution, in the subshell that was made for them.
+    fn run_commands(&mut self, chunk: &Chunk, commands: Commands) -> Exec {
+        let (list, text) = match commands {
+            Commands::Read(list) => return self.run_list(chunk, list),
+            Commands::Text(text) => return self.run_rest(chunk, text),
+            Commands::Written { list, text } => (list, text),
+        };
+        let mut line = text.start;
+        for (index, item) in list.iter().enumerate() {
+            // Aliases are looked for in every line when its turn has come: the commands before
+            // it can have changed them.
+            let starts_line = index == 0 || {
+                let before = item_end(&list[index - 1])..item_start(item);
+                let start = self
+                    .replaces_aliases()
+                    .then(|| last_line(&chunk.source, before))
+                    .flatten();
+                line = start.unwrap_or(line);
+                start.is_some()
+            };
+            if starts_line && self.replaces_aliases() {
+                let next = list[index..].windows(2).find_map(|pair| {
+                    last_line(&chunk.source, item_end(&pair[0])..item_start(&pair[1]))
+                });
+                if self.has_alias(&chunk.source[line..next.unwrap_or(text.end)]) {
+                    return self.run_rest(chunk, line..text.end);
+                }
+            }
+            self.run_list(chunk, std::slice::from_ref(item))?;
+        }
+        Ok(())
+    }
+
+    /// Reads and runs the text of a substitution at `text`, line by line.
+    fn run_rest(&mut self, chunk: &Chunk, text: Range<usize>) -> Exec {
+        let lines_before = self.lines_before(chunk, text.start);
+        self.run_any_lines(&chunk.source[text], Extent::Substitution, lines_before)
+            .map(|_| ())
+    }
+
+    fn run_substitution(&mut self, chunk: &Chunk, commands: Commands) -> Exec<Bytes> {
+        let list = match &commands {
+            Commands::Written { list, .. } | Commands::Read(list) => *list,
+            Commands::Text(_) => &[],
+        };
         if let Some(output) = self.read_file_subst(chunk, list)? {
             return Ok(output);
         }
@@ -2642,7 +2664,7 @@ impl Shell {
                     && matches!(list, [item] if !item.background
                     && item.list.rest.is_empty()
                     && is_plain(&item.list.first));
-                let result = self.run_list(chunk, list);
+                let result = self.run_commands(chunk, commands);
                 self.leave_subshell(result)
             }
             Fork::Parent(pid) => {
@@ -2662,10 +2684,17 @@ impl Shell {
     /// What the commands of `source` write to standard output, without the line breaks at
     /// its end.
     pub(crate) fn capture(&mut self, source: &[u8]) -> Exec<Bytes> {
+        if self.has_alias(source) {
+            let text = 0..source.len();
+            let chunk = Chunk::new(Rc::from(source), &mut Script::default(), 0);
+            return self.nested(|shell| shell.run_with_aliases(&chunk, text));
+        }
         let Some((chunk, script)) = self.parse(source) else {
             return Ok(Bytes::new());
         };
-        self.command_subst(&chunk, &script.items)
+        let list = &script.items;
+        let text = 0..source.len();
+        self.command_subst(&chunk, Commands::Written { list, text })
     }
 
     /// The contents of the file for `$(< file)`, if `list` has that form.
@@ -2720,13 +2749,13 @@ impl Shell {
         }
     }
 
-    /// Starts `list` with a pipe to or from it and returns the path that names the shell's
+    /// Starts `commands` with a pipe to or from it and returns the path that names the shell's
     /// end of the pipe.
     pub(crate) fn process_subst(
         &mut self,
         chunk: &Chunk,
         direction: ProcessDirection,
-        list: &[ListItem],
+        commands: Commands,
     ) -> Exec<Bytes> {
         let (read, write) = self.pipe()?;
         let (ours, theirs, their_target) = match direction {
@@ -2744,7 +2773,7 @@ impl Shell {
                 ponsh_sys::close(theirs);
                 self.enter_subshell();
                 self.trace_depth += 1;
-                let result = self.run_list(chunk, list);
+                let result = self.run_commands(chunk, commands);
                 self.leave_subshell(result)
             }
             Fork::Parent(pid) => {
@@ -3221,6 +3250,35 @@ pub(crate) fn read_into(
         }
         output.extend_from_slice(&buffer[..count]);
     }
+}
+
+/// Where the first command of `item` starts.
+fn item_start(item: &ListItem) -> usize {
+    item.list.first.first.span.start as usize
+}
+
+/// Where the last command of `item` ends.
+fn item_end(item: &ListItem) -> usize {
+    let last = item.list.rest.last();
+    let pipeline = last.map_or(&item.list.first, |(_, pipeline)| pipeline);
+    let last = pipeline.rest.last();
+    last.map_or(&pipeline.first, |(_, command)| command)
+        .span
+        .end as usize
+}
+
+/// Where the last line starts that starts within `range` of `source`, if one does. A line that
+/// a backslash joins to the one before it is a part of that.
+fn last_line(source: &[u8], range: Range<usize>) -> Option<usize> {
+    let breaks = memchr::memrchr_iter(b'\n', &source[range.clone()]);
+    breaks
+        .map(|offset| range.start + offset)
+        .find(|&offset| {
+            offset
+                .checked_sub(1)
+                .is_none_or(|before| source[before] != b'\\')
+        })
+        .map(|offset| offset + 1)
 }
 
 /// Turns the output of a command into the result of a substitution: NUL bytes cannot be in

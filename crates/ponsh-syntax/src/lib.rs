@@ -12,6 +12,7 @@
 //! # Ok::<(), ponsh_syntax::ParseError>(())
 //! ```
 
+mod alias;
 pub mod ast;
 mod dump;
 mod error;
@@ -20,10 +21,14 @@ pub mod lint;
 mod parser;
 mod printer;
 mod span;
+mod text;
 
+pub use alias::{AliasTable, Aliases, Expanded, Lines, Replacements, ReservedWords};
 pub use ast::Script;
 pub use dump::dump;
 pub use error::{ParseError, ParseErrorKind};
-pub use parser::{ParseOptions, RESERVED_WORDS, parse, parse_line, parse_with, plain_text};
+pub use parser::{
+    ParseOptions, RESERVED_WORDS, parse, parse_expanding, parse_line, parse_with, plain_text,
+};
 pub use printer::{print, print_command, print_function};
 pub use span::Span;

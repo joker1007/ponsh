@@ -24,6 +24,8 @@ pub enum ParseErrorKind {
     NestingTooDeep,
     /// The source is longer than the 4 GiB a [`Span`] can address.
     SourceTooLarge,
+    /// The aliases of one command stand for more text than the parser supports.
+    AliasesTooLong,
 }
 
 impl ParseError {
@@ -48,7 +50,9 @@ impl ParseError {
         match self.kind {
             ParseErrorKind::Unterminated(_) => true,
             ParseErrorKind::Unexpected(_) => self.at_end,
-            ParseErrorKind::NestingTooDeep | ParseErrorKind::SourceTooLarge => false,
+            ParseErrorKind::NestingTooDeep
+            | ParseErrorKind::SourceTooLarge
+            | ParseErrorKind::AliasesTooLong => false,
         }
     }
 }
@@ -77,6 +81,9 @@ impl fmt::Display for ParseError {
                 write!(f, "nesting too deep at byte {}", self.span.start)
             }
             ParseErrorKind::SourceTooLarge => f.write_str("source is larger than 4 GiB"),
+            ParseErrorKind::AliasesTooLong => {
+                write!(f, "aliases stand for too much at byte {}", self.span.start)
+            }
         }
     }
 }

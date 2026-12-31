@@ -360,3 +360,168 @@ line 2: command: nothing: not found
 line 4: command: nothing: not found
 line 7: type: nothing: not found
 ## END
+
+#### the line numbers of what an alias stands for
+cat > script <<'END'
+shopt -s expand_aliases
+alias n='echo $LINENO' two='echo $LINENO
+echo $LINENO' open='echo $LINENO "'
+n
+two; n
+open
+"; n
+{ two
+n; }
+f() {
+  two
+  n
+}
+f
+n
+END
+"$BASH" script
+## STDOUT:
+4
+5
+5
+5
+6 
+
+7
+8
+8
+9
+11
+11
+12
+15
+## END
+
+#### the lines of errors behind an alias
+shopt -s expand_aliases
+alias two='nothing1
+nothing2' doc='cat <<E
+nothing in
+E'
+{ two; nothing3
+nothing4
+doc
+nothing5; } 2> err
+{ two; } 2>> err
+while read -r line; do echo "${line#*: }"; done < err
+## STDOUT:
+nothing in
+line 6: nothing1: command not found
+line 6: nothing2: command not found
+line 6: nothing3: command not found
+line 7: nothing4: command not found
+line 9: nothing5: command not found
+line 10: nothing1: command not found
+line 10: nothing2: command not found
+## END
+
+#### set -v writes the lines of a function with aliases as they were read
+exec 2>&1
+shopt -s expand_aliases
+alias e='echo x' two='echo 1
+echo 2'
+set -v
+f() { e
+two; }
+f; two
+e # comment
+set +v
+## STDOUT:
+f() { e
+two; }
+f; two
+x
+1
+2
+1
+2
+e # comment
+x
+set +v
+## END
+
+#### the line numbers in a substitution with aliases
+cat > script <<'END'
+shopt -s expand_aliases
+alias e='echo E'
+echo $(e $LINENO) `e $LINENO` $(echo $(e $LINENO)) $LINENO
+f() {
+  :
+  echo $(e $LINENO) $LINENO
+}
+f
+{ x=$(e a; nothing1); } 2> err
+{ x=$(nothing2; e)
+:
+cat <(nothing3; e); } 2>> err
+while read -r line; do echo "${line#*: }"; done < err
+END
+"$BASH" script
+## STDOUT:
+E 3 E 3 E 3 3
+E 6 6
+E
+line 9: nothing1: command not found
+line 10: nothing2: command not found
+line 12: nothing3: command not found
+## END
+
+#### set -v does not write the commands of a substitution again
+exec 2>&1
+shopt -s expand_aliases
+alias e='echo E'
+set -v
+echo $(e a) `e b`
+set +v
+## STDOUT:
+echo $(e a) `e b`
+E a E b
+set +v
+## END
+
+#### the line numbers in the value of an alias of several lines
+cat > script <<'END'
+shopt -s expand_aliases
+alias s='echo a $LINENO
+echo b $LINENO
+nothing'
+:
+{ s; } 2>&1
+s 2>&1 \
+  c
+echo $LINENO
+END
+"$BASH" script
+## STDOUT:
+a 6
+b 6
+script: line 6: nothing: command not found
+a 7
+b 7
+script: line 7: nothing: command not found
+9
+## END
+
+#### set -v shows the line of an alias once
+exec 2>&1
+shopt -s expand_aliases
+alias s='echo a
+echo b'
+set -v
+s; echo c
+echo d
+set +v
+## STDOUT:
+s; echo c
+a
+b
+c
+echo d
+d
+set +v
+## END

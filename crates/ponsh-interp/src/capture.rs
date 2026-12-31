@@ -154,7 +154,6 @@ impl Shell {
         // A subshell does not end the shell where a command fails, has no part in the
         // coprocesses, and runs none of the traps for what functions do.
         if !matches!(part.kind, WordPartKind::Literal)
-            || self.is_aliased(name)
             || !self.is_unwatched()
             || self.options.errexit
             || self.traps_a_subshell_drops()
@@ -353,14 +352,9 @@ impl Shell {
     /// Whether the word `name` runs the builtin of that name, and nothing shows or follows
     /// what the shell does around a command.
     fn runs_builtin(&self, name: &str) -> bool {
-        !self.is_aliased(name)
-            && !self.functions.contains_key(name.as_bytes())
+        !self.functions.contains_key(name.as_bytes())
             && !self.disabled_builtins.contains(name.as_bytes())
             && self.is_unwatched()
-    }
-
-    fn is_aliased(&self, name: &str) -> bool {
-        self.shopts.expand_aliases && self.aliases.contains_key(name.as_bytes())
     }
 
     /// Whether nothing shows or follows what the shell does around a command, or ends it
@@ -404,7 +398,6 @@ impl Shell {
         let name = chunk.word(first.span);
         if !simple.assignments.is_empty()
             || !matches!(part.kind, WordPartKind::Literal)
-            || self.is_aliased(name)
             || !self.is_program_name(name.as_bytes())
             || !self.is_unwatched()
             // A subshell closes the pipes to the coprocesses, which a program must not get.
@@ -845,7 +838,7 @@ impl<'a> Confined<'a> {
         let shell = self.shell;
         // A name with a pattern in it is run as what it expands to.
         let patterned = name != "[" && name.bytes().any(|byte| EXPANDING.contains(&byte));
-        if !matches!(part.kind, WordPartKind::Literal) || shell.is_aliased(name) || patterned {
+        if !matches!(part.kind, WordPartKind::Literal) || patterned {
             return false;
         }
         let rest = &simple.args[1..];

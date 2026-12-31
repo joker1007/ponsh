@@ -484,7 +484,7 @@ impl Shell {
         for name in builtins::KEYWORDS {
             names.insert((*name).to_owned(), CommandWord::Keyword);
         }
-        for name in self.aliases.keys() {
+        for name in self.aliases.names() {
             names.insert(lossy(name).into_owned(), CommandWord::Alias);
         }
         names.into_iter().collect()
@@ -494,7 +494,7 @@ impl Shell {
     /// reserved words, the functions, the builtins, and then what each directory of
     /// `PATH` has, a name once for each directory it is in.
     fn every_command_name(&self) -> Vec<Bytes> {
-        let mut names: Vec<Bytes> = self.aliases.keys().cloned().collect();
+        let mut names: Vec<Bytes> = self.aliases.names().cloned().collect();
         names.extend(
             builtins::KEYWORDS
                 .iter()
@@ -570,7 +570,7 @@ impl Shell {
             names.map(|name| name.as_bytes().to_vec()).collect()
         };
         match action {
-            Action::Alias => self.aliases.keys().cloned().collect(),
+            Action::Alias => self.aliases.names().cloned().collect(),
             Action::ArrayVar => variables(self, |var| match &var.value {
                 Some(Value::Indexed(elements)) => !elements.is_empty(),
                 Some(Value::Assoc(elements)) => !elements.is_empty(),
@@ -641,7 +641,8 @@ impl Shell {
                 words.push(word.into_bytes());
                 continue;
             }
-            let parsed = self.parse(format!(": {word}").as_bytes());
+            // A quoted name is no alias.
+            let parsed = self.parse(format!("\\: {word}").as_bytes());
             let argument = parsed.as_ref().and_then(|(chunk, script)| {
                 let CommandKind::Simple(simple) = &script.items.first()?.list.first.first.kind
                 else {
