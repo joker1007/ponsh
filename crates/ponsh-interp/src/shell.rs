@@ -752,10 +752,11 @@ impl Shell {
     }
 
     /// Has a command fail that could not assign to a variable, or for which `${!name}` leads to
-    /// nothing, after a report. What else becomes of the command is up to the caller. Under `set -e`
-    /// this ends the shell, as in bash, also where the status of the command is tested. The
-    /// exceptions are a command behind `command`, and the text of `eval` or of a file that is
-    /// read if the status of that is tested: what fails there is a command like any other.
+    /// nothing or `${#name[@]}` has nothing to count, after a report. What else becomes of the
+    /// command is up to the caller. Under `set -e` this ends the shell, as in bash, also where the
+    /// status of the command is tested. The exceptions are a command behind `command`, and the
+    /// text of `eval` or of a file that is read if the status of that is tested: what fails there
+    /// is a command like any other.
     ///
     /// The shell ends with the status that `$?` has at that point, if that is not 0. So the caller
     /// must not have set the status for the failure.
@@ -1002,11 +1003,12 @@ impl Shell {
         }
     }
 
-    /// Whether the variable `name` has a value, be it an array without elements.
+    /// Whether the variable `name` has a value, be it an array without elements. One that was
+    /// only declared as an array has none.
     pub(crate) fn has_value(&self, name: &str) -> bool {
         self.vars
             .get(&self.resolve(name))
-            .is_some_and(|var| var.value.is_some())
+            .is_some_and(|var| var.value.is_some() && !var.bare)
             || self.dynamic_array(name).is_some()
             || self.lookup(name).is_some()
     }

@@ -236,6 +236,27 @@ fn slice_list(items: Vec<Bytes>, offset: i64, length: Option<i64>) -> Vec<Bytes>
     items.into_iter().skip(start).take(end - start).collect()
 }
 
+/// Whether `param` is `${#name[@]}` or `${#name[*]}`.
+fn counts_elements(param: &Param) -> bool {
+    matches!(param.op, Some(ParamOp::Length))
+        && matches!(param.subscript, Some(Subscript::At | Subscript::Star))
+}
+
+/// Whether `op` works on each element of `value`, the list that `name` stands for, and there is
+/// none.
+fn leaves_no_elements(op: &ParamOp, name: &str, value: &Val) -> bool {
+    let of_elements = match op {
+        ParamOp::Trim { .. } | ParamOp::Replace { .. } | ParamOp::Case { .. } => true,
+        // The positional parameters start with $0 here, which is always there.
+        ParamOp::Substring { .. } => !matches!(name, "@" | "*"),
+        ParamOp::Length
+        | ParamOp::Test { .. }
+        | ParamOp::Transform(_)
+        | ParamOp::PrefixNames { .. } => false,
+    };
+    of_elements && matches!(value, Val::List { items, .. } if items.is_empty())
+}
+
 /// How the errors of `param` name it: with its subscript, and with the `!` of a reference.
 fn shown_parameter(cx: Cx, param: &Param, name: &str) -> String {
     let mark = if param.indirect { "!" } else { "" };
@@ -777,7 +798,7 @@ impl Shell {
             || is_name(name.as_bytes())
             || !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit());
         if !valid {
-            return self.fail_indirect(format_args!("{text}: invalid variable name"));
+            return self.fail_refused(format_args!("{text}: invalid variable name"));
         }
         match subscript {
             None => self.base_value(cx, name, None),
@@ -790,9 +811,9 @@ impl Shell {
         }
     }
 
-    /// Reports that `${!name}` leads to no parameter. Unlike other mistakes in expansions, this is
-    /// a refusal: see [`Shell::refuse`].
-    fn fail_indirect<T>(&mut self, message: std::fmt::Arguments<'_>) -> Exec<T> {
+    /// Reports that `${!name}` leads to no parameter, or that `${#name[@]}` has nothing to count.
+    /// Unlike other mistakes in expansions, these are refusals: see [`Shell::refuse`].
+    fn fail_refused<T>(&mut self, message: std::fmt::Arguments<'_>) -> Exec<T> {
         self.report(message);
         self.refuse()?;
         Err(Flow::Abort)
@@ -830,7 +851,7 @@ impl Shell {
                     }
                     _ => name.to_owned(),
                 };
-                self.fail_indirect(format_args!("{subject}: invalid indirect expansion"))
+                self.fail_refused(format_args!("{subject}: invalid indirect expansion"))
             }
             _ => Ok(Val::Scalar(None)),
         }
@@ -861,11 +882,17 @@ impl Shell {
         }
         let value = self.param_value(cx, param, name)?;
         if self.options.nounset && self.lacks_value(cx, param, name, &value) {
-            let shown = shown_parameter(cx, param, name);
-            return self.fail_for(&ArithError::unset(&shown));
+            let error = ArithError::unset(&shown_parameter(cx, param, name));
+            // As in bash, this one costs the line and not the shell.
+            if counts_elements(param) {
+                return self.fail_refused(format_args!("{error}"));
+            }
+            return self.fail_for(&error);
         }
         let value = match &param.op {
             None | Some(ParamOp::PrefixNames { .. }) => value,
+            // Nothing is there to work on, so what the operator is given is not expanded.
+            Some(op) if leaves_no_elements(op, name, &value) => value,
             Some(op) => match self.apply_op(cx, param, name, value, op, out)? {
                 Some(value) => value,
                 None => return Ok(()),
@@ -881,7 +908,7 @@ impl Shell {
             (Some(ParamOp::Test { .. } | ParamOp::PrefixNames { .. }), _) => false,
             // The length of an array, and of an element of one, is zero if nothing is there.
             (Some(ParamOp::Length), Some(Subscript::Index(_)))
-                if self.array(name).is_some()
+                if self.array(name).is_some_and(|var| !var.bare)
                     || self
                         .dynamic_array(name)
                         .is_some_and(|items| !items.is_empty()) =>
@@ -894,7 +921,7 @@ impl Shell {
             {
                 matches!(value, Val::Scalar(None)) && self.elements(name).is_empty()
             }
-            (Some(ParamOp::Length), Some(Subscript::At | Subscript::Star)) => !self.has_value(name),
+            _ if counts_elements(param) => !self.has_value(name),
             // Bash counts no characters if nothing has run in the background.
             (Some(ParamOp::Length), None) if name == "!" => false,
             _ => matches!(value, Val::Scalar(None)),
