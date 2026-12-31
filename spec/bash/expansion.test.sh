@@ -488,3 +488,56 @@ other
 1
 other
 ## END
+
+#### quoted characters between brackets stand for themselves
+case b in ['a-c'] | ["!"a] | ["^"a] | [a'-'c]) echo no;; [a-c]) echo yes;; esac
+case - in ['a-c']) echo yes;; esac
+case ! in ["!"a]) echo yes;; esac
+x='a-c'; case b in ["$x"]) echo no;; [$x]) echo yes;; esac
+[[ b == ['a-c'] ]]; echo $?
+x=abc-; echo "${x//['a-c']/_}" "${x//[a-c]/_}" "${x#["!"b]}"
+## STDOUT:
+yes
+yes
+yes
+yes
+1
+_b__ ___- abc-
+## END
+
+#### a here-document does not end in a line that continues another
+cat <<E
+a\
+E
+b\\
+E
+cat <<-E
+	def \
+	ghi
+	jkl\
+	E
+	E
+cat <<E
+x
+\
+E
+echo out
+cat <<'E'
+a\
+E
+f() { cat <<E
+y
+\
+E
+}
+eval "$(declare -f f)"; f
+## STDOUT:
+aE
+b\
+def 	ghi
+jkl	E
+x
+out
+a\
+y
+## END

@@ -1583,6 +1583,7 @@ impl<S: Text> Parser<S> {
     /// Reads the bodies of the here-documents whose operators were on the line just ended.
     fn read_heredoc_bodies(&mut self) -> Result<()> {
         for pending in mem::take(&mut self.pending) {
+            let quoted = self.heredocs[pending.index].quoted;
             let body_start = self.pos;
             let mut line_start = self.pos;
             let (body_end, terminator, next) = loop {
@@ -1594,22 +1595,38 @@ impl<S: Text> Parser<S> {
                     );
                 }
                 let rest = self.text.slice(line_start..self.end);
-                let line_end = line_start + memchr(b'\n', rest).unwrap_or(rest.len());
-                let line = self.text.slice(line_start..line_end);
-                let text = if pending.strip_tabs {
-                    let tabs = line.iter().take_while(|&&byte| byte == b'\t').count();
-                    &line[tabs..]
+                let mut length = memchr(b'\n', rest).unwrap_or(rest.len());
+                // The next line belongs to this one after a backslash at its end, so it is
+                // not the end of the document. Both together may be.
+                let mut joined = Vec::new();
+                while !quoted && length < rest.len() && ends_in_continuation(&rest[..length]) {
+                    let from = length + 1;
+                    let next = memchr(b'\n', &rest[from..]).unwrap_or(rest.len() - from);
+                    if joined.is_empty() {
+                        joined.extend_from_slice(&rest[..length]);
+                    }
+                    joined.pop();
+                    joined.extend_from_slice(&rest[from..from + next]);
+                    length = from + next;
+                }
+                let line = if joined.is_empty() {
+                    &rest[..length]
                 } else {
-                    line
+                    joined.as_slice()
                 };
-                if text == pending.delimiter {
-                    let terminator = Span::new(line_end - text.len(), line_end);
+                let line_end = line_start + length;
+                let tabs = |line: &[u8]| {
+                    let tabs = line.iter().take_while(|&&byte| byte == b'\t');
+                    if pending.strip_tabs { tabs.count() } else { 0 }
+                };
+                if line[tabs(line)..] == pending.delimiter {
+                    let terminator = Span::new(line_start + tabs(rest), line_end);
                     break (line_start, terminator, (line_end + 1).min(self.end));
                 }
                 line_start = line_end + 1;
             };
 
-            let body = if self.heredocs[pending.index].quoted {
+            let body = if quoted {
                 let span = Span::new(body_start, body_end);
                 let parts = if span.is_empty() {
                     Vec::new()
@@ -1653,6 +1670,12 @@ impl<S: Text> Parser<S> {
         });
         index
     }
+}
+
+/// Returns whether `line` ends in a backslash that no other one quotes.
+fn ends_in_continuation(line: &[u8]) -> bool {
+    let backslashes = line.iter().rev().take_while(|&&byte| byte == b'\\');
+    backslashes.count() % 2 == 1
 }
 
 /// Removes the quoting of a here-document delimiter. Expansions in it are not performed, so
