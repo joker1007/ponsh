@@ -1,81 +1,11 @@
-#182 and probably #184 as well
---abort prevents further tests from running
---errexit flag behavior differs from default run behavior
---line-reference-format switches format
---print-output-on-failure also shows stderr (for run --separate-stderr)
---print-output-on-failure works as expected
---trace recurses into functions but not into run
---verbose-run prints output
-BATS_CODE_QUOTE_STYLE works with any two characters (even unicode)
-BATS_CODE_QUOTE_STYLE=custom requires BATS_CODE_QUOTE_BEGIN/END
-BATS_TEST_RETRIES allows for retrying tests
-BATS_TEST_TAGS are set correctly
-BATS_VERBOSE_RUN=1 also prints output
-Bats's DEBUG trap should not overwrite $_ (#1208)
-CTRL-C aborts and fails after run
-CTRL-C aborts and fails the current run
 CTRL-C aborts and fails the current setup_file
-CTRL-C aborts and fails the current teardown
-CTRL-C aborts and fails the current teardown_file
 CTRL-C aborts and fails the current test
-Debug trap must only override variables that are prefixed with BATS_ (issue #519)
-Don't hang on CTRL-C (issue #353)
-Don't use unbound variables inside bats (issue #340)
 Don't wait for disowned background jobs to finish because of open FDs (#205)
-Without previous recording --filter-status failed runs all tests and then runs only failed and missed tests
-dynamic test registration
-ensure compatibility with unofficial Bash strict mode
-errors in setup_suite reported correctly
-errors in setup_suite.bash's free code reported correctly
-errors in teardown_suite reported correctly
-errors when loading common helper from multiple tests in a suite
-execute exported function without breaking failing test output
-extended syntax
-extended timing syntax
-failing bash condition logs correct line number
-failing bash expression logs correct line number
-failing helper function logs the test case's line number
-failing negated command logs correct line number
-failing test
-failing test file outside of BATS_CWD
-failing test with significant status
-failing test with teardown failure
-failing test with timing
-failure callback in test
-junit does not mark tests with FD 3 output as failed (issue #360)
-junit formatter: escapes xml special chars
-junit outputs status of last completed test when a test is retried (issue #1149)
-load in teardown after failure does not prevent test from being counted (see #609)
 load supports scripts on the PATH
-no --trace doesn't show anything on failure
-one failing and one passing test
-one failing test
-output is discarded for passing tests and printed for failing tests
-output printed even when no final newline
-passing test with teardown failure
-pretty formatter summary is colorized red on failure
 referencing unset parameter in setup produces error output
 referencing unset parameter in teardown produces error output
 referencing unset parameter in test produces error output
-report correct line on external function calls
 report correct line on unset variables
-retrying tests does not mess up test names
-run exit code check output 
-run invalid exit code check error message
-run longer than timeout
-setup failure
-single-line tests
-sourcing a nonexistent file in setup produces error output
-sourcing a nonexistent file in teardown produces error output
-sourcing a nonexistent file in test produces error output
-summary passing and failing tests
-summary passing, failing and skipping tests
 syntax errors in setup_suite.bash are reported and lead to non zero exit code
-teardown failure with significant status
-teardown_file runs even if any test in the file failed
-teardown_file should run even after user abort via CTRL-C
-test faster than timeout
 test longer than timeout
-test works even if PATH is reset
 timeout should not hold up faster (skipped) tests (#1067)
-timing syntax

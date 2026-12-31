@@ -359,6 +359,10 @@ pub struct Shell {
     pub(crate) name: Bytes,
     /// `$?`.
     pub(crate) status: i32,
+    /// `$_`: the last argument of the last simple command.
+    pub(crate) last_argument: Bytes,
+    /// Room for the next `last_argument`, so that a long one is not allocated each time.
+    pub(crate) spare_argument: Bytes,
     /// What the trap being run found.
     pub(crate) trap_status: TrapStatus,
     /// Whether the stopped jobs were told of, so that the shell may end.
@@ -455,6 +459,8 @@ pub struct Shell {
     pub(crate) jobs: Jobs,
     /// Whether a person types the commands; see [`Shell::set_interactive`].
     pub(crate) interactive: bool,
+    /// Whether this is such a shell or a copy of one.
+    pub(crate) from_interactive: bool,
     /// The terminal of an interactive shell.
     pub(crate) terminal: Option<ponsh_sys::Fd>,
     /// The process group of an interactive shell, which has the terminal while no job does.
@@ -517,6 +523,17 @@ pub struct Shell {
     pub(crate) running_traps: Vec<&'static str>,
 }
 
+/// What the last command left in `$?` and `$_`: see [`Shell::outcome`].
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    status: i32,
+    last_argument: Bytes,
+}
+
+/// Where commands are looked for if the environment does not say. The programs that the shell
+/// starts are not told.
+const DEFAULT_PATH: &[u8] = b"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 /// The version of bash whose language and builtins this shell follows.
 pub(crate) const BASH_VERSION: &str = "5.2.0(1)-release";
 
@@ -538,6 +555,8 @@ impl Shell {
             status_before_return: 0,
             name,
             status: 0,
+            last_argument: Bytes::new(),
+            spare_argument: Bytes::new(),
             trap_status: TrapStatus::None,
             jobs_told: JobsTold::No,
             typed_line: false,
@@ -580,6 +599,7 @@ impl Shell {
             history: None,
             jobs: Jobs::default(),
             interactive: false,
+            from_interactive: false,
             terminal: None,
             group: 0,
             original_group: None,
@@ -682,6 +702,12 @@ impl Shell {
         if self.vars.get("PS4").is_none() {
             set(self, "PS4", b"+ ".to_vec());
         }
+        if let Some(inherited) = self.vars.get("_").and_then(Var::scalar) {
+            self.last_argument = inherited.to_vec();
+        }
+        if self.vars.get("PATH").is_none() {
+            set(self, "PATH", DEFAULT_PATH.to_vec());
+        }
         let level = self.vars.get("SHLVL").and_then(Var::scalar);
         let level = level.and_then(parse_int).unwrap_or(0).saturating_add(1);
         set(self, "SHLVL", int_bytes(level));
@@ -706,6 +732,22 @@ impl Shell {
         self.vars.exports_changed();
     }
 
+    /// What `$?` and `$_` stand for, to put back with [`Shell::restore_outcome`] after commands
+    /// that nobody typed.
+    #[must_use]
+    pub fn outcome(&self) -> Outcome {
+        Outcome {
+            status: self.status,
+            last_argument: self.last_argument.clone(),
+        }
+    }
+
+    /// Makes `$?` and `$_` what they were when `outcome` was taken.
+    pub fn restore_outcome(&mut self, outcome: Outcome) {
+        self.status = outcome.status;
+        self.last_argument = outcome.last_argument;
+    }
+
     /// The exit status of the last command.
     #[must_use]
     pub fn status(&self) -> i32 {
@@ -721,12 +763,22 @@ impl Shell {
         let text = match &self.position {
             Some(_) => format!(
                 "{}: line {}: {message}\n",
-                lossy(self.startup_file.as_deref().unwrap_or(&self.name)),
+                lossy(self.file_of_errors()),
                 self.line_number()
             ),
             None => format!("{}: {message}\n", lossy(&self.name)),
         };
         let _ = ponsh_sys::write_all(ponsh_sys::STDERR, text.as_bytes());
+    }
+
+    /// The file that a message about an error names. As in bash, a shell that somebody types to
+    /// gives its own name, also for what it has read from a file.
+    fn file_of_errors(&self) -> &[u8] {
+        match &self.startup_file {
+            Some(file) => file,
+            None if self.from_interactive => &self.name,
+            None => self.current_file(),
+        }
     }
 
     /// Reports `message` and abandons the command line with status 1.
@@ -862,6 +914,7 @@ impl Shell {
                 i64::try_from(entries).unwrap_or(i64::MAX).saturating_add(1)
             }
             "BASH_LINENO" => self.innermost_frame()?.line,
+            "_" => return Some(Cow::Borrowed(&self.last_argument)),
             _ => {
                 let name = self.resolve(name);
                 let Some(var) = self.vars.get(&name) else {
@@ -1155,6 +1208,10 @@ impl Shell {
         }
         let integer = self.vars.get(&name).is_some_and(|var| var.integer);
         let mut value = self.convert(&name, value)?;
+        if name == "_" {
+            // It keeps the value until the command that assigns it has ended.
+            self.last_argument.clone_from(&value);
+        }
         let allexport = self.options.allexport;
         if allexport {
             self.vars.exports_changed();

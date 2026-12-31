@@ -227,3 +227,19 @@ x=$'\a\b\v\f\e\001'; printf '%q\n' "$x"; echo "${x@Q}"
 $'\a\b\v\f\E\001'
 $'\a\b\v\f\E\001'
 ## END
+
+#### set -o posix turns on aliases, and set +o posix turns them off
+q() { shopt -q expand_aliases; echo $?; }; q; set -o posix; q; shopt -u expand_aliases; set -o posix; q
+set +o posix; q; shopt -s expand_aliases; set -o posix; set +o posix; q; shopt -so posix; q; shopt -uo posix; q
+"$BASH" --posix -c 'shopt -q expand_aliases; echo $?'; "$BASH" -o posix -c 'shopt -q expand_aliases; echo $?'
+## STDOUT:
+1
+0
+1
+1
+1
+0
+1
+0
+0
+## END

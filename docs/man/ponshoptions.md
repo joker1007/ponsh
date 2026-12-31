@@ -130,7 +130,8 @@ These options of bash are taken and listed, so that scripts go on, but change no
 - `onecmd`: The shell goes on after one command.
 - `physical`: Use `cd -P`.
 - `posix`: The rules are always those of bash, but an assignment in front of a special
-  builtin, such as `:`, `eval` or `export`, stays after it, as POSIX asks.
+  builtin, such as `:`, `eval` or `export`, stays after it, as POSIX asks. Turning it on
+  turns on `expand_aliases` too.
 - `privileged`: It changes nothing.
 - `vi`: There is no vi mode.
 

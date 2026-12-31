@@ -67,11 +67,11 @@ impl Typing<'_> {
             return;
         }
         let quoted = path.display().to_string().replace('\'', "'\\''");
-        let status = self.shell.status();
+        let outcome = self.shell.outcome();
         let _ = self
             .shell
             .run_untyped(format!("${{VISUAL:-${{EDITOR:-vi}}}} '{quoted}'").as_bytes());
-        self.shell.set_status(status);
+        self.shell.restore_outcome(outcome);
         if let Ok(text) = std::fs::read_to_string(&path) {
             buffer.set(text.trim_end_matches('\n'));
         }

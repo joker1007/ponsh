@@ -590,3 +590,15 @@ cd:
 0
 1
 ## END
+
+#### kill takes -- after the signal
+sleep 5 & kill -s 0 -- $!; echo $?; kill -0 -- $!; echo $?; kill -n 0 -- $!; echo $?; kill -s TERM -- 2>/dev/null; echo $?
+kill -s 0 -- -- $! 2>/dev/null; kill -s TERM -- $!; echo $?; wait $! 2>/dev/null; echo $?
+## STDOUT:
+0
+0
+0
+2
+0
+143
+## END

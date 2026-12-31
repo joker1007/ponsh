@@ -257,6 +257,27 @@ fn leaves_no_elements(op: &ParamOp, name: &str, value: &Val) -> bool {
     of_elements && matches!(value, Val::List { items, .. } if items.is_empty())
 }
 
+/// Whether `"${name}$@"` is a word without positional parameters, if `op` makes an empty text of
+/// `value`. Bash has no one rule for it; this is what it does.
+fn keeps_word(cx: Cx, op: &ParamOp, value: &Val) -> bool {
+    let Val::Scalar(value) = value else {
+        return false;
+    };
+    match op {
+        ParamOp::Trim { .. } => value.as_ref().is_some_and(|text| !text.is_empty()),
+        ParamOp::Replace { .. } | ParamOp::Substring { .. } | ParamOp::Case { .. } => {
+            value.is_some()
+        }
+        ParamOp::Transform(operator) => {
+            value.is_some() && !matches!(cx.chunk.word(*operator), "E" | "P" | "a")
+        }
+        ParamOp::Test { kind, colon, .. } => {
+            *kind == TestKind::Assign && value.as_ref().is_none_or(|text| *colon && text.is_empty())
+        }
+        ParamOp::Length | ParamOp::PrefixNames { .. } => false,
+    }
+}
+
 /// How the errors of `param` name it: with its subscript, and with the `!` of a reference.
 fn shown_parameter(cx: Cx, param: &Param, name: &str) -> String {
     let mark = if param.indirect { "!" } else { "" };
@@ -472,7 +493,11 @@ impl Shell {
 
     fn emit(cx: Cx, text: &[u8], out: &mut Fields) {
         if cx.quoted {
-            out.quoted(text);
+            // Without text it is for the quotes around it to say whether there is a word:
+            // next to a `$@` without elements there is none.
+            if !text.is_empty() {
+                out.quoted(text);
+            }
         } else {
             out.expansion(text, cx.ifs);
         }
@@ -893,11 +918,24 @@ impl Shell {
             None | Some(ParamOp::PrefixNames { .. }) => value,
             // Nothing is there to work on, so what the operator is given is not expanded.
             Some(op) if leaves_no_elements(op, name, &value) => value,
-            Some(op) => match self.apply_op(cx, param, name, value, op, out)? {
-                Some(value) => value,
-                None => return Ok(()),
-            },
+            Some(op) => {
+                let keeps_word = cx.quoted && keeps_word(cx, op, &value);
+                let Some(value) = self.apply_op(cx, param, name, value, op, out)? else {
+                    return Ok(());
+                };
+                if keeps_word && matches!(&value, Val::Scalar(Some(text)) if text.is_empty()) {
+                    out.quoted(b"");
+                }
+                value
+            }
         };
+        // The elements that `*` joins are something, also if all of them are empty.
+        if cx.quoted
+            && matches!(param.op, None | Some(ParamOp::PrefixNames { .. }))
+            && matches!(&value, Val::List { items, star: true } if !items.is_empty())
+        {
+            out.quoted(b"");
+        }
         Self::emit_value(cx, value, out);
         Ok(())
     }
@@ -1026,10 +1064,22 @@ impl Shell {
                             split_literals: !cx.quoted,
                             ..cx
                         };
+                        let at_empty = std::mem::take(&mut out.at_empty);
                         self.parts_into(inner, &word.parts, out)?;
+                        // In quotes, a list without elements still makes a word of what it
+                        // stands for here.
+                        if cx.quoted && out.at_empty {
+                            out.quoted(b"");
+                        }
+                        out.at_empty = at_empty;
                         return Ok(None);
                     }
-                    (TestKind::Alternative, true) => return Ok(None),
+                    (TestKind::Alternative, true) => {
+                        // A list without elements is one here too.
+                        out.at_empty |= cx.quoted
+                            && matches!(&value, Val::List { items, star: false } if items.is_empty());
+                        return Ok(None);
+                    }
                     (TestKind::Assign, true) => {
                         let text = self.string_field(cx.chunk, word, cx.quoted, false)?.text;
                         let subscript = self.subscript_text(cx, param)?;
@@ -1120,7 +1170,7 @@ impl Shell {
                             Some(length) => count + length,
                         };
                         if start < 0 || start > count {
-                            Val::Scalar(Some(Bytes::new()))
+                            Val::Scalar(None)
                         } else if end < start {
                             return self.fail(format_args!("{name}: substring expression < 0"));
                         } else {

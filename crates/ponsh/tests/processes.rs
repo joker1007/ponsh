@@ -431,6 +431,22 @@ fn a_redirection_that_changes_the_shell_is_done_in_a_copy_of_it() {
 }
 
 #[test]
+fn a_subshell_that_has_a_process_already_makes_no_other() {
+    let home = home();
+    for (script, count) in [
+        ("(x=1; :) & wait", 1),
+        ("(x=1; :) > file & wait", 1),
+        ("(x=1; :) | (read y; :)", 2),
+        ("(x=1; :) & (x=1; :); wait", 2),
+    ] {
+        let Some(made) = processes(home.path(), script) else {
+            return;
+        };
+        assert_eq!(made.len(), count, "{script}: {made:?}");
+    }
+}
+
+#[test]
 fn a_function_that_only_writes_is_called_without_a_copy_of_the_shell() {
     let home = home();
     let script = "plain() { local a b=2; a=$1; if [ \"$a\" = 2 ]; then echo \"$a-$b\"; fi; }; \

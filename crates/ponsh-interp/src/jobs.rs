@@ -603,6 +603,7 @@ impl Shell {
     /// so that those keys reach the command alone.
     pub fn set_interactive(&mut self) {
         self.interactive = true;
+        self.from_interactive = true;
         self.traps_armed = true;
         // A person uses aliases; a script has to ask for them.
         self.shopts.expand_aliases = true;

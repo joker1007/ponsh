@@ -17,7 +17,7 @@ zsh で使っていた機能と補完の水準を保ったまま、zsh より桁
 5. Conventional Commits でコミットする (`fix: ...`、`feat(complete): ...`。件名は英語の小文字始まり)。
 6. PR の CI (`check`、`lean`、`tools`) を確かめる。ruleset の必須は `check` と `lean`。
 
-- 独立した作業は worktree を分けて並列に進める。Herdr の中 (`HERDR_ENV=1`) では `git worktree add` でなく `herdr worktree create --workspace <id> --branch <名前> --base origin/main --no-focus` で作る。worktree を消すのは、作者の承認を得てから。
+- 独立した作業は worktree を分けて並列に進める。Herdr の中 (`HERDR_ENV=1`) では `git worktree add` でなく `herdr worktree create --workspace <id> --branch <名前> --base origin/main --no-focus` で作る。マージされたブランチと worktree は、承認を求めずに消してよい。消す前に、未マージのコミットと未コミットの変更がないことを確かめる。
 - 作者は rebase でマージすることが多い。PR のブランチは merge commit でなく rebase で更新し、`--force-with-lease` で push する。
 
 ### 確認にかける時間

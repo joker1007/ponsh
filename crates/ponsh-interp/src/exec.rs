@@ -93,6 +93,22 @@ pub(crate) enum Rhs {
     Array(Vec<(Option<Bytes>, Bytes)>),
 }
 
+/// Puts in `text` what `$_` is after a command whose last argument is the assignment `assign`:
+/// that of an array leaves only the name.
+fn assignment_text(assign: &Assign, text: &mut Bytes) {
+    text.clear();
+    text.extend_from_slice(assign.name.as_bytes());
+    if let Rhs::Scalar(value) = &assign.value {
+        if let Some(subscript) = &assign.subscript {
+            text.push(b'[');
+            text.extend_from_slice(subscript);
+            text.push(b']');
+        }
+        text.extend_from_slice(if assign.append { b"+=" } else { b"=" });
+        text.extend_from_slice(value);
+    }
+}
+
 /// Whether an `ERR` trap was set when a command started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ErrTrap {
@@ -1033,6 +1049,10 @@ impl Shell {
                 let _ = ponsh_sys::dup2(from_write, ponsh_sys::STDOUT);
                 all.into_iter().for_each(ponsh_sys::close);
                 self.enter_subshell();
+                if matches!(coprocess.body.kind, CommandKind::Subshell(_)) {
+                    // As in bash, it counts twice, though it is one process.
+                    self.subshell_depth += 1;
+                }
                 let result = self.run_as_process(chunk, &coprocess.body, Input::Pipe);
                 self.leave_subshell(result)
             }
@@ -1083,7 +1103,33 @@ impl Shell {
             } else {
                 self.input_given
             };
+        if let CommandKind::Subshell(list) = &command.kind {
+            // The process is the subshell: a signal for the one is for the other.
+            if self.redirect(chunk, &command.redirects, None)? {
+                self.locate(command);
+                return self.run_in_subshell(chunk, list);
+            }
+            // The subshell has not begun, so no `ERR` trap of its own is there to run.
+            return Ok(());
+        }
         self.run_with_redirects(chunk, command)
+    }
+
+    /// Runs `list`, what is in the parentheses of a subshell, in the process made for it.
+    fn run_in_subshell(&mut self, chunk: &Chunk, list: &[ListItem]) -> Exec {
+        let result = self.run_list(chunk, list);
+        // As in bash, the `!` of a subshell that is nothing else also turns around an error
+        // that gives up the line.
+        if result == Err(Flow::Abort)
+            && !self.options.errexit
+            && self.status != 0
+            && let [item] = list
+            && item.list.rest.is_empty()
+            && item.list.first.negated
+        {
+            self.status = 0;
+        }
+        result
     }
 
     fn run_redirected(&mut self, chunk: &Chunk, command: &Command) -> Exec {
@@ -1183,18 +1229,7 @@ impl Shell {
                 match self.fork_in(&mut launch)? {
                     Fork::Child => {
                         self.enter_subshell();
-                        let result = self.run_list(chunk, list);
-                        // As in bash, the `!` of a subshell that is nothing else also turns
-                        // around an error that gives up the line.
-                        if result == Err(Flow::Abort)
-                            && !self.options.errexit
-                            && self.status != 0
-                            && let [item] = list.as_slice()
-                            && item.list.rest.is_empty()
-                            && item.list.first.negated
-                        {
-                            self.status = 0;
-                        }
+                        let result = self.run_in_subshell(chunk, list);
                         self.leave_subshell(result)
                     }
                     Fork::Parent(_) => {
@@ -1646,7 +1681,7 @@ impl Shell {
         let stay = !hidden.is_empty()
             && redirected == Ok(true)
             && builtins::is_special(name)
-            && self.other_options.get("posix") == Some(&true);
+            && self.is_posix();
         if stay {
             self.vars.mark_as_lasting(&hidden);
         } else {
@@ -2037,12 +2072,45 @@ impl Shell {
             }
         }
         if args.is_empty() {
-            return self.run_assignments(chunk, command, simple);
+            let result = self.run_assignments(chunk, command, simple);
+            self.last_argument.clear();
+            return result;
         }
+        let assigned = declared.last().filter(|(index, _)| index + 1 == args.len());
+        let assigned = assigned.map(|(_, assign)| {
+            let mut text = std::mem::take(&mut self.spare_argument);
+            assignment_text(assign, &mut text);
+            text
+        });
+        let result = self.run_words(chunk, command, simple, &mut args, declared, spawn);
+        if result == Err(Flow::Exit) {
+            // The `EXIT` trap sees that of the command before.
+            return result;
+        }
+        if let Some(text) = assigned {
+            self.spare_argument = std::mem::replace(&mut self.last_argument, text);
+        } else if let Some(last) = args.last() {
+            self.last_argument.clone_from(last);
+        }
+        result
+    }
+
+    /// Runs the simple command `command`, whose words are expanded to `args`. Those that are
+    /// assignments of a declaration builtin are in `declared` too, each with its place. A
+    /// function takes the words with it, and `$_` is then set here.
+    fn run_words(
+        &mut self,
+        chunk: &Chunk,
+        command: &Command,
+        simple: &SimpleCommand,
+        args: &mut Vec<Bytes>,
+        mut declared: Vec<(usize, Assign)>,
+        spawn: Spawn,
+    ) -> Exec {
         // The assignments are the shell's to expand, also for a program: what that changes stays.
         let mut hidden = self.push_temporary(chunk, &simple.assignments)?;
         if self.options.xtrace {
-            self.trace_simple(chunk, simple, &args, &declared);
+            self.trace_simple(chunk, simple, args, &declared);
         }
         if let Some(function) = self.functions.get(&args[0]).map(Rc::clone) {
             let mut saved = Vec::new();
@@ -2054,8 +2122,15 @@ impl Shell {
             );
             let result = match redirected {
                 Ok(true) => {
+                    let last = args.last().cloned();
                     args.remove(0);
-                    self.call_function_behind(std::mem::take(&mut hidden), &function, args)
+                    let args = std::mem::take(args);
+                    let result =
+                        self.call_function_behind(std::mem::take(&mut hidden), &function, args);
+                    if result != Err(Flow::Exit) {
+                        self.last_argument = last.unwrap_or_default();
+                    }
+                    result
                 }
                 Ok(false) => Ok(()),
                 Err(flow) => Err(flow),
@@ -2064,7 +2139,7 @@ impl Shell {
             self.pop_temporary(hidden);
             return result;
         }
-        if let Some(before) = builtins::words_before_declaration(self, &args) {
+        if let Some(before) = builtins::words_before_declaration(self, args) {
             if before > 0 {
                 // Behind `command` or `builtin`, an assignment is a word as any other.
                 declared.clear();
@@ -2087,7 +2162,7 @@ impl Shell {
         }
         if let Some(builtin) = builtins::enabled(self, &args[0]) {
             let mut saved = Vec::new();
-            let is_exec = builtins::is_exec(&args);
+            let is_exec = builtins::is_exec(args);
             let redirected = self.redirect_behind(
                 chunk,
                 &command.redirects,
@@ -2100,11 +2175,11 @@ impl Shell {
                     }
                 },
             );
-            let writes_through = self.ready_behind(&hidden, &args);
+            let writes_through = self.ready_behind(&hidden, args);
             // Those of exec without a command stay in effect, if all of them could be made.
             let stay = is_exec && redirected == Ok(true);
             let result = match redirected {
-                Ok(true) => builtin(self, &args).map(|status| self.status = status),
+                Ok(true) => builtin(self, args).map(|status| self.status = status),
                 Ok(false) => Ok(()),
                 Err(flow) => Err(flow),
             };
@@ -2119,7 +2194,7 @@ impl Shell {
             self.end_temporary(&args[0], redirected, hidden);
             return result;
         }
-        self.run_external(chunk, command, simple, &args, hidden, spawn)
+        self.run_external(chunk, command, simple, args, hidden, spawn)
     }
 
     /// Runs a declaration builtin, whose name comes first in `args`, behind `words`: none, or
@@ -2377,6 +2452,10 @@ impl Shell {
         // The function that is defined is the one the environment names.
         if alone && definition.name.bytes(&source) == name {
             let _ = self.run_text(&source);
+            let function = self.functions.get_mut(name).and_then(Rc::get_mut);
+            if let Some(function) = function {
+                function.file = b"environment".to_vec();
+            }
             self.exported_functions.insert(name.to_vec());
         }
     }

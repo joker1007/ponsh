@@ -202,12 +202,14 @@ impl Shell {
             self.capturing = Some(made.identity);
         }
         let pipestatus = self.pipestatus.clone();
+        let last_argument = self.last_argument.clone();
         let was_subshell = std::mem::replace(&mut self.subshell, true);
         self.subshell_depth += 1;
         let result = self.call_function(&function, args);
         self.subshell_depth -= 1;
         self.subshell = was_subshell;
         self.pipestatus = pipestatus;
+        self.last_argument = last_argument;
         self.capturing = capturing;
         let printed = self.captured.replace(outer);
         let output = if let Some(made) = &capture {

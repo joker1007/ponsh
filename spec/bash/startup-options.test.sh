@@ -117,3 +117,41 @@ try -help
 1
 --help
 ## END
+
+#### a script without a slash is looked for in PATH
+mkdir a b; echo 'echo a $0 ${BASH_SOURCE##*/} "$@"' > a/s; echo 'echo b' > b/s; echo 'echo t' > b/t; mkdir a/t
+PATH=$PWD/a:$PWD/b:$PATH; "$BASH" s 1 2; "$BASH" t; echo 'echo here' > s; "$BASH" s; "$BASH" ./t 2>/dev/null; echo $?; "$BASH" nothere 2>/dev/null; echo $?
+## STDOUT:
+a s s 1 2
+t
+here
+127
+127
+## END
+
+#### without PATH there is a default one, for the shell alone
+env -i "$BASH" -c 'type -P ls > /dev/null && echo found; env | grep ^PATH; echo $?; [[ $(declare -p PATH) == "declare -- "* ]] && echo own'
+env -i PATH= "$BASH" -c 'declare -p PATH'
+## STDOUT:
+found
+1
+own
+declare -x PATH=""
+## END
+
+#### a script in PATH that cannot be read is passed over
+mkdir p q; echo 'echo no' > p/scr; chmod 0 p/scr; echo 'echo q' > q/scr
+PATH=$PWD/p:$PWD/q:$PATH "$BASH" scr; echo $?; PATH=$PWD/p:$PATH "$BASH" scr 2> /dev/null; echo $?
+## STDOUT:
+q
+0
+127
+## END
+
+#### a program is not taken for a script
+"$BASH" ls 2> /dev/null; echo $?; "$BASH" /bin/ls 2> /dev/null; echo $?; printf 'a\0b\n' > bin; "$BASH" ./bin 2> /dev/null; echo $?
+## STDOUT:
+126
+126
+126
+## END

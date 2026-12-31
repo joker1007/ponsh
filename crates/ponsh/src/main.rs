@@ -1,8 +1,9 @@
 //! The ponsh shell.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::iter::Peekable;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
 use std::process::ExitCode;
 use std::{env, fs, io, thread};
 
@@ -73,6 +74,22 @@ License MIT: <https://opensource.org/license/mit>
 This is free software; you are free to change and redistribute it.
 There is NO WARRANTY, to the extent permitted by law.";
 
+/// Why the shell does not start, and the status that it ends with.
+struct Failure {
+    message: String,
+    status: u8,
+}
+
+/// Most of them are that the command line makes no sense.
+impl<T: Into<String>> From<T> for Failure {
+    fn from(message: T) -> Self {
+        Failure {
+            message: message.into(),
+            status: 2,
+        }
+    }
+}
+
 /// What the command line asks for.
 enum Request {
     Run(Box<Invocation>),
@@ -91,6 +108,8 @@ enum Notice {
 struct Invocation {
     /// The name of the shell or of the script, for `$0` and for messages.
     name: Vec<u8>,
+    /// The path of the script, which `$0` is not if the script was found in `PATH`.
+    script: Option<Vec<u8>>,
     source: Vec<u8>,
     origin: Origin,
     args: Vec<Vec<u8>>,
@@ -111,7 +130,7 @@ enum Origin {
     CommandString,
     /// They are the argument of `-c`, for a shell that `-i` makes an interactive one.
     InteractiveCommandString,
-    /// They are the file that the name of the invocation names.
+    /// They are a file: the script of the invocation.
     Script,
     /// They were read from the standard input.
     Input,
@@ -262,7 +281,7 @@ fn invalid_option(option: &[u8]) -> String {
     )
 }
 
-fn request(mut args: impl Iterator<Item = OsString>) -> Result<Request, String> {
+fn request(mut args: impl Iterator<Item = OsString>) -> Result<Request, Failure> {
     let shell_name = args
         .next()
         .map_or_else(|| b"ponsh".to_vec(), OsString::into_vec);
@@ -275,6 +294,7 @@ fn request(mut args: impl Iterator<Item = OsString>) -> Result<Request, String> 
     }
     let at_terminal =
         ponsh_sys::is_terminal(ponsh_sys::STDIN) && ponsh_sys::is_terminal(ponsh_sys::STDERR);
+    let mut script_path = None;
     let (name, source, origin) = if flags.command {
         let source = args.next().ok_or("-c: option requires an argument")?;
         let origin = if flags.interactive {
@@ -292,18 +312,19 @@ fn request(mut args: impl Iterator<Item = OsString>) -> Result<Request, String> 
                 return Err(format!(
                     "{}: -i takes no script\n{USAGE}\n{HINT}",
                     String::from_utf8_lossy(&script)
-                ));
+                )
+                .into());
             }
             Some(script) => {
-                let path = OsString::from_vec(script.clone());
-                let source =
-                    fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                let (path, source) = read_script(&script)?;
+                script_path = Some(path);
                 (script, source, Origin::Script)
             }
         }
     };
     Ok(Request::Run(Box::new(Invocation {
         name,
+        script: script_path,
         source,
         origin,
         args: args.collect(),
@@ -312,6 +333,52 @@ fn request(mut args: impl Iterator<Item = OsString>) -> Result<Request, String> 
         login: flags.login,
         options: flags.options,
     })))
+}
+
+/// The script `name`: its path and what is in it. One that is not in the current directory is
+/// looked for in `PATH`, if there is no slash in its name; files that cannot be read are passed
+/// over there.
+fn read_script(name: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Failure> {
+    let failure = |error: &io::Error| Failure {
+        message: format!("{}: {error}", String::from_utf8_lossy(name)),
+        status: if error.kind() == io::ErrorKind::NotFound {
+            127
+        } else {
+            126
+        },
+    };
+    let path = Path::new(OsStr::from_bytes(name));
+    let script = |path: Vec<u8>, source: Vec<u8>| {
+        // A program has a NUL in what would be the first line of a script.
+        let first = source.split(|&byte| byte == b'\n').next();
+        if first.is_some_and(|line| line.contains(&0)) {
+            return Err(Failure {
+                message: format!(
+                    "{}: cannot execute binary file",
+                    String::from_utf8_lossy(&path)
+                ),
+                status: 126,
+            });
+        }
+        Ok((path, source))
+    };
+    let error = match fs::read(path) {
+        Ok(source) => return script(name.to_vec(), source),
+        Err(error) => error,
+    };
+    if error.kind() == io::ErrorKind::NotFound
+        && !name.contains(&b'/')
+        && let Some(search) = std::env::var_os("PATH")
+    {
+        let found = std::env::split_paths(&search)
+            .map(|directory| directory.join(path))
+            .filter(|path| path.is_file())
+            .find_map(|path| fs::read(&path).ok().map(|source| (path, source)));
+        if let Some((found, source)) = found {
+            return script(found.into_os_string().into_vec(), source);
+        }
+    }
+    Err(failure(&error))
 }
 
 /// All of the standard input.
@@ -334,7 +401,6 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
     if let Some(pipe) = ponsh_sys::signal_number("PIPE") {
         let _ = ponsh_sys::set_disposition(pipe, ponsh_sys::Disposition::Default);
     }
-    let script = (invocation.origin == Origin::Script).then(|| invocation.name.clone());
     let mut shell = Shell::new(invocation.name, invocation.args);
     if invocation.login {
         shell.set_login();
@@ -374,7 +440,7 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
     }
     if invocation.origin == Origin::CommandString {
         shell.run_command_string(&invocation.source);
-    } else if let Some(script) = script {
+    } else if let Some(script) = invocation.script {
         shell.run_file(script, &invocation.source);
     } else {
         shell.run(&invocation.source);
@@ -447,9 +513,9 @@ fn main() -> ExitCode {
     let invocation = match request(env::args_os()) {
         Ok(Request::Run(invocation)) => *invocation,
         Ok(Request::Tell(notice)) => return tell(notice),
-        Err(message) => {
-            eprintln!("ponsh: {message}");
-            return ExitCode::from(2);
+        Err(failure) => {
+            eprintln!("ponsh: {}", failure.message);
+            return ExitCode::from(failure.status);
         }
     };
     // A shell that was started with the signal for its children ignored would have them

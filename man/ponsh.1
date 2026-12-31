@@ -19,6 +19,8 @@ It runs scripts written for bash and for the POSIX shell, and has a line
 editor of its own for the terminal, in the manner of zsh.
 It reads commands from \f[I]script\f[R], from the argument of
 \f[B]\-c\f[R], or from the standard input.
+A \f[I]script\f[R] without a slash in its name that is not in the
+current directory is looked for in \f[B]PATH\f[R].
 .PP
 When it is started without \f[I]script\f[R] and \f[B]\-c\f[R], and the
 standard input and the standard error are terminals, it is interactive:
@@ -222,6 +224,11 @@ array of them.
 \f[B]PS1\f[R], \f[B]PS2\f[R]: The prompt, and the one for the further
 lines of a command.
 See ponshline(1).
+.IP \(bu 2
+\f[B]PATH\f[R]: The directories in which commands are looked for.
+If it is not set at the start, it is
+\f[B]/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\f[R],
+which programs that the shell starts do not get.
 .IP \(bu 2
 \f[B]TERM\f[R]: If it is \f[B]dumb\f[R], the line editor only prints: no
 colors, and nothing is drawn again.
