@@ -618,10 +618,11 @@ pub fn read_or_give_up(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
 /// Reads until something comes or `stops` holds, which it may only do if `watched` is set.
 fn read_until(fd: Fd, buffer: &mut [u8], stops: fn() -> bool, watched: bool) -> io::Result<usize> {
     loop {
-        let result = watched
-            .then(|| read_unless(fd, buffer, stops))
-            .flatten()
-            .unwrap_or_else(|| read_now(fd, buffer));
+        let result = if watched {
+            read_unless(fd, buffer, stops)
+        } else {
+            read_now(fd, buffer)
+        };
         match result {
             Err(error) if error.kind() == io::ErrorKind::Interrupted && !stops() => {}
             result => return result,
@@ -1840,12 +1841,11 @@ fn sleep_until<T>(mut look: impl FnMut() -> Option<T>) -> T {
 /// Returns the system's error; its kind is [`io::ErrorKind::Interrupted`] when a signal was
 /// caught before any byte arrived.
 pub fn read_once(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
-    if may_give_up()
-        && let Some(result) = read_unless(fd, buffer, gives_up)
-    {
-        return result;
+    if may_give_up() {
+        read_unless(fd, buffer, gives_up)
+    } else {
+        read_now(fd, buffer)
     }
-    read_now(fd, buffer)
 }
 
 /// Reads from `fd` like [`read_once`], for a file that is stored: reading that never waits, so
@@ -1873,12 +1873,11 @@ fn read_now(fd: Fd, buffer: &mut [u8]) -> io::Result<usize> {
     usize::try_from(count).map_err(|_| io::Error::last_os_error())
 }
 
-/// Reads what `fd` has, or waits until it has something. A signal that makes `stops` hold
-/// never goes unseen, also if it comes just before the wait. `None` if there is something now
-/// that a plain read gets, or if only a plain read will do.
-fn read_unless(fd: Fd, buffer: &mut [u8], stops: fn() -> bool) -> Option<io::Result<usize>> {
+/// Reads what `fd` has, or waits until it has something. A signal that makes `stops` hold, which
+/// is one that waits are given up for, never goes unseen, also if it comes just before the wait.
+fn read_unless(fd: Fd, buffer: &mut [u8], stops: fn() -> bool) -> io::Result<usize> {
     if stops() {
-        return Some(Err(io::ErrorKind::Interrupted.into()));
+        return Err(io::ErrorKind::Interrupted.into());
     }
     let part = libc::iovec {
         iov_base: buffer.as_mut_ptr().cast(),
@@ -1889,23 +1888,32 @@ fn read_unless(fd: Fd, buffer: &mut [u8], stops: fn() -> bool) -> Option<io::Res
     // offset -1 stands for the position of the file.
     let count = unsafe { libc::preadv2(fd, &raw const part, 1, -1, libc::RWF_NOWAIT) };
     if let Ok(count) = usize::try_from(count) {
-        return Some(Ok(count));
+        return Ok(count);
     }
     let error = io::Error::last_os_error();
     if error.raw_os_error() == Some(libc::EBADF) {
-        return Some(Err(error));
+        return Err(error);
     }
     // Only reading from a terminal stops a process in the background, waiting does not. The
     // shell whose waits the interrupt key ends has the terminal.
-    if is_terminal(fd) && !INTERRUPTS_END_WAITS.load(Ordering::Relaxed) {
-        return None;
+    if !is_terminal(fd) || INTERRUPTS_END_WAITS.load(Ordering::Relaxed) {
+        let mut polled = [libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        poll_unless(&mut polled, None, stops)?;
     }
-    let mut polled = [libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    }];
-    poll_unless(&mut polled, None, stops).err().map(Err)
+    // This may wait all the same. A terminal throws away what was typed when the interrupt key
+    // is hit, and can say that there is something while it does; or somebody else reads it
+    // first. A terminal cannot be read without waiting unless everybody who has it open does.
+    let _repeating = SignalRepeat::start();
+    if stops() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    #[cfg(test)]
+    tests::between_look_and_wait();
+    read_now(fd, buffer)
 }
 
 /// Waits like poll, but fails with an error of the kind [`io::ErrorKind::Interrupted`] also for
@@ -2063,20 +2071,80 @@ mod tests {
     use super::*;
 
     std::thread_local! {
-        /// Whether the interrupt key is hit when [`open`] has just looked for it.
-        static HITS_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// What happens when a call has just looked for signals and is about to wait.
+        static MEANWHILE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
     }
 
-    /// Called by [`open`] between its look for signals and its wait.
+    /// Called between a look for signals and the wait after it.
     pub(super) fn between_look_and_wait() {
-        if HITS_KEY.take() {
-            // SAFETY: raise has no preconditions. The signal is handled before it returns.
-            unsafe { libc::raise(SIGINT) };
+        if let Some(happens) = MEANWHILE.take() {
+            happens();
         }
+    }
+
+    fn hit_key() {
+        // SAFETY: raise has no preconditions. The signal is handled before it returns.
+        unsafe { libc::raise(SIGINT) };
+    }
+
+    /// Only one test at a time can say what becomes of signals.
+    static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_signal_right_before_a_terminal_is_read_ends_that() {
+        let _alone = SIGNALS.lock().expect("no test panicked");
+        let (mut keyboard, mut terminal) = (-1, -1);
+        // SAFETY: the first two pointers are valid places for a descriptor each, and the others
+        // may be null.
+        check(unsafe {
+            libc::openpty(
+                &raw mut keyboard,
+                &raw mut terminal,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        })
+        .expect("a terminal");
+        write_all(keyboard, b"typed\n").expect("the terminal takes keys");
+        // Not to wait for ever if the signal is lost.
+        let (done, ended) = std::sync::mpsc::channel::<()>();
+        let helper = std::thread::spawn(move || {
+            let limit = std::time::Duration::from_secs(5);
+            if ended.recv_timeout(limit).is_err() {
+                write_all(keyboard, b"late\n").expect("the terminal takes keys");
+            }
+        });
+        let before = handler_of(SIGINT);
+        catch_signal(SIGINT).expect("the signal can be caught");
+        set_interrupts(Interrupts::EndWaits);
+        // The key throws away what was typed, so there was something to read and is not now.
+        MEANWHILE.set(Some(Box::new(move || {
+            // SAFETY: tcflush takes integers and no pointers.
+            unsafe { libc::tcflush(terminal, libc::TCIFLUSH) };
+            hit_key();
+        })));
+        let mut buffer = [0; 16];
+        let read = read_once(terminal, &mut buffer);
+        set_interrupts(Interrupts::AreNoted);
+        let _ = done.send(());
+        helper.join().expect("no panic");
+        assert!(MEANWHILE.take().is_none(), "the terminal was not read");
+        assert!(is_pending(SIGINT));
+        forget_pending(SIGINT);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!is_pending(SIGINT));
+        set_handler(SIGINT, &before);
+        close(terminal);
+        close(keyboard);
+        let error = read.expect_err("nothing was left to read");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]
     fn a_signal_right_before_an_open_waits_ends_that() {
+        let _alone = SIGNALS.lock().expect("no test panicked");
         let path = std::env::temp_dir().join(format!("ponsh-sys-pipe-{}", pid()));
         let name = CString::new(path.as_os_str().as_encoded_bytes()).expect("a path has no NUL");
         // SAFETY: `name` is a NUL-terminated string that outlives the call.
@@ -2099,7 +2167,7 @@ mod tests {
         let before = handler_of(SIGINT);
         catch_signal(SIGINT).expect("the signal can be caught");
         set_interrupts(Interrupts::EndWaits);
-        HITS_KEY.set(true);
+        MEANWHILE.set(Some(Box::new(hit_key)));
         let opened = open(&name, OpenMode::Read);
         set_interrupts(Interrupts::AreNoted);
         let _ = done.send(());
