@@ -4,7 +4,9 @@
 use std::ffi::CStr;
 use std::io;
 
-use ponsh_sys::{Disposition, Fd, Fork, Pid, Setup, Strings, TerminalModes, Wait, WaitStatus};
+use ponsh_sys::{
+    Disposition, Fd, Fork, NotStarted, Pid, Setup, Strings, TerminalModes, Wait, WaitStatus,
+};
 
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Exec, Flow, Shell};
@@ -479,7 +481,7 @@ impl Shell {
         path: &CStr,
         args: &Strings,
         environment: &Strings,
-    ) -> io::Result<Pid> {
+    ) -> Result<Pid, NotStarted> {
         let group = if launch.grouped {
             Group::Own
         } else {

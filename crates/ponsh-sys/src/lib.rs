@@ -12,9 +12,15 @@
     reason = "this crate is where the shell's system calls live"
 )]
 
+#[cfg_attr(
+    not(all(target_os = "linux", target_env = "gnu")),
+    path = "start_portable.rs"
+)]
+mod start;
+
 use std::ffi::{CStr, c_int};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering, compiler_fence};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering, compiler_fence};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -216,105 +222,21 @@ pub struct Setup<'a> {
     pub terminal: Option<Fd>,
 }
 
-/// Turns what a function of the `posix_spawn` family returns into a result.
-fn spawned(error: c_int) -> io::Result<()> {
-    match error {
-        0 => Ok(()),
-        error => Err(io::Error::from_raw_os_error(error)),
-    }
+/// Why [`spawn`] could not start a program.
+#[derive(Debug)]
+pub struct NotStarted {
+    /// The system's error.
+    pub error: io::Error,
+    /// The signal that stopped the new process before it failed, if one did. It was meant for
+    /// whatever takes the place of the program.
+    pub stopped: Option<i32>,
 }
 
-/// The attributes of a program to start, which are destroyed with this.
-struct Attributes(libc::posix_spawnattr_t);
-
-impl Attributes {
-    /// Those that `setup` asks for, or `None` if it asks for none.
-    fn of(setup: &Setup) -> io::Result<Option<Self>> {
-        if setup.defaults.is_empty() && setup.group.is_none() {
-            return Ok(None);
-        }
-        let mut flags = 0;
-        // SAFETY: the attributes and the set of signals are plain data, for which all zeros
-        // is a value, and each is initialized by its function before anything reads it.
-        // Every pointer is to a value that lives through the call it is passed to.
-        unsafe {
-            let mut attributes: libc::posix_spawnattr_t = std::mem::zeroed();
-            spawned(libc::posix_spawnattr_init(&raw mut attributes))?;
-            let mut attributes = Attributes(attributes);
-            if !setup.defaults.is_empty() {
-                let mut signals: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&raw mut signals);
-                for &signal in setup.defaults {
-                    let added = libc::sigaddset(&raw mut signals, signal);
-                    debug_assert_eq!(added, 0, "{signal} is no signal");
-                }
-                spawned(libc::posix_spawnattr_setsigdefault(
-                    &raw mut attributes.0,
-                    &raw const signals,
-                ))?;
-                flags |= libc::POSIX_SPAWN_SETSIGDEF;
-            }
-            if let Some(group) = setup.group {
-                spawned(libc::posix_spawnattr_setpgroup(
-                    &raw mut attributes.0,
-                    group,
-                ))?;
-                flags |= libc::POSIX_SPAWN_SETPGROUP;
-            }
-            let flags = libc::c_short::try_from(flags).map_err(|_| io::ErrorKind::InvalidInput)?;
-            spawned(libc::posix_spawnattr_setflags(&raw mut attributes.0, flags))?;
-            Ok(Some(attributes))
-        }
-    }
-}
-
-impl Drop for Attributes {
-    fn drop(&mut self) {
-        // SAFETY: the attributes were initialized, and are not used again.
-        unsafe {
-            libc::posix_spawnattr_destroy(&raw mut self.0);
-        }
-    }
-}
-
-/// What a program to start does with its descriptors first, destroyed with this.
-struct FileActions(libc::posix_spawn_file_actions_t);
-
-impl FileActions {
-    /// Those that `setup` asks for, or `None` if it asks for none.
-    fn of(setup: &Setup) -> io::Result<Option<Self>> {
-        let Some(terminal) = setup.terminal else {
-            return Ok(None);
-        };
-        #[cfg(target_env = "gnu")]
-        // SAFETY: the actions are plain data, for which all zeros is a value, and are
-        // initialized before anything reads them. The pointers are to a value that lives
-        // through the calls.
-        unsafe {
-            let mut actions: libc::posix_spawn_file_actions_t = std::mem::zeroed();
-            spawned(libc::posix_spawn_file_actions_init(&raw mut actions))?;
-            let mut actions = FileActions(actions);
-            spawned(libc::posix_spawn_file_actions_addtcsetpgrp_np(
-                &raw mut actions.0,
-                terminal,
-            ))?;
-            Ok(Some(actions))
-        }
-        // Only the C library of GNU can hand over a terminal: elsewhere the caller copies
-        // itself, as it does when this fails.
-        #[cfg(not(target_env = "gnu"))]
-        {
-            let _ = terminal;
-            Err(io::ErrorKind::Unsupported.into())
-        }
-    }
-}
-
-impl Drop for FileActions {
-    fn drop(&mut self) {
-        // SAFETY: the actions were initialized, and are not used again.
-        unsafe {
-            libc::posix_spawn_file_actions_destroy(&raw mut self.0);
+impl From<io::Error> for NotStarted {
+    fn from(error: io::Error) -> Self {
+        NotStarted {
+            error,
+            stopped: None,
         }
     }
 }
@@ -329,33 +251,11 @@ impl Drop for FileActions {
 ///
 /// # Errors
 ///
-/// Returns the system's error when no process can be created or the program cannot be
-/// started: `ENOENT` when it is not there, `ENOEXEC` when it is no program.
-pub fn spawn(path: &CStr, args: &Strings, env: &Strings, setup: &Setup) -> io::Result<Pid> {
-    let (arguments, environment) = (args.pointers(), env.pointers());
-    let attributes = Attributes::of(setup)?;
-    let actions = FileActions::of(setup)?;
-    let mut pid: Pid = 0;
-    // SAFETY: `pid` is a valid place to write to. `path` and every element of both arrays
-    // are NUL-terminated strings that outlive the call, and both arrays end in a null
-    // pointer; posix_spawn does not write through them, though its signature says `*mut`.
-    // The file actions and the attributes are initialized and live until after the call;
-    // a null pointer for either asks for none.
-    let error = unsafe {
-        libc::posix_spawn(
-            &raw mut pid,
-            path.as_ptr(),
-            actions
-                .as_ref()
-                .map_or(std::ptr::null(), |actions| &raw const actions.0),
-            attributes
-                .as_ref()
-                .map_or(std::ptr::null(), |attributes| &raw const attributes.0),
-            arguments.as_ptr().cast::<*mut libc::c_char>(),
-            environment.as_ptr().cast::<*mut libc::c_char>(),
-        )
-    };
-    spawned(error).map(|()| pid)
+/// Fails when no process can be created or the program cannot be started, such as one that is
+/// not there. The error says why, but is not to be relied on: a call that the caller makes at
+/// the same moment can put its own in the place of it.
+pub fn spawn(path: &CStr, args: &Strings, env: &Strings, setup: &Setup) -> Result<Pid, NotStarted> {
+    start::spawn(path, args, env, setup)
 }
 
 /// Ends the process at once, without running destructors or flushing Rust's buffers.
@@ -1249,7 +1149,20 @@ pub fn catch_signal(signal: i32) -> io::Result<()> {
         libc::sigfillset(&raw mut action.sa_mask);
         libc::sigaction(signal, &raw const action, std::ptr::null_mut())
     };
-    check(installed).map(|_| ())
+    check(installed)?;
+    CAUGHT.fetch_or(1 << (signal - 1), Ordering::Relaxed);
+    Ok(())
+}
+
+/// The signals that [`catch_signal`] has given a handler at some time, a bit for each of
+/// the 64.
+static CAUGHT: AtomicU64 = AtomicU64::new(0);
+
+/// The signals that may have a handler of the shell.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn caught_signals() -> impl Iterator<Item = i32> {
+    let caught = CAUGHT.load(Ordering::Relaxed);
+    (1..=64).filter(move |signal| caught & (1 << (signal - 1)) != 0)
 }
 
 /// The signals that end a process and that [`catch_ending`] is for. Those that a fault of
@@ -2488,7 +2401,7 @@ mod tests {
             &Setup::default(),
         );
         let error = error.expect_err("no such program");
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(error.error.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

@@ -575,26 +575,40 @@ fn an_interrupt_that_comes_in_the_middle_of_a_fork_ends_the_new_process() {
 #[test]
 fn an_interrupt_in_the_middle_of_a_fork_leaves_alone_what_it_is_not_for() {
     let home = home();
+    // Nothing is ever written to it. The copies wait for it and not with `sleep`: the shell
+    // starts a program much like it copies itself, and the signal would come then, too.
+    let made = Command::new("mkfifo")
+        .arg(home.path().join("never"))
+        .status();
+    assert!(made.is_ok_and(|status| status.success()), "mkfifo works");
     for (setup, line, shown) in [
         // The trap runs for it, once and in the shell alone.
         (
             "trap 'echo trapped' INT",
-            "x=$(sleep 0.1; echo a); echo \"got $x\"",
+            "x=$(read -rt 0.1 v <> never; echo a); echo \"got $x\"",
             "\r\ntrapped\r\ngot a\r\n",
         ),
         (
             "set +m; trap 'echo trapped' INT",
-            "(sleep 0.1; echo b); echo c",
+            "(read -rt 0.1 v <> never; echo b); echo c",
             "\r\nb\r\ntrapped\r\nc\r\n",
         ),
         (
             "trap '' INT",
-            "x=$(sleep 0.1; echo a); echo \"got $x\"",
+            "x=$(read -rt 0.1 v <> never; echo a); echo \"got $x\"",
             "\r\ngot a\r\n",
         ),
         // What runs in the background goes on, whether it has a group of its own or not.
-        (":", "{ sleep 0.3; echo done > made; } &", "ready> "),
-        ("set +m", "{ sleep 0.3; echo done > made; } &", "ready> "),
+        (
+            ":",
+            "{ read -rt 0.3 v <> never; echo done > made; } &",
+            "ready> ",
+        ),
+        (
+            "set +m",
+            "{ read -rt 0.3 v <> never; echo done > made; } &",
+            "ready> ",
+        ),
     ] {
         let Some(mut terminal) = interrupted_in_fork(home.path(), setup, line) else {
             return;
@@ -1403,6 +1417,105 @@ fn functions_are_called_around_commands() {
     terminal.send(UP);
     terminal.run("", "shown");
     terminal.run("history | grep -c 'echo hidden'", "0");
+}
+
+/// A shell of which every process is held for some time at the point of a system call that
+/// `inject` tells strace of; `None` if strace cannot do that here.
+fn held_back(home: &Path, inject: &str) -> Option<Terminal> {
+    let call = inject.split(':').next().expect("the name of a call");
+    let options = format!("-f -qq -e trace={call} -e inject={inject} -o /dev/null");
+    let mut strace = Command::new("strace");
+    strace.args(options.split(' ')).arg("true");
+    if !strace.output().is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: strace cannot trace the shell here");
+        return None;
+    }
+    let mut command = Command::new("strace");
+    command.args(options.split(' '));
+    command.args([env!("CARGO_BIN_EXE_ponsh"), "-i"]);
+    let mut terminal = Terminal::spawn(home, &[], command);
+    terminal.expect(PROMPT);
+    Some(terminal)
+}
+
+/// Types `command`, and the suspend key as soon as the command has the terminal.
+fn suspend_early(terminal: &mut Terminal, command: &str) {
+    let shell = terminal.session.foreground().expect("the shell runs");
+    terminal.send(&format!("{command}\r"));
+    let deadline = Instant::now() + TIMEOUT;
+    while terminal
+        .session
+        .foreground()
+        .is_ok_and(|group| group == shell)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "{command} never got the terminal"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    suspend(terminal);
+}
+
+/// Stops what runs with the suspend key, and looks whether it is a job then.
+fn suspend(terminal: &mut Terminal) {
+    terminal.send(CTRL_Z);
+    terminal.expect("Stopped");
+    terminal.expect(PROMPT);
+    terminal.run("jobs | grep -c Stopped", "1");
+}
+
+#[test]
+fn the_suspend_key_stops_a_program_that_has_not_started_yet() {
+    let home = home();
+    let Some(mut terminal) = held_back(home.path(), "ioctl:delay_exit=2000000:when=1") else {
+        return;
+    };
+    suspend_early(&mut terminal, "sleep 0.1 && echo slept");
+    terminal.send("fg\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo $? $(jobs | wc -l)", "0 0");
+}
+
+#[test]
+fn the_suspend_key_stops_what_starts_programs_in_a_subshell_or_a_script() {
+    let home = home();
+    let script = home.path().join("script");
+    let text = format!(
+        "#!{}\necho go; sleep 1; echo in:$?\n",
+        env!("CARGO_BIN_EXE_ponsh")
+    );
+    std::fs::write(&script, text).expect("the script is written");
+    // Without a line that says what runs it, the shell first tries it as a program.
+    let plain = home.path().join("plain");
+    std::fs::write(&plain, "sleep 0.1; echo in:$?\n").expect("the script is written");
+    for file in [&script, &plain] {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(file, mode).expect("the script can be run");
+    }
+    for command in [
+        "(echo go; sleep 1; echo in:$?)",
+        "./script",
+        "./plain",
+        "(echo go; ./plain; :)",
+    ] {
+        let Some(mut terminal) = held_back(home.path(), "execve:delay_enter=1000000") else {
+            return;
+        };
+        if command == "./plain" {
+            suspend_early(&mut terminal, command);
+        } else {
+            terminal.send(&format!("{command}\r"));
+            terminal.expect("\r\ngo\r\n");
+            // The program is about to start, and held back for longer than this.
+            std::thread::sleep(Duration::from_millis(200));
+            suspend(&mut terminal);
+        }
+        terminal.send("fg\r");
+        terminal.expect("\r\nin:0\r\n");
+        terminal.expect(PROMPT);
+        terminal.run("echo $? $(jobs | wc -l)", "0 0");
+    }
 }
 
 #[test]

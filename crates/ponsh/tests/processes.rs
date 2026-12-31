@@ -363,7 +363,7 @@ fn a_program_alone_in_a_command_substitution_is_started_without_a_copy_of_the_sh
     };
     assert_eq!(made.len(), 3, "{made:#?}");
     for line in &made {
-        assert!(line.contains("CLONE_VFORK"), "{line}");
+        assert!(line.contains("CLONE_VM"), "{line}");
     }
 }
 
@@ -379,9 +379,7 @@ fn a_program_in_a_command_substitution_whose_words_change_the_shell_takes_a_subs
     // the function.
     assert_eq!(made.len(), 3, "{made:#?}");
     assert_eq!(
-        made.iter()
-            .filter(|line| line.contains("CLONE_VFORK"))
-            .count(),
+        made.iter().filter(|line| line.contains("CLONE_VM")).count(),
         1,
         "{made:#?}"
     );
@@ -398,9 +396,7 @@ fn the_programs_of_a_pipeline_are_started_without_copies_of_the_shell() {
     // Three programs, then a copy of the shell for echo and a program, then cat.
     assert_eq!(made.len(), 6, "{made:#?}");
     assert_eq!(
-        made.iter()
-            .filter(|line| line.contains("CLONE_VFORK"))
-            .count(),
+        made.iter().filter(|line| line.contains("CLONE_VM")).count(),
         5,
         "{made:#?}"
     );
@@ -415,7 +411,7 @@ fn a_program_is_started_without_a_copy_of_the_shell() {
     };
     assert_eq!(made.len(), 3, "{made:#?}");
     for line in &made {
-        assert!(line.contains("CLONE_VFORK"), "{line}");
+        assert!(line.contains("CLONE_VM"), "{line}");
     }
 }
 
@@ -427,7 +423,7 @@ fn a_redirection_that_changes_the_shell_is_done_in_a_copy_of_it() {
         return;
     };
     assert_eq!(made.len(), 1, "{made:#?}");
-    assert!(!made[0].contains("CLONE_VFORK"), "{made:#?}");
+    assert!(!made[0].contains("CLONE_VM"), "{made:#?}");
 }
 
 #[test]

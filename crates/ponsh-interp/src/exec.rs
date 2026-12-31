@@ -2339,11 +2339,18 @@ impl Shell {
     ) -> Exec<bool> {
         match self.start_program(launch, &c_string(path), &strings(args), environment) {
             Ok(_) => Ok(true),
-            Err(_) => {
+            Err(failure) => {
                 // A copy of the shell finds out what is wrong and says so, or runs the
                 // file as a script.
                 match self.fork_in(launch)? {
                     Fork::Child => {
+                        // The key that stopped the first attempt was meant for this one. A shell
+                        // in the same group got it as well, and has stopped for it by now.
+                        if launch.is_job()
+                            && let Some(signal) = failure.stopped
+                        {
+                            let _ = ponsh_sys::kill(ponsh_sys::pid(), signal);
+                        }
                         let status = self.exec_with(path, args, environment);
                         ponsh_sys::exit(status)
                     }
