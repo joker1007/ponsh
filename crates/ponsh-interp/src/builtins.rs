@@ -2808,14 +2808,14 @@ fn declare_variable(
         return Ok(false);
     }
     if set.associative && !matches!(var.value, Some(Value::Assoc(_))) {
-        var.bare = var.value.is_none();
+        var.bare |= var.value.is_none();
         var.value = Some(Value::Assoc(std::collections::BTreeMap::new()));
     } else if set.indexed && !matches!(var.value, Some(Value::Indexed(_))) {
+        var.bare |= var.value.is_none();
         let elements = match var.value.take() {
             Some(Value::Scalar(text)) => std::iter::once((0, text)).collect(),
             _ => std::collections::BTreeMap::new(),
         };
-        var.bare = elements.is_empty();
         var.value = Some(Value::Indexed(elements));
     }
     var.integer = (var.integer || set.integer) && !clear.integer;

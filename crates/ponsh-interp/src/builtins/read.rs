@@ -983,6 +983,9 @@ fn read_lines(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     };
     if origin.is_none() || shell.vars.get(&name).is_none() {
         shell.set_array(&name, [])?;
+    } else {
+        // It has a value from now on, also if there is no line to read.
+        shell.vars.entry(&name).bare = false;
     }
     let first = origin.unwrap_or(0);
 

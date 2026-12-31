@@ -95,6 +95,99 @@ echo $((a[5] + 1)) $((m[k])) $((e[0])) $((e)) $((x[1]))
 1
 ## END
 
+#### an array that was declared and never assigned has no value under set -u
+for d in 'declare -a a' 'declare -A a' 'declare -ai a' 'readonly -a a' 'declare -n a=b; declare -a b' \
+  'f() { local -a a; use; }; use() { eval "$u"; }; a=(1); eval "f"' \
+  'a=()' 'declare -A a=()' 'declare -a a; a+=()' 'declare -a a; a[2]=1; unset "a[2]"' 'declare -A a; a[k]=1; unset "a[k]"' \
+  'declare -a a; read -a a <<< ""' 'declare -a a; mapfile a < /dev/null'; do
+  for u in ': $((a[1]))' ': $((a))' '((a[1])) || :' ': ${#a[@]}' ': ${#a[1]}'; do
+    (set -u; eval "$d"; [[ $d == f* ]] || eval "$u"; echo -n "ok ") 2>/dev/null || echo -n "unset "
+  done
+  echo
+done | sed 's/ $//'
+declare -a a; echo "${#a[@]} ${#a[1]} $((a[1]))"
+## STDOUT:
+unset unset unset unset unset
+unset unset unset unset unset
+unset unset unset unset unset
+unset unset unset unset unset
+unset unset unset unset unset
+unset unset unset unset unset
+ok ok ok ok ok
+ok ok ok ok ok
+ok ok ok ok ok
+ok ok ok ok ok
+ok ok ok ok ok
+ok ok ok ok ok
+ok ok ok ok ok
+0 0 0
+## END
+
+#### an array without elements stays one with a value under set -u
+for d in 'declare -a a; mapfile -O 0 a < /dev/null' 'declare -a a; mapfile -n 1 -O 0 a < /dev/null' \
+  'declare -A a=(); declare -a a' 'declare -a a=(); declare -A a' 'a=(); declare -a a' 'a=(); readonly a'; do
+  (set -u; eval "$d"; echo "${#a[@]}") 2>/dev/null
+done
+declare -a b; declare -A b
+(set -u; echo $((b[1])); echo unreached) 2>/dev/null; echo $?
+## STDOUT:
+0
+0
+0
+0
+0
+0
+1
+## END
+
+#### the number of elements of what has no value only ends the line
+cat > script <<'E'
+set -u; declare -a a
+echo ${#a[@]}; echo same
+echo "$?"
+f() { echo ${#nope[*]}; echo in; }
+f; echo same
+echo "$?"
+for i in 1 2; do
+  [ ${#a[@]} = 0 ] && echo zero
+done
+echo "$?"
+eval 'echo ${#a[@]}; echo in'; echo "same $?"
+x=$(echo ${#a[@]}; echo in); echo "[$x]"
+trap 'echo "exit $?"' EXIT
+set -e; echo ${#a[@]} || echo or
+echo unreached
+E
+"$BASH" script 2>/dev/null; "$BASH" -c "$(< script)" 2>/dev/null; echo "$?"
+## STDOUT:
+1
+1
+1
+same 1
+[]
+exit 1
+1
+1
+1
+same 1
+[]
+exit 1
+1
+## END
+
+#### operators of a list without elements do not look at what they are given
+set -u; declare -a a; e=(); set --
+echo "${a[@]:0:${#a[@]}}" "${a[@]/x/$nope}" "${a[@]#$nope}" "${e[@]:$nope}" "${e[@]:0:-1}" "${e[@]^$nope}" ok
+echo "[${e[*]%$nope}]" "${@#${x:=1}}" "${e[@]:y=1}" "${x-unset} ${y-unset}"
+echo "${@:z=1}" $z
+(echo "${@:$nope}"; echo unreached) 2>/dev/null; echo $?
+## STDOUT:
+ok
+[] unset unset
+1
+1
+## END
+
 #### a value or a subscript that cannot be evaluated for want of a value ends the shell
 for c in 'declare -i y=x' 'typeset -i y=x || echo or' 'f() { local -i y=x; echo in; }; f' 'declare "a[x]=1"' \
   'declare -i y; y=x' 'declare -i y; readonly y=x' 'a=(1); unset "a[x]"' 'a[x]=1' 'a=([x]=1)' 'declare -a a=([x]=1)' \
