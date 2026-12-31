@@ -10,6 +10,7 @@ ponsh [option ...] [script [argument ...]]
 ponsh [option ...] \-c command [name [argument ...]]
 ponsh [option ...] \-s [argument ...]
 ponsh \-\-lint script ...
+ponsh \-\-help
 ponsh \-\-version
 .EE
 .SH DESCRIPTION
@@ -70,7 +71,27 @@ dash off.
 While the startup files are read, a command that fails does not end the
 shell.
 .IP \(bu 2
-\f[B]\-\-norc\f[R]: Reads none of the startup files.
+\f[B]\-\-posix\f[R]: As \f[B]\-o posix\f[R]; ponshoptions(1) says how
+little that changes.
+.IP \(bu 2
+\f[B]\-\-verbose\f[R]: As \f[B]\-v\f[R].
+.IP \(bu 2
+\f[B]\-\-norc\f[R]: Reads none of the startup files,
+\f[B]/etc/profile\f[R] included.
+.IP \(bu 2
+\f[B]\-\-noprofile\f[R]: Does not read \f[B]/etc/profile\f[R].
+An interactive shell still reads the files of the user, and any other
+reads no startup file at all.
+.IP \(bu 2
+\f[B]\-\-rcfile\f[R] \f[I]file\f[R], \f[B]\-\-init\-file\f[R]
+\f[I]file\f[R]: Has an interactive shell read \f[I]file\f[R] in the
+place of all the files of the user.
+If it is not there, nothing is read and nothing said.
+The history file is not tidied by such a shell.
+With \f[B]\-\-norc\f[R], \f[I]file\f[R] is not read either.
+.IP \(bu 2
+\f[B]\-\-noediting\f[R]: Reads lines as on a terminal that can only
+print, whatever \f[B]TERM\f[R] is.
 .IP \(bu 2
 \f[B]\-\-lint\f[R] \f[I]script ...\f[R]: Runs nothing, but writes what
 in each \f[I]script\f[R] means another thing here than in zsh: syntax
@@ -78,12 +99,19 @@ only zsh has, and variables without quotes, whose values are split into
 words here.
 There is a line for each finding.
 .IP \(bu 2
+\f[B]\-\-help\f[R]: Writes how the shell is started and a list of the
+options.
+.IP \(bu 2
 \f[B]\-\-version\f[R]: Writes the version and the license of this build.
 .PP
 Letters can be written together, as in \f[B]\-lc\f[R] and
 \f[B]\-eo pipefail\f[R].
 The options come before \f[I]script\f[R] and before \f[I]command\f[R];
 \f[B]\-\-\f[R] or \f[B]\-\f[R] ends them.
+\f[B]\-\-lint\f[R] has to be the first argument.
+The other long options can be written with one dash too, as in
+\f[B]\-norc\f[R], but only before any letters: \f[B]\-posix\f[R] after
+\f[B]\-e\f[R] is five letters.
 .SH STARTUP FILES
 An interactive shell reads these files in this order, those that are
 there:
@@ -101,7 +129,8 @@ Where \f[B]XDG_CONFIG_HOME\f[R] is not set, \f[B]\(ti/.config\f[R] is
 used.
 .PP
 A login shell, interactive or not, reads \f[B]/etc/profile\f[R] before
-all of them, for the environment of the system.
+all of them, for the environment of the system; \f[B]\-\-noprofile\f[R]
+keeps it from that.
 While it does, \f[B]BASH\f[R], \f[B]BASH_VERSION\f[R] and
 \f[B]BASH_VERSINFO\f[R] are not set, so that the file does not go on to
 set up bash.

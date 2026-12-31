@@ -299,6 +299,155 @@ fn a_shell_that_is_no_login_shell_or_is_told_not_to_reads_no_file() {
 }
 
 #[test]
+fn the_options_choose_the_startup_files() {
+    let home = home();
+    write_startup_files(home.path(), "echo env\n");
+    let write = |name: &str, text: &str| {
+        std::fs::write(home.path().join(name), text).expect("the home can be written");
+    };
+    std::fs::create_dir(home.path().join(".config/ponsh/conf.d")).expect("a directory");
+    write(".config/ponsh/conf.d/part.ponsh", "echo part\n");
+    write(".ponshrc", "echo rc\n");
+    write("other", "echo other\n");
+    write("last", "echo last\n");
+    write("script", "echo ran\n");
+    let own = "env config part rc ran";
+    // Which files there are of the system is not known here: the tests in interactive.rs tell
+    // when those are read.
+    for (args, read) in [
+        // A shell that is interactive.
+        ("-ic", own),
+        ("--posix -ic", own),
+        ("--noprofile -ic", own),
+        ("--noprofile -lic", own),
+        ("--norc -ic", "ran"),
+        ("-norc -ic", "ran"),
+        ("--rcfile other -ic", "other ran"),
+        ("--init-file other -ic", "other ran"),
+        ("-rcfile other -ic", "other ran"),
+        ("-init-file other -ic", "other ran"),
+        ("-i --rcfile other -c", "other ran"),
+        ("--rcfile last --rcfile other -ic", "other ran"),
+        ("--rcfile other --noprofile -ic", "other ran"),
+        ("--rcfile other --norc -ic", "ran"),
+        ("--norc --rcfile other -ic", "ran"),
+        ("--norc --noprofile --rcfile other -ic", "ran"),
+        ("--rcfile missing -ic", "ran"),
+        // One that is not.
+        ("-c", "ran"),
+        ("--rcfile other -c", "ran"),
+        ("--noprofile -c", "ran"),
+        ("--noprofile -lc", "ran"),
+        ("-noprofile -login -c", "ran"),
+        ("--rcfile other --noprofile -lc", "ran"),
+        ("--rcfile other --norc -lc", "ran"),
+    ] {
+        let mut args: Vec<&str> = args.split(' ').collect();
+        args.push("echo ran");
+        let output = started_as(home.path(), "ponsh", &args);
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(text.replace('\n', " ").trim_end(), read, "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+    // A login shell may be told something by the files of the system.
+    for (args, read) in [
+        ("-lic", &format!("{own} ")[..]),
+        ("--rcfile other -lic", "other ran "),
+        ("-lc", "env ran "),
+        ("--rcfile other -lc", "env ran "),
+    ] {
+        let mut args: Vec<&str> = args.split(' ').collect();
+        args.push("echo ran");
+        let output = started_as(home.path(), "ponsh", &args);
+        let text = String::from_utf8_lossy(&output.stdout).replace('\n', " ");
+        assert!(text.ends_with(read), "{args:?}: {output:?}");
+    }
+    let output = started_as(home.path(), "ponsh", &["--rcfile", "other", "script"]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ran\n");
+}
+
+#[test]
+fn long_options_stand_for_the_short_ones_and_have_one_dash_or_two() {
+    let home = home();
+    let script = "shopt -qo posix && echo posix; shopt -qo verbose && echo verbose; \
+                  shopt -q login_shell && echo login; echo \"$*\"";
+    for (args, expected) in [
+        ("--posix -c", "posix a b"),
+        ("-posix -c", "posix a b"),
+        ("--posix +o posix -c", "a b"),
+        ("--verbose -c", "verbose a b"),
+        ("-verbose -c", "verbose a b"),
+        ("--verbose +v -c", "a b"),
+        ("--noediting -c", "a b"),
+        ("-noediting -c", "a b"),
+        ("--noprofile --norc --login -c", "login a b"),
+        // Bash refuses these after the letters.
+        ("-e --posix --norc -c", "posix a b"),
+        // After a letter these are letters again, some of which take the next argument.
+        ("--norc -e -posix pipefail -c", "a b"),
+        ("--norc -h -lint -c", "login a b"),
+    ] {
+        let mut args: Vec<&str> = args.split(' ').collect();
+        args.extend([script, "name", "a", "b"]);
+        let output = started_as(home.path(), "ponsh", &args);
+        let text = String::from_utf8_lossy(&output.stdout).replace('\n', " ");
+        assert_eq!(text.trim_end(), expected, "{args:?}: {output:?}");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+}
+
+#[test]
+fn an_option_that_is_not_known_or_not_whole_is_refused() {
+    let home = home();
+    for (args, error) in [
+        (&["--rcfile"][..], "--rcfile: option requires an argument"),
+        (&["--init-file"], "--init-file: option requires an argument"),
+        (&["-rcfile"], "--rcfile: option requires an argument"),
+        (&["--rcfile=other"], "--rcfile=other: invalid option"),
+        (&["---norc"], "---norc: invalid option"),
+        (&["--posix", "--lint"], "--lint: invalid option"),
+        (&["--version", "--nothing"], "--nothing: invalid option"),
+        (&["--restricted"], "--restricted: invalid option"),
+        (&["-r", "-c", ":"], "-r: invalid option"),
+        (&["--debugger"], "--debugger: invalid option"),
+        (&["--dump-strings"], "--dump-strings: invalid option"),
+        (&["--dump-po-strings"], "--dump-po-strings: invalid option"),
+        (&["--pretty-print"], "--pretty-print: invalid option"),
+    ] {
+        let output = started_as(home.path(), "ponsh", args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        let first = errors.lines().next().unwrap_or_default();
+        assert_eq!(first, format!("ponsh: {error}"), "{args:?}");
+    }
+}
+
+#[test]
+fn help_and_version_are_told_wherever_they_are_asked_for() {
+    let home = home();
+    for (args, start) in [
+        (&["--help"][..], "usage: ponsh "),
+        (&["-help"], "usage: ponsh "),
+        (&["--posix", "--help"], "usage: ponsh "),
+        (&["--version", "--help"], "usage: ponsh "),
+        (&["-version"], "ponsh "),
+        (&["--posix", "--version"], "ponsh "),
+        (&["-l", "--version", "script"], "ponsh "),
+        (&["--version", "-c"], "ponsh "),
+    ] {
+        let output = started_as(home.path(), "ponsh", args);
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.starts_with(start), "{args:?}: {output:?}");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+    // They are no options where a name or an argument is meant.
+    let output = started_as(home.path(), "ponsh", &["-c", "echo \"$1\"", "x", "--help"]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "--help\n");
+}
+
+#[test]
 fn a_command_that_ssh_runs_has_the_environment_of_the_user() {
     let home = home();
     write_startup_files(home.path(), "FROM=env\n");
@@ -320,6 +469,7 @@ fn a_command_that_ssh_runs_has_the_environment_of_the_user() {
     // A shell within the session has the environment already.
     assert_eq!(run(Some("1"), &["-c", script]), "from:\n");
     assert_eq!(run(None, &["--norc", "-c", script]), "from:\n");
+    assert_eq!(run(None, &["--noprofile", "-c", script]), "from:\n");
     std::fs::write(home.path().join("script"), script).expect("written");
     let path = home.path().join("script").display().to_string();
     assert_eq!(run(None, &[&path]), "from:\n");

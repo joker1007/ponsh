@@ -63,7 +63,9 @@ about 900 cases, and both shells have to pass it. What differs is the interactiv
   first, but only for the environment: the parts of it that set up bash are passed over. If
   it is not interactive it reads `env.ponsh` alone after that, and so does a shell that ssh
   starts to run a command. `shopt -q login_shell` tells a login shell from others.
-  `--norc` keeps every one of these files from being read.
+  `--norc` keeps every one of these files from being read, `--noprofile` only
+  `/etc/profile`, and `--rcfile file` has an interactive shell read that file in the place of
+  yours.
 - **History.** The file has ponsh's own format and is named by `PONSH_HISTFILE` (default
   `$XDG_DATA_HOME/ponsh/history`), not `HISTFILE`, so that a ponsh started from another shell
   never touches that shell's history. Every shell sees what the others ran, at its next

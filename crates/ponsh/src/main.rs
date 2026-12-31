@@ -14,14 +14,47 @@ mod highlight;
 mod interactive;
 mod prompt;
 
-use interactive::Startup;
+use interactive::{Editing, Startup};
 
 /// The stack of the thread that runs the shell. A shell function that calls itself uses
 /// stack for every call, and scripts go thousands of calls deep; the memory is only
 /// reserved, not used, until they do.
 const STACK_SIZE: usize = 1 << 30;
 
-const USAGE: &str = "usage: ponsh [-ilsabefhkmnptuvxBCEHPT] [-o option] [-O shopt_option] [--login] [--norc] [-c command [name [argument ...]]] [script [argument ...]]\n       ponsh --lint script ...\n       ponsh --version";
+/// How the shell is started, for `--help` and after what is wrong with the command line.
+const USAGE: &str = "\
+usage: ponsh [option ...] [script [argument ...]]
+       ponsh [option ...] -c command [name [argument ...]]
+       ponsh [option ...] -s [argument ...]
+       ponsh --lint script ...";
+
+/// What follows [`USAGE`] where something is wrong.
+const HINT: &str = "`ponsh --help' lists the options.";
+
+/// What `--help` says after that of the options.
+const OPTIONS: &str = "
+  -c                     run the command that follows the options
+  -i                     be interactive: with -c, read the startup files and
+                         have aliases and job control
+  -l, --login            be a login shell
+  -s                     read the commands from the standard input
+  -o option, +o option   turn an option of `set -o' on or off
+  -O option, +O option   turn an option of `shopt' on or off
+  -abefhkmnptuvxBCEHPT   turn options of `set' on, or with + off
+  --posix                the same as -o posix
+  --verbose              the same as -v
+  --norc                 read none of the startup files
+  --noprofile            do not read /etc/profile; a shell that is not
+                         interactive reads no startup file at all
+  --rcfile file          when interactive, read file in the place of the
+  --init-file file       startup files of the user
+  --noediting            only print on the terminal, as if TERM were dumb
+  --lint                 say what in scripts means another thing than in zsh
+  --help                 write this
+  --version              write the version and the license
+
+The long options other than --lint can have a single dash where they come
+before any letters.";
 
 /// What `--version` says of the license when code that comes from bash is linked in.
 const GPL_NOTICE: &str = "\
@@ -40,6 +73,20 @@ License MIT: <https://opensource.org/license/mit>
 This is free software; you are free to change and redistribute it.
 There is NO WARRANTY, to the extent permitted by law.";
 
+/// What the command line asks for.
+enum Request {
+    Run(Box<Invocation>),
+    /// Something to be written instead of running anything.
+    Tell(Notice),
+}
+
+/// What the shell can tell about itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Notice {
+    Help,
+    Version,
+}
+
 /// What the command line asks the shell to run.
 struct Invocation {
     /// The name of the shell or of the script, for `$0` and for messages.
@@ -47,8 +94,8 @@ struct Invocation {
     source: Vec<u8>,
     origin: Origin,
     args: Vec<Vec<u8>>,
-    /// Which of the user's startup files the shell reads.
     startup: Startup,
+    editing: Editing,
     /// Whether the shell was started as a login shell.
     login: bool,
     /// The options of `set` and `shopt`, in the order they are given.
@@ -84,6 +131,9 @@ struct Flags {
     input: bool,
     login: bool,
     startup: Startup,
+    editing: Editing,
+    /// `--help` or `--version`.
+    notice: Option<Notice>,
     options: Vec<StartOption>,
 }
 
@@ -98,17 +148,26 @@ impl Flags {
             interactive: false,
             input: false,
             login,
-            startup: Startup::File,
+            startup: Startup::default(),
+            editing: Editing::Lines,
+            notice: None,
             options: Vec::new(),
         };
+        // As in bash a long option may have a single dash, but only before the letters, some
+        // of which spell such a name: `-e -posix pipefail` is `-e -p -o pipefail -s -i -x`.
+        let mut before_letters = true;
         while let Some(arg) = args.next_if(|arg| arg.len() > 1 && matches!(arg[0], b'-' | b'+')) {
             match arg.as_slice() {
                 b"--" => return Ok(flags),
-                b"--login" => flags.login = true,
-                b"--norc" => flags.startup = Startup::Bare,
-                [b'-', b'-', ..] => return Err(invalid_option(&arg)),
+                [b'-', b'-', name @ ..] => {
+                    if !flags.take_long(name, args)? {
+                        return Err(invalid_option(&arg));
+                    }
+                }
+                [b'-', name @ ..] if before_letters && flags.take_long(name, args)? => {}
                 // Letters that are written together, as in `-lc`.
                 [sign, letters @ ..] => {
+                    before_letters = false;
                     for &letter in letters {
                         flags.take_letter(*sign, letter, args)?;
                     }
@@ -119,6 +178,39 @@ impl Flags {
         // A dash alone ends the options too.
         args.next_if(|arg| arg == b"-");
         Ok(flags)
+    }
+
+    /// Takes the long option `name`, with the next of `args` if it needs one. Returns whether
+    /// there is such an option.
+    fn take_long(
+        &mut self,
+        name: &[u8],
+        args: &mut impl Iterator<Item = Vec<u8>>,
+    ) -> Result<bool, String> {
+        match name {
+            b"login" => self.login = true,
+            b"norc" => self.startup = Startup::Bare,
+            b"noprofile" => self.startup.skip_system(),
+            b"rcfile" | b"init-file" => {
+                let file = args.next().ok_or_else(|| {
+                    let name = String::from_utf8_lossy(name);
+                    format!("--{name}: option requires an argument")
+                })?;
+                self.startup.read_instead(OsString::from_vec(file).into());
+            }
+            b"noediting" => self.editing = Editing::Plain,
+            b"posix" => self.turn_on(OptionName::Set("posix".to_owned())),
+            b"verbose" => self.turn_on(OptionName::Letter(b'v')),
+            b"help" => self.notice = Some(Notice::Help),
+            // Who asks for both gets the help, which names this one.
+            b"version" => self.notice = self.notice.or(Some(Notice::Version)),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn turn_on(&mut self, name: OptionName) {
+        self.options.push(StartOption { name, on: true });
     }
 
     /// Takes one letter after `sign`, with the next of `args` if it is followed by a name.
@@ -165,91 +257,72 @@ impl Flags {
 
 fn invalid_option(option: &[u8]) -> String {
     format!(
-        "{}: invalid option\n{USAGE}",
+        "{}: invalid option\n{USAGE}\n{HINT}",
         String::from_utf8_lossy(option)
     )
 }
 
-fn invocation(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
+fn request(mut args: impl Iterator<Item = OsString>) -> Result<Request, String> {
     let shell_name = args
         .next()
         .map_or_else(|| b"ponsh".to_vec(), OsString::into_vec);
     // The dash is how a program is told that it is a login shell.
     let login = shell_name.starts_with(b"-");
     let mut args = args.map(OsString::into_vec).peekable();
-    let Flags {
-        command,
-        interactive: asked,
-        input,
-        login,
-        startup,
-        options,
-    } = Flags::take(&mut args, login)?;
+    let flags = Flags::take(&mut args, login)?;
+    if let Some(notice) = flags.notice {
+        return Ok(Request::Tell(notice));
+    }
     let at_terminal =
         ponsh_sys::is_terminal(ponsh_sys::STDIN) && ponsh_sys::is_terminal(ponsh_sys::STDERR);
-    if command {
+    let (name, source, origin) = if flags.command {
         let source = args.next().ok_or("-c: option requires an argument")?;
-        return Ok(Invocation {
-            name: args.next().unwrap_or(shell_name),
-            source,
-            origin: if asked {
-                Origin::InteractiveCommandString
-            } else {
-                Origin::CommandString
-            },
-            args: args.collect(),
-            startup,
-            login,
-            options,
-        });
-    }
-    match args.peek().map(Vec::as_slice).filter(|_| !input) {
-        // Without a terminal there is nobody to prompt: the commands are read as a script.
-        None if at_terminal => Ok(Invocation {
-            name: shell_name,
-            source: Vec::new(),
-            origin: Origin::Terminal,
-            args: args.collect(),
-            startup,
-            login,
-            options,
-        }),
-        Some(option) if asked => Err(format!(
-            "{}: -i takes no script\n{USAGE}",
-            String::from_utf8_lossy(option)
-        )),
-        Some(_) => {
-            let script = args.next().unwrap_or_default();
-            let path = OsString::from_vec(script.clone());
-            let source = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-            Ok(Invocation {
-                name: script,
-                source,
-                origin: Origin::Script,
-                args: args.collect(),
-                startup,
-                login,
-                options,
-            })
+        let origin = if flags.interactive {
+            Origin::InteractiveCommandString
+        } else {
+            Origin::CommandString
+        };
+        (args.next().unwrap_or(shell_name), source, origin)
+    } else {
+        match args.next_if(|_| !flags.input) {
+            // Without a terminal there is nobody to prompt: the commands are read as a script.
+            None if at_terminal => (shell_name, Vec::new(), Origin::Terminal),
+            None => (shell_name, read_input()?, Origin::Input),
+            Some(script) if flags.interactive => {
+                return Err(format!(
+                    "{}: -i takes no script\n{USAGE}\n{HINT}",
+                    String::from_utf8_lossy(&script)
+                ));
+            }
+            Some(script) => {
+                let path = OsString::from_vec(script.clone());
+                let source =
+                    fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                (script, source, Origin::Script)
+            }
         }
-        None => {
-            use std::io::Read as _;
+    };
+    Ok(Request::Run(Box::new(Invocation {
+        name,
+        source,
+        origin,
+        args: args.collect(),
+        startup: flags.startup,
+        editing: flags.editing,
+        login: flags.login,
+        options: flags.options,
+    })))
+}
 
-            let mut source = Vec::new();
-            io::stdin()
-                .read_to_end(&mut source)
-                .map_err(|error| format!("standard input: {error}"))?;
-            Ok(Invocation {
-                name: shell_name,
-                source,
-                origin: Origin::Input,
-                args: args.collect(),
-                startup,
-                login,
-                options,
-            })
-        }
-    }
+/// All of the standard input.
+fn read_input() -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let mut source = Vec::new();
+    io::stdin()
+        .read_to_end(&mut source)
+        .map_err(|error| format!("standard input: {error}"))?;
+    Ok(source)
 }
 
 fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
@@ -279,16 +352,16 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
             if interactive {
                 shell.leave_interactive();
             }
-            eprintln!("ponsh: {error}\n{USAGE}");
+            eprintln!("ponsh: {error}\n{USAGE}\n{HINT}");
             return 2;
         }
     }
     if invocation.origin == Origin::Terminal {
-        let status = interactive::run(&mut shell, invocation.startup);
+        let status = interactive::run(&mut shell, &invocation.startup, invocation.editing);
         return u8::try_from(status).unwrap_or(1);
     }
     if invocation.origin == Origin::InteractiveCommandString {
-        let status = interactive::run_command(&mut shell, invocation.startup, &invocation.source);
+        let status = interactive::run_command(&mut shell, &invocation.startup, &invocation.source);
         return u8::try_from(status).unwrap_or(1);
     }
     // A login shell that nobody types to still sets up the environment of its session, and
@@ -296,10 +369,7 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
     // that do can tell the shell to exit.
     let sets_up = invocation.login
         || invocation.origin == Origin::CommandString && interactive::is_run_by_ssh(&shell);
-    if sets_up
-        && invocation.startup == Startup::File
-        && interactive::run_environment_files(&mut shell).is_break()
-    {
+    if sets_up && interactive::run_environment_files(&mut shell, &invocation.startup).is_break() {
         return u8::try_from(shell.finish()).unwrap_or(1);
     }
     if invocation.origin == Origin::CommandString {
@@ -341,24 +411,29 @@ fn lint(scripts: impl Iterator<Item = OsString>) -> ExitCode {
         }
     }
     if !checked {
-        eprintln!("ponsh: --lint: a script is required\n{USAGE}");
+        eprintln!("ponsh: --lint: a script is required\n{USAGE}\n{HINT}");
         return ExitCode::from(2);
     }
     ExitCode::from(status)
 }
 
-/// `ponsh --version`: writes the version and the license of this build. The status is 1 if
-/// they cannot be written.
-fn version() -> ExitCode {
+/// Writes `notice` for `--help` or `--version`. The status is 1 if it cannot be written.
+fn tell(notice: Notice) -> ExitCode {
     use std::io::Write as _;
 
-    let notice = if ponsh_interp::HAS_BASH_FORMAT {
-        GPL_NOTICE
-    } else {
-        MIT_NOTICE
+    let mut out = io::stdout();
+    let written = match notice {
+        Notice::Help => writeln!(out, "{USAGE}\n{OPTIONS}"),
+        Notice::Version => {
+            let license = if ponsh_interp::HAS_BASH_FORMAT {
+                GPL_NOTICE
+            } else {
+                MIT_NOTICE
+            };
+            writeln!(out, "ponsh {}\n{license}", env!("CARGO_PKG_VERSION"))
+        }
     };
-    let version = env!("CARGO_PKG_VERSION");
-    match writeln!(io::stdout(), "ponsh {version}\n{notice}") {
+    match written {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
@@ -366,13 +441,12 @@ fn version() -> ExitCode {
 
 fn main() -> ExitCode {
     let mut args = env::args_os();
-    match args.nth(1) {
-        Some(first) if first == "--lint" => return lint(args),
-        Some(first) if first == "--version" => return version(),
-        _ => {}
+    if args.nth(1).is_some_and(|first| first == "--lint") {
+        return lint(args);
     }
-    let invocation = match invocation(env::args_os()) {
-        Ok(invocation) => invocation,
+    let invocation = match request(env::args_os()) {
+        Ok(Request::Run(invocation)) => *invocation,
+        Ok(Request::Tell(notice)) => return tell(notice),
         Err(message) => {
             eprintln!("ponsh: {message}");
             return ExitCode::from(2);
