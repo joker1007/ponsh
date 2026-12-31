@@ -16,7 +16,7 @@ use crate::computed::Computed;
 use crate::escape::{self, Dialect};
 use crate::fields::{Field, Fields};
 use crate::interactive::Marks;
-use crate::shell::{Chunk, Exec, Flow, Shell};
+use crate::shell::{Chunk, Commands, Exec, Flow, Shell};
 use crate::util::{Bytes, c_string, char_len, chars, int_bytes, is_name, lossy};
 use crate::vars::{Value, Var};
 
@@ -530,7 +530,8 @@ impl Shell {
             }
             WordPartKind::Param(param) => self.param_into(cx, param, out)?,
             WordPartKind::CommandSubst(list) => {
-                let output = self.command_subst(cx.chunk, list)?;
+                let commands = Commands::written(list, part.span);
+                let output = self.command_subst(cx.chunk, commands)?;
                 Self::emit(cx, &output, out);
             }
             WordPartKind::Backquote => {
@@ -542,7 +543,8 @@ impl Shell {
                 Self::emit(cx, &int_bytes(value), out);
             }
             WordPartKind::ProcessSubst(direction, list) => {
-                let path = self.process_subst(cx.chunk, *direction, list)?;
+                let commands = Commands::written(list, part.span);
+                let path = self.process_subst(cx.chunk, *direction, commands)?;
                 out.quoted(&path);
             }
             WordPartKind::BadSubstitution => {
@@ -564,10 +566,7 @@ impl Shell {
                 text.push(byte);
             }
         }
-        let Some((chunk, script)) = self.parse(&text) else {
-            return Ok(Bytes::new());
-        };
-        self.command_subst(&chunk, &script.items)
+        self.capture(&text)
     }
 
     fn string_field(

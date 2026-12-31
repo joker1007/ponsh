@@ -179,8 +179,23 @@ Numbers are integers of 64 bits, also written as \f[B]0x1f\f[R],
 The operators are those of C, with \f[B]**\f[R] for powers.
 Names of variables need no dollar sign.
 .SH ALIASES, HISTORY AND COMMENTS
-In an interactive shell, a command that is an alias is replaced by its
-text, and \f[B]!!\f[R], \f[B]!n\f[R], \f[B]!text\f[R] and
+In an interactive shell, and in a script with
+\f[B]shopt \-s expand_aliases\f[R], the name of a command that is an
+alias is replaced by the text of the alias.
+This happens when the line is read, not when it runs.
+So an alias can be used from the line after the one that defines it, and
+a function keeps what its aliases stood for when it was defined.
+The commands in \f[B]$(...)\f[R], \f[B]<(...)\f[R] and \f[B]>(...)\f[R]
+are read again when they run, with the aliases of that time.
+Where \f[B]name\f[R] is an alias, \f[B]name() { ...; }\f[R] is an error,
+because the name is replaced there too; write
+\f[B]function name { ...; }\f[R] instead.
+The text can be any part of a command, such as \f[B]{\f[R] or
+\f[B]cat >\f[R].
+If it ends in a blank, the word behind it is looked up too.
+A name with a quote or a backslash in it is no alias.
+.PP
+In an interactive shell, \f[B]!!\f[R], \f[B]!n\f[R], \f[B]!text\f[R] and
 \f[B]\(haold\(hanew\f[R] stand for earlier commands.
 \f[B]#\f[R] at the start of a word begins a comment.
 .SH COMING FROM ZSH

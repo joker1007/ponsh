@@ -137,7 +137,7 @@ impl Context for Typing<'_> {
         if backslashes % 2 == 1 {
             return false;
         }
-        !ponsh_syntax::parse(text).is_err_and(|error| error.is_incomplete())
+        self.shell.is_complete(text)
     }
 
     fn expand(&self, text: &str) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {

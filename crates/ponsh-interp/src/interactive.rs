@@ -240,6 +240,13 @@ impl Shell {
         flow
     }
 
+    /// Whether `text` is a whole command, with what its aliases stand for. If not, the next line
+    /// that is typed belongs to it too.
+    #[must_use]
+    pub fn is_complete(&self, text: &str) -> bool {
+        self.is_whole(text.as_bytes())
+    }
+
     /// Sets the exit status of the last command, as for a line that was abandoned.
     pub fn set_status(&mut self, status: i32) {
         self.status = status;
@@ -339,8 +346,8 @@ impl Shell {
         if !decoded.iter().any(|byte| b"$`\\".contains(byte)) {
             return decoded;
         }
-        // The text is expanded as if it stood between double quotes.
-        let mut source = b": \"".to_vec();
+        // The text is expanded as if it stood between double quotes. A quoted name is no alias.
+        let mut source = b"\\: \"".to_vec();
         let mut bytes = decoded.iter();
         while let Some(&byte) = bytes.next() {
             match byte {

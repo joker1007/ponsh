@@ -128,9 +128,17 @@ are those of C, with `**` for powers. Names of variables need no dollar sign.
 
 # ALIASES, HISTORY AND COMMENTS
 
-In an interactive shell, a command that is an alias is replaced by its text, and `!!`,
-`!n`, `!text` and `^old^new` stand for earlier commands. `#` at the start of a word
-begins a comment.
+In an interactive shell, and in a script with `shopt -s expand_aliases`, the name of a
+command that is an alias is replaced by the text of the alias. This happens when the line
+is read, not when it runs. So an alias can be used from the line after the one that defines
+it, and a function keeps what its aliases stood for when it was defined. The commands in
+`$(...)`, `<(...)` and `>(...)` are read again when they run, with the aliases of that time.
+Where `name` is an alias, `name() { ...; }` is an error, because the name is replaced there
+too; write `function name { ...; }` instead. The text can be any part of a command, such as `{` or `cat >`. If it ends in a blank, the
+word behind it is looked up too. A name with a quote or a backslash in it is no alias.
+
+In an interactive shell, `!!`, `!n`, `!text` and `^old^new` stand for earlier commands.
+`#` at the start of a word begins a comment.
 
 # COMING FROM ZSH
 

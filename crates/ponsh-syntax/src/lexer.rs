@@ -14,7 +14,8 @@ use crate::ast::{
     TrimSide, Word, WordPart, WordPartKind,
 };
 use crate::error::{ParseError, ParseErrorKind};
-use crate::parser::{DECLARATION_BUILTINS, Parser, plain_text};
+use crate::parser::{DECLARATION_BUILTINS, Parser, plain_word};
+use crate::text::Text;
 
 pub(crate) type Result<T> = std::result::Result<T, ParseError>;
 
@@ -142,6 +143,18 @@ pub(crate) enum Position {
     Args,
     /// Among the patterns of a `case` clause, where nothing is an assignment.
     Pattern,
+}
+
+/// What came before the name of a command, as far as it decides whether the next word can be
+/// an alias. In bash a redirection behind an assignment ends that for the whole command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Prefixes {
+    /// Nothing, or only redirections.
+    Open,
+    /// An assignment, and no redirection since.
+    Assigned,
+    /// An assignment and then a redirection.
+    Closed,
 }
 
 /// What the text after `((` turns out to be.
@@ -281,22 +294,22 @@ fn char_len(lead: u8) -> usize {
     }
 }
 
-impl Parser<'_> {
+impl<S: Text> Parser<S> {
     pub(crate) fn cur(&self) -> Option<u8> {
         self.at(0)
     }
 
     pub(crate) fn at(&self, ahead: usize) -> Option<u8> {
         let index = self.pos + ahead;
-        (index < self.end).then(|| self.bytes[index])
+        (index < self.end).then(|| self.text.byte(index))
     }
 
     fn byte(&self, index: usize) -> Option<u8> {
-        (index < self.end).then(|| self.bytes[index])
+        (index < self.end).then(|| self.text.byte(index))
     }
 
     pub(crate) fn fail<T>(&self, span: Span, kind: ParseErrorKind) -> Result<T> {
-        let at_end = span.start as usize >= self.bytes.len();
+        let at_end = span.start as usize >= self.text.len();
         Err(ParseError { span, kind, at_end })
     }
 
@@ -350,13 +363,13 @@ impl Parser<'_> {
     }
 
     /// Skips blanks, line continuations and a comment.
-    fn skip_blanks(&mut self) {
+    pub(crate) fn skip_blanks(&mut self) {
         loop {
             match self.cur() {
                 Some(b' ' | b'\t') => self.pos += 1,
                 Some(b'\\') if self.at(1) == Some(b'\n') => self.pos += 2,
                 Some(b'#') => {
-                    let rest = &self.bytes[self.pos..self.end];
+                    let rest = self.text.slice(self.pos..self.end);
                     self.pos += memchr(b'\n', rest).unwrap_or(rest.len());
                 }
                 _ => break,
@@ -365,57 +378,58 @@ impl Parser<'_> {
     }
 
     pub(crate) fn lex_token(&mut self) -> Result<Token> {
-        let token = self.lex_untracked()?;
+        let token = S::lex(self)?;
         self.track_position(&token);
         Ok(token)
     }
 
     /// Updates what the lexer knows about where the next word stands in its command.
+    ///
+    /// Only the grammar knows where a reserved word is one: see [`Parser::start_command`].
     fn track_position(&mut self, token: &Token) {
         match &token.kind {
+            // The elements of an array and the bracket behind them are a part of the word.
+            _ if self.array => {}
             _ if self.position == Position::Pattern => {
                 if matches!(token.kind, TokenKind::Op(Op::RParen)) {
                     self.position = Position::CommandStart;
+                    self.prefixes = Prefixes::Open;
                 }
             }
             TokenKind::Word(word, prefix) => {
                 if mem::take(&mut self.redirect_target) {
                     return;
                 }
-                let text = plain_text(word, self.bytes);
-                if matches!(
-                    text,
-                    "then"
-                        | "do"
-                        | "else"
-                        | "elif"
-                        | "{"
-                        | "!"
-                        | "time"
-                        | "if"
-                        | "while"
-                        | "until"
-                        | "coproc"
-                ) {
-                    self.position = Position::CommandStart;
-                } else if self.position == Position::CommandStart && prefix.is_none() {
-                    self.position = if DECLARATION_BUILTINS.contains(&text) {
+                if self.position != Position::CommandStart {
+                    return;
+                }
+                if prefix.is_none() {
+                    let declares = DECLARATION_BUILTINS.contains(&plain_word(word, &self.text));
+                    self.position = if declares {
                         Position::Declaration
                     } else {
                         Position::Args
                     };
+                } else if self.prefixes == Prefixes::Open {
+                    self.prefixes = Prefixes::Assigned;
                 }
             }
-            TokenKind::Op(op) if op.is_redirect() => self.redirect_target = true,
+            TokenKind::Op(op) if op.is_redirect() => {
+                self.redirect_target = true;
+                if self.prefixes == Prefixes::Assigned {
+                    self.prefixes = Prefixes::Closed;
+                }
+            }
             TokenKind::Op(_) | TokenKind::Newline => {
                 self.position = Position::CommandStart;
+                self.prefixes = Prefixes::Open;
                 self.redirect_target = false;
             }
             TokenKind::IoNumber(_) | TokenKind::IoVar(_) | TokenKind::Eof => {}
         }
     }
 
-    fn lex_untracked(&mut self) -> Result<Token> {
+    pub(crate) fn lex_untracked(&mut self) -> Result<Token> {
         self.skip_blanks();
         let start = self.pos;
         let token = |parser: &Self, kind| {
@@ -448,15 +462,19 @@ impl Parser<'_> {
         }
         if !self.cond {
             if byte.is_ascii_digit() {
-                let digits = self.bytes[start..self.end]
+                let digits = self
+                    .text
+                    .slice(start..self.end)
                     .iter()
                     .take_while(|byte| byte.is_ascii_digit())
                     .count();
                 // Digits are text.
-                let number = std::str::from_utf8(&self.bytes[start..start + digits])
+                let number = std::str::from_utf8(self.text.slice(start..start + digits))
                     .unwrap_or_default()
                     .parse();
-                if let (Some(b'<' | b'>'), Ok(number)) = (self.byte(start + digits), number) {
+                if let (Some(b'<' | b'>'), Ok(number)) = (self.byte(start + digits), number)
+                    && !S::separates(self, start + digits)?
+                {
                     self.pos += digits;
                     return token(self, TokenKind::IoNumber(number));
                 }
@@ -464,7 +482,9 @@ impl Parser<'_> {
                 let mut name = self.name_len(start + 1);
                 // An element of an array can hold the descriptor as well.
                 if name > 0 && self.byte(start + 1 + name) == Some(b'[') {
-                    let subscript = self.bytes[start + 2 + name..self.end]
+                    let subscript = self
+                        .text
+                        .slice(start + 2 + name..self.end)
                         .iter()
                         .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
                         .count();
@@ -475,6 +495,7 @@ impl Parser<'_> {
                 if name > 0
                     && self.byte(start + 1 + name) == Some(b'}')
                     && matches!(self.byte(start + 2 + name), Some(b'<' | b'>'))
+                    && !S::separates(self, start + 2 + name)?
                 {
                     self.pos += name + 2;
                     return token(
@@ -556,7 +577,9 @@ impl Parser<'_> {
     fn name_len(&self, index: usize) -> usize {
         match self.byte(index) {
             Some(byte) if is_name_start(byte) => {
-                1 + self.bytes[index + 1..self.end]
+                1 + self
+                    .text
+                    .slice(index + 1..self.end)
                     .iter()
                     .take_while(|byte| is_name_char(**byte))
                     .count()
@@ -569,7 +592,9 @@ impl Parser<'_> {
     /// parameter. Returns 0 when there is none.
     fn param_len(&self, index: usize) -> usize {
         match self.byte(index) {
-            Some(byte) if byte.is_ascii_digit() => self.bytes[index..self.end]
+            Some(byte) if byte.is_ascii_digit() => self
+                .text
+                .slice(index..self.end)
                 .iter()
                 .take_while(|byte| byte.is_ascii_digit())
                 .count(),
@@ -881,6 +906,7 @@ impl Parser<'_> {
                     if (self.extglob || self.cond)
                         && matches!(byte, b'?' | b'*' | b'+' | b'@' | b'!')
                         && self.at(1) == Some(b'(')
+                        && !S::separates(self, start + 1)?
                     {
                         depth = 1;
                         self.pos += 2;
@@ -968,7 +994,7 @@ impl Parser<'_> {
             let kind = match byte {
                 // More input always completes this: the next character is quoted, or a line
                 // break joins the next line. Printing it back would need that line break.
-                b'\\' if mode == Mode::Normal && self.pos + 1 == self.bytes.len() => {
+                b'\\' if mode == Mode::Normal && self.pos + 1 == self.text.len() => {
                     return self.unterminated(start, "backslash escape");
                 }
                 b'\\' if in_double && self.at(1) == Some(b'\'') => {
@@ -989,7 +1015,7 @@ impl Parser<'_> {
                     Backslash::Literal => None,
                 },
                 b'\'' if quotes => {
-                    let Some(close) = memchr(b'\'', &self.bytes[start + 1..self.end]) else {
+                    let Some(close) = memchr(b'\'', self.text.slice(start + 1..self.end)) else {
                         return self.unterminated(start, "single quote");
                     };
                     self.pos = start + close + 2;
@@ -1001,6 +1027,12 @@ impl Parser<'_> {
                 }
                 b'\'' if in_double => {
                     single = !single;
+                    None
+                }
+                b'$' if mode == Mode::Normal
+                    && self.at(1) == Some(b'(')
+                    && S::separates(self, start + 1)? =>
+                {
                     None
                 }
                 b'$' => {
@@ -1027,9 +1059,9 @@ impl Parser<'_> {
                 b'`' => {
                     let mut index = start + 1;
                     loop {
-                        match memchr2(b'`', b'\\', &self.bytes[index.min(self.end)..self.end]) {
+                        match memchr2(b'`', b'\\', self.text.slice(index.min(self.end)..self.end)) {
                             None => return self.unterminated(start, "backquote"),
-                            Some(found) if self.bytes[index + found] == b'`' => {
+                            Some(found) if self.text.byte(index + found) == b'`' => {
                                 self.pos = index + found + 1;
                                 break;
                             }
@@ -1131,9 +1163,9 @@ impl Parser<'_> {
             Some(b'\'') if quotes => {
                 let mut index = start + 2;
                 loop {
-                    match memchr2(b'\'', b'\\', &self.bytes[index.min(self.end)..self.end]) {
+                    match memchr2(b'\'', b'\\', self.text.slice(index.min(self.end)..self.end)) {
                         None => return self.unterminated(start, "single quote"),
-                        Some(found) if self.bytes[index + found] == b'\'' => {
+                        Some(found) if self.text.byte(index + found) == b'\'' => {
                             self.pos = index + found + 1;
                             break;
                         }
@@ -1347,8 +1379,11 @@ impl Parser<'_> {
         let pending = mem::take(&mut self.pending);
         let position = (
             mem::replace(&mut self.position, Position::CommandStart),
+            mem::replace(&mut self.prefixes, Prefixes::Open),
             mem::take(&mut self.redirect_target),
         );
+        // Aliases are replaced when the commands run, with those that there are then.
+        let replacing = self.text.suspend();
         let result = self.nested(|parser| {
             let list = parser.parse_list()?;
             let token = parser.next()?;
@@ -1360,7 +1395,8 @@ impl Parser<'_> {
             }
         });
         (self.cond, self.regex, self.array, self.in_heredoc) = flags;
-        (self.position, self.redirect_target) = position;
+        (self.position, self.prefixes, self.redirect_target) = position;
+        self.text.resume(replacing);
         self.pending = pending;
         result
     }
@@ -1557,9 +1593,9 @@ impl Parser<'_> {
                         ParseErrorKind::Unterminated("here-document"),
                     );
                 }
-                let rest = &self.bytes[line_start..self.end];
+                let rest = self.text.slice(line_start..self.end);
                 let line_end = line_start + memchr(b'\n', rest).unwrap_or(rest.len());
-                let line = &self.bytes[line_start..line_end];
+                let line = self.text.slice(line_start..line_end);
                 let text = if pending.strip_tabs {
                     let tabs = line.iter().take_while(|&&byte| byte == b'\t').count();
                     &line[tabs..]
@@ -1602,7 +1638,7 @@ impl Parser<'_> {
     pub(crate) fn add_heredoc(&mut self, delimiter: Word, strip_tabs: bool) -> usize {
         let mut text = Vec::new();
         let mut quoted = false;
-        unquote(&delimiter.parts, self.bytes, &mut text, &mut quoted);
+        unquote(&delimiter.parts, &self.text, &mut text, &mut quoted);
         let index = self.heredocs.len();
         self.heredocs.push(HereDoc {
             delimiter,
@@ -1621,9 +1657,9 @@ impl Parser<'_> {
 
 /// Removes the quoting of a here-document delimiter. Expansions in it are not performed, so
 /// they contribute their source text.
-fn unquote(parts: &[WordPart], source: &[u8], text: &mut Vec<u8>, quoted: &mut bool) {
+fn unquote<T: Text>(parts: &[WordPart], source: &T, text: &mut Vec<u8>, quoted: &mut bool) {
     for part in parts {
-        let raw = part.span.bytes(source);
+        let raw = source.slice(part.span.range());
         match &part.kind {
             WordPartKind::Escaped => {
                 *quoted = true;

@@ -1,6 +1,7 @@
 //! The grammar: lists, pipelines and commands.
 
 use crate::Span;
+use crate::alias::{Aliases, Expanded, Lines};
 use crate::ast::{
     AndOr, AndOrList, Arg, ArithForCommand, ArrayElement, AssignValue, Assignment, CaseArm,
     CaseCommand, CaseTerminator, Command, CommandKind, CondExpr, Coproc, ForCommand, FunctionDef,
@@ -9,9 +10,10 @@ use crate::ast::{
 };
 use crate::error::{ParseError, ParseErrorKind};
 use crate::lexer::{
-    ArithEnd, ArithScan, AssignPrefix, Mode, Op, PendingHereDoc, Position, Result, Token,
+    ArithEnd, ArithScan, AssignPrefix, Mode, Op, PendingHereDoc, Position, Prefixes, Result, Token,
     TokenKind, stack_position,
 };
+use crate::text::Text;
 use std::collections::BTreeSet;
 
 /// The builtins whose arguments may be assignments, array literals included.
@@ -59,12 +61,31 @@ pub fn parse_with<S>(source: &S, options: ParseOptions) -> std::result::Result<S
 where
     S: AsRef<[u8]> + ?Sized,
 {
-    let mut parser = Parser::new(source.as_ref(), options)?;
-    let items = parser.parse_list()?;
-    if parser.peek()? != Peek::Eof {
-        return parser.unexpected("a command");
-    }
-    parser.finish(items)
+    let source = source.as_ref();
+    check_length(source.len())?;
+    let mut parser = Parser::new(source, options);
+    Ok(parser.script(Extent::Whole)?.0)
+}
+
+/// Parses `source` like [`parse_with`], and puts the values of `aliases` in the place of their
+/// names while it reads.
+///
+/// As in bash the word that starts a command can be an alias, and the one after the value of
+/// an alias that ends in a blank. A name is no alias within its own value.
+///
+/// # Errors
+///
+/// Returns an error if what the source stands for is not a valid script. Its span is one of
+/// `source`.
+pub fn parse_expanding<S>(
+    source: &S,
+    options: ParseOptions,
+    aliases: Aliases<'_>,
+) -> std::result::Result<Expanded, ParseError>
+where
+    S: AsRef<[u8]> + ?Sized,
+{
+    Lines::new(source, 0).read_whole(options, aliases)
 }
 
 /// Parses the first line of commands at or after `start`, and nothing beyond it.
@@ -100,16 +121,10 @@ where
         "offset {start} is beyond the {} bytes of the source",
         source.len()
     );
-    let mut parser = Parser::new(source, options)?;
+    check_length(source.len())?;
+    let mut parser = Parser::new(source, options);
     parser.pos = start;
-    let items = parser.list(Extent::Line)?;
-    let next = match parser.peeked.as_ref() {
-        // The line break that ended the line has been consumed, with any here-documents.
-        None => parser.pos,
-        Some(token) if matches!(token.kind, TokenKind::Eof) => source.len(),
-        Some(_) => return parser.unexpected("a command"),
-    };
-    parser.finish(items).map(|script| (script, next))
+    parser.script(Extent::Line)
 }
 
 /// The state of one parse. The lexer's methods are in [`crate::lexer`].
@@ -117,9 +132,9 @@ where
     clippy::struct_excessive_bools,
     reason = "independent lexer contexts that can be active at the same time"
 )]
-pub(crate) struct Parser<'s> {
+pub(crate) struct Parser<T> {
     /// The source. It need not be text.
-    pub(crate) bytes: &'s [u8],
+    pub(crate) text: T,
     /// The offset of the next byte to lex.
     pub(crate) pos: usize,
     /// Where the input ends; lowered while a here-document body or a subscript is lexed.
@@ -143,6 +158,7 @@ pub(crate) struct Parser<'s> {
     pub(crate) last_end: usize,
     /// Where the next word stands in its command.
     pub(crate) position: Position,
+    pub(crate) prefixes: Prefixes,
     /// The next word is the target of a redirection.
     pub(crate) redirect_target: bool,
     /// Where a word looked like an assignment to an array element and was not one.
@@ -153,7 +169,7 @@ pub(crate) struct Parser<'s> {
 
 /// How far a list of commands reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Extent {
+pub(crate) enum Extent {
     /// To the first token that cannot start a command.
     Whole,
     /// No further than the line break after the first command.
@@ -173,6 +189,17 @@ enum Peek<'s> {
     Eof,
 }
 
+impl Peek<'_> {
+    /// Whether a redirection starts there.
+    fn is_redirect(self) -> bool {
+        match self {
+            Peek::Io => true,
+            Peek::Op(op) => op.is_redirect(),
+            _ => false,
+        }
+    }
+}
+
 /// The text of a word made of plain characters only, and the empty string for any other.
 ///
 /// Only such a word can be a reserved word: quoting any part of `if` makes it a command name.
@@ -181,12 +208,24 @@ enum Peek<'s> {
 /// empty too.
 #[must_use]
 pub fn plain_text<'s>(word: &Word, source: &'s [u8]) -> &'s str {
+    plain_span(word).map_or("", |span| {
+        std::str::from_utf8(span.bytes(source)).unwrap_or_default()
+    })
+}
+
+/// The place of the one part of a word that is made of plain characters only.
+fn plain_span(word: &Word) -> Option<Span> {
     match word.parts.as_slice() {
-        [part] if part.kind == WordPartKind::Literal => {
-            std::str::from_utf8(part.span.bytes(source)).unwrap_or_default()
-        }
-        _ => "",
+        [part] if part.kind == WordPartKind::Literal => Some(part.span),
+        _ => None,
     }
+}
+
+/// Does what [`plain_text`] does with the text of a parse.
+pub(crate) fn plain_word<'t, T: Text>(word: &Word, text: &'t T) -> &'t str {
+    plain_span(word).map_or("", |span| {
+        std::str::from_utf8(text.slice(span.range())).unwrap_or_default()
+    })
 }
 
 pub(crate) fn is_name(text: &[u8]) -> bool {
@@ -219,20 +258,25 @@ fn is_binary_test(text: &str) -> bool {
     )
 }
 
-impl<'s> Parser<'s> {
-    /// Starts a parse, unless `source` is too long for a [`Span`] to address.
-    fn new(source: &'s [u8], options: ParseOptions) -> Result<Self> {
-        if u32::try_from(source.len()).is_err() {
-            return Err(ParseError {
-                span: Span::default(),
-                kind: ParseErrorKind::SourceTooLarge,
-                at_end: false,
-            });
-        }
-        Ok(Parser {
-            bytes: source,
+/// Fails if a text of `length` bytes is too long for a [`Span`] to address.
+pub(crate) fn check_length(length: usize) -> Result<()> {
+    match u32::try_from(length) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(ParseError {
+            span: Span::default(),
+            kind: ParseErrorKind::SourceTooLarge,
+            at_end: false,
+        }),
+    }
+}
+
+impl<S: Text> Parser<S> {
+    /// Starts a parse of `text`, which is not too long for a [`Span`] to address.
+    pub(crate) fn new(text: S, options: ParseOptions) -> Self {
+        Parser {
             pos: 0,
-            end: source.len(),
+            end: text.len(),
+            text,
             depth: 0,
             peeked: None,
             cond: false,
@@ -244,10 +288,11 @@ impl<'s> Parser<'s> {
             heredocs: Vec::new(),
             last_end: 0,
             position: Position::CommandStart,
+            prefixes: Prefixes::Open,
             redirect_target: false,
             failed_subscripts: BTreeSet::new(),
             stack_base: stack_position(),
-        })
+        }
     }
 
     pub(crate) fn next(&mut self) -> Result<Token> {
@@ -259,20 +304,19 @@ impl<'s> Parser<'s> {
         Ok(token)
     }
 
-    fn peek(&mut self) -> Result<Peek<'s>> {
+    fn peek(&mut self) -> Result<Peek<'_>> {
         let token = match self.peeked.take() {
             Some(token) => token,
             None => self.lex_token()?,
         };
-        let peek = match &token.kind {
-            TokenKind::Word(word, _) => Peek::Word(plain_text(word, self.bytes)),
+        let token = self.peeked.insert(token);
+        Ok(match &token.kind {
+            TokenKind::Word(word, _) => Peek::Word(plain_word(word, &self.text)),
             TokenKind::Op(op) => Peek::Op(*op),
             TokenKind::IoNumber(_) | TokenKind::IoVar(_) => Peek::Io,
             TokenKind::Newline => Peek::Newline,
             TokenKind::Eof => Peek::Eof,
-        };
-        self.peeked = Some(token);
-        Ok(peek)
+        })
     }
 
     /// Where the next token starts.
@@ -323,16 +367,37 @@ impl<'s> Parser<'s> {
         Ok(())
     }
 
-    /// Ends a parse that has consumed all the input it was meant to.
-    fn finish(self, items: List) -> std::result::Result<Script, ParseError> {
+    /// Parses as far as `extent` says. Returns the script and the offset where it ends.
+    pub(crate) fn script(&mut self, extent: Extent) -> Result<(Script, usize)> {
+        let items = self.list(extent)?;
+        let end = match self.peeked.as_ref() {
+            // The line break that ended the line has been consumed, with any here-documents.
+            None => self.pos,
+            Some(token) if matches!(token.kind, TokenKind::Eof) => self.text.len(),
+            Some(_) => return self.unexpected("a command"),
+        };
         if let Some(pending) = self.pending.first() {
             let start = self.heredocs[pending.index].delimiter.span.start as usize;
             return self.unterminated(start, "here-document");
         }
-        Ok(Script {
-            items,
-            heredocs: self.heredocs,
-        })
+        let heredocs = std::mem::take(&mut self.heredocs);
+        Ok((Script { items, heredocs }, end))
+    }
+
+    /// Notes that a command starts behind the reserved word or the name just consumed.
+    ///
+    /// The lexer cannot tell: the same word is an argument elsewhere.
+    fn start_command(&mut self) {
+        debug_assert!(self.peeked.is_none(), "the next word has been lexed");
+        self.position = Position::CommandStart;
+        self.prefixes = Prefixes::Open;
+    }
+
+    /// Consumes a reserved word that a command follows.
+    fn keyword(&mut self) -> Result<()> {
+        self.next()?;
+        self.start_command();
+        Ok(())
     }
 
     /// Parses commands up to a token that cannot start one, which is left unconsumed.
@@ -418,19 +483,19 @@ impl<'s> Parser<'s> {
         loop {
             match self.peek()? {
                 Peek::Word("time") => {
-                    self.next()?;
+                    self.keyword()?;
                     timed = Some(TimeFormat::Default);
                     if self.peek()? == Peek::Word("-p") {
-                        self.next()?;
+                        self.keyword()?;
                         timed = Some(TimeFormat::Posix);
                     }
                     if self.peek()? == Peek::Word("--") {
-                        self.next()?;
+                        self.keyword()?;
                         timed = Some(TimeFormat::Posix);
                     }
                 }
                 Peek::Word("!") => {
-                    self.next()?;
+                    self.keyword()?;
                     negated = !negated;
                     marked = true;
                 }
@@ -487,9 +552,11 @@ impl<'s> Parser<'s> {
         let (kind, mut redirects) = match self.peek()? {
             Peek::Op(Op::LParen) => (self.paren_command()?, Vec::new()),
             Peek::Word("{") => {
-                self.next()?;
+                self.text.open_brace();
+                self.keyword()?;
                 let list = self.body()?;
                 self.expect_keyword("}", "`}`")?;
+                self.text.close_brace();
                 (CommandKind::BraceGroup(list), Vec::new())
             }
             Peek::Word("if") => (self.if_command()?, Vec::new()),
@@ -505,6 +572,7 @@ impl<'s> Parser<'s> {
             Peek::Word("function") => {
                 self.next()?;
                 let (name, _) = self.expect_word("a function name")?;
+                self.start_command();
                 if self.peek()? == Peek::Op(Op::LParen) {
                     self.next()?;
                     self.expect_op(Op::RParen, "`)`")?;
@@ -523,8 +591,15 @@ impl<'s> Parser<'s> {
             kind,
             CommandKind::Simple(_) | CommandKind::Function(_) | CommandKind::Coproc(_)
         );
-        while takes_redirects && self.at_redirect()? {
-            redirects.push(self.redirect()?);
+        if takes_redirects {
+            // Only what an alias stands for can be right in the place of a word here.
+            if S::REPLACES {
+                self.start_command();
+            }
+            while self.at_redirect()? {
+                redirects.push(self.redirect()?);
+                self.position = Position::Args;
+            }
         }
         Ok(Command {
             span: Span::new(start, self.last_end),
@@ -534,17 +609,12 @@ impl<'s> Parser<'s> {
     }
 
     fn at_redirect(&mut self) -> Result<bool> {
-        Ok(match self.peek()? {
-            Peek::Io => true,
-            Peek::Op(op) => op.is_redirect(),
-            _ => false,
-        })
+        Ok(self.peek()?.is_redirect())
     }
 
     /// Parses `( list )` or `(( expression ))`.
     fn paren_command(&mut self) -> Result<CommandKind> {
         let open = self.next()?.span.start as usize;
-        let mut seen = None;
         if self.cur() == Some(b'(') {
             match self.arith_scan(self.pos + 1) {
                 ArithScan::Arith(close) => {
@@ -555,10 +625,21 @@ impl<'s> Parser<'s> {
                     self.last_end = self.pos;
                     return Ok(CommandKind::Arith(expression));
                 }
-                ArithScan::Command(at) => seen = Some(at),
+                ArithScan::Command(seen) => {
+                    self.text.mark(seen);
+                    let kind = self.subshell(open)?;
+                    let seen = self.text.unmark(seen);
+                    self.check_scan(open, seen)?;
+                    return Ok(kind);
+                }
                 ArithScan::Open => return self.unterminated(open, "arithmetic command"),
             }
         }
+        self.subshell(open)
+    }
+
+    /// Parses the rest of a subshell that was opened at `open`. Nothing is peeked behind it.
+    fn subshell(&mut self, open: usize) -> Result<CommandKind> {
         let list = self.body()?;
         match self.peek()? {
             Peek::Op(Op::RParen) => {
@@ -567,28 +648,25 @@ impl<'s> Parser<'s> {
             Peek::Eof => return self.unterminated(open, "subshell"),
             _ => return self.unexpected("`)`"),
         }
-        if let Some(seen) = seen {
-            // Nothing is peeked after the parenthesis, so the lexer stands right behind it.
-            self.check_scan(open, seen)?;
-        }
         Ok(CommandKind::Subshell(list))
     }
 
     fn if_command(&mut self) -> Result<CommandKind> {
-        self.next()?;
+        self.keyword()?;
         let mut branches = Vec::new();
         let mut else_body = None;
         loop {
             let condition = self.body()?;
             self.expect_keyword("then", "`then`")?;
+            self.start_command();
             let body = self.body()?;
             branches.push(IfBranch { condition, body });
             match self.peek()? {
                 Peek::Word("elif") => {
-                    self.next()?;
+                    self.keyword()?;
                 }
                 Peek::Word("else") => {
-                    self.next()?;
+                    self.keyword()?;
                     else_body = Some(self.body()?);
                     break;
                 }
@@ -603,7 +681,7 @@ impl<'s> Parser<'s> {
     }
 
     fn loop_command(&mut self) -> Result<LoopCommand> {
-        self.next()?;
+        self.keyword()?;
         let condition = self.body()?;
         let body = self.do_group()?;
         Ok(LoopCommand { condition, body })
@@ -611,6 +689,7 @@ impl<'s> Parser<'s> {
 
     fn do_group(&mut self) -> Result<List> {
         self.expect_keyword("do", "`do`")?;
+        self.start_command();
         let body = self.body()?;
         self.expect_keyword("done", "`done`")?;
         Ok(body)
@@ -634,15 +713,18 @@ impl<'s> Parser<'s> {
         let update = self.word(Mode::Arith(ArithEnd::Section))?;
         self.expect_text("))", start)?;
         self.last_end = self.pos;
+        self.position = Position::Args;
         if self.peek()? == Peek::Op(Op::Semi) {
             self.next()?;
         }
         self.skip_newlines()?;
         // Braces can stand for do and done here.
         let body = if self.peek()? == Peek::Word("{") {
-            self.next()?;
+            self.text.open_brace();
+            self.keyword()?;
             let list = self.body()?;
             self.expect_keyword("}", "`}`")?;
+            self.text.close_brace();
             list
         } else {
             self.do_group()?
@@ -657,7 +739,11 @@ impl<'s> Parser<'s> {
 
     /// Consumes `text` in the header of a C-style `for` that was opened at `open`.
     fn expect_text(&mut self, text: &'static str, open: usize) -> Result<()> {
-        if self.bytes[self.pos..self.end].starts_with(text.as_bytes()) {
+        if self
+            .text
+            .slice(self.pos..self.end)
+            .starts_with(text.as_bytes())
+        {
             self.pos += text.len();
             Ok(())
         } else if self.pos >= self.end {
@@ -670,9 +756,11 @@ impl<'s> Parser<'s> {
     /// Parses the part of `for` and `select` after the keyword.
     fn for_clause(&mut self) -> Result<ForCommand> {
         let (name, _) = self.expect_word("a variable name")?;
-        if !is_name(name.span.bytes(self.bytes)) {
+        if !is_name(self.text.slice(name.span.range())) {
             return self.fail(name.span, ParseErrorKind::Unexpected("a variable name"));
         }
+        // In bash neither `in` nor a `do` without it can be an alias, on any line.
+        self.position = Position::Pattern;
         let mut words = None;
         if self.peek()? == Peek::Op(Op::Semi) {
             self.next()?;
@@ -681,6 +769,7 @@ impl<'s> Parser<'s> {
             self.skip_newlines()?;
             if self.peek()? == Peek::Word("in") {
                 self.next()?;
+                self.position = Position::Args;
                 let mut list = Vec::new();
                 loop {
                     match self.peek()? {
@@ -707,6 +796,7 @@ impl<'s> Parser<'s> {
     fn case_command(&mut self) -> Result<CommandKind> {
         self.next()?;
         let (subject, _) = self.expect_word("a word")?;
+        self.position = Position::Pattern;
         self.skip_newlines()?;
         self.expect_keyword("in", "`in`")?;
         let mut arms = Vec::new();
@@ -815,8 +905,9 @@ impl<'s> Parser<'s> {
             }
             Peek::Word("]]") => self.unexpected("a conditional expression"),
             Peek::Word(text) => {
+                let is_unary = is_unary_test(text);
                 let (left, _) = self.expect_word("a word")?;
-                if is_unary_test(text) && matches!(self.peek()?, Peek::Word(next) if next != "]]") {
+                if is_unary && matches!(self.peek()?, Peek::Word(next) if next != "]]") {
                     let (operand, _) = self.expect_word("a word")?;
                     return Ok(CondExpr::Unary(left.span, operand));
                 }
@@ -852,13 +943,16 @@ impl<'s> Parser<'s> {
     }
 
     fn coproc(&mut self) -> Result<CommandKind> {
-        self.next()?;
+        self.keyword()?;
         let mut name = None;
         let body = match self.peek()? {
             // A word is the coprocess's name only when a compound command follows it.
             Peek::Word(text) if is_name(text.as_bytes()) && !RESERVED_WORDS.contains(&text) => {
                 let start = self.next_start()?;
                 let first = self.expect_word("a command")?;
+                // What an alias stands for can be the compound command.
+                let position = self.position;
+                self.start_command();
                 let compound = match self.peek()? {
                     Peek::Op(Op::LParen) => true,
                     Peek::Word(word) => {
@@ -873,6 +967,9 @@ impl<'s> Parser<'s> {
                     name = Some(first.0.span);
                     self.command()?
                 } else {
+                    if matches!(self.peek()?, Peek::Word(_)) {
+                        self.position = position;
+                    }
                     let (kind, redirects) = self.simple_command(Some(first))?;
                     Command {
                         span: Span::new(start, self.last_end),
@@ -917,7 +1014,7 @@ impl<'s> Parser<'s> {
                         self.expect_op(Op::RParen, "`)`")?;
                         return Ok((self.function_body(name)?, redirects));
                     }
-                    _ if self.at_redirect()? => {
+                    peeked if peeked.is_redirect() => {
                         redirects.push(self.redirect()?);
                         continue;
                     }
@@ -935,7 +1032,7 @@ impl<'s> Parser<'s> {
                 }
                 _ => {
                     if simple.args.is_empty() {
-                        let name = word.span.bytes(self.bytes);
+                        let name = self.text.slice(word.span.range());
                         declaration = DECLARATION_BUILTINS
                             .iter()
                             .any(|builtin| builtin.as_bytes() == name);
@@ -960,7 +1057,8 @@ impl<'s> Parser<'s> {
         let is_array = value_parts.is_empty()
             && self.peeked.is_none()
             && self.pos == word_end
-            && self.cur() == Some(b'(');
+            && self.cur() == Some(b'(')
+            && !S::separates(self, word_end)?;
         let value = if is_array {
             self.pos += 1;
             self.array = true;

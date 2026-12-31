@@ -2097,6 +2097,26 @@ fn tab_asks_what_complete_has_set_up() {
 }
 
 #[test]
+fn a_line_that_an_alias_leaves_open_goes_on() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.run(
+        "PS2='more: '; alias begin='{' say='echo \"a'; echo set",
+        "set",
+    );
+    terminal.send("begin echo o\"\"ne; f() { say b\r");
+    terminal.expect("more: ");
+    terminal.send("c\"; }; }\r");
+    terminal.expect("one");
+    terminal.expect(PROMPT);
+    // The function keeps what the alias stood for.
+    terminal.run("unalias say; f | tr '\\n' _; echo", "a b_c_");
+    // The aliases are those of the line before.
+    terminal.run("alias late='echo x'; type -t late", "alias");
+    terminal.run("late y''z", "x yz");
+}
+
+#[test]
 fn a_shell_that_is_told_to_keeps_no_history() {
     let home = home();
     let mut terminal = Terminal::start(home.path());
