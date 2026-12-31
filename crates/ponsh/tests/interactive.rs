@@ -894,6 +894,21 @@ fn a_shell_someone_types_to_tidies_a_crowded_history_file() {
 }
 
 #[test]
+fn a_shell_with_another_configuration_leaves_the_history_file_alone() {
+    let home = home();
+    let (path, before) = crowded_history(home.path());
+    std::fs::write(home.path().join("other"), "FROM=other\n").expect("the home can be written");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ponsh"));
+    command.args(["--rcfile", "other"]);
+    let mut terminal = Terminal::spawn(home.path(), &[("PONSH_HISTFILE", &path)], command);
+    terminal.expect(PROMPT);
+    terminal.run("echo \"from:$FROM\"", "from:other");
+    terminal.run("history | wc -l", "3");
+    let after = std::fs::metadata(&path).expect("the file is there").len();
+    assert!(after >= before, "{after} bytes are left of {before}");
+}
+
+#[test]
 fn a_shell_that_remembers_nothing_leaves_the_history_file_alone() {
     let home = home();
     let (path, before) = crowded_history(home.path());
@@ -2393,6 +2408,22 @@ fn the_widgets_of_the_example_configuration_work() {
 /// Starts a shell at a terminal that can only print.
 fn printing_only(home: &Path) -> Terminal {
     Terminal::start_with(home, &[("TERM", "dumb")], PROMPT)
+}
+
+#[test]
+fn a_shell_without_the_line_editor_only_prints() {
+    let home = home();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ponsh"));
+    command.arg("--noediting");
+    let mut terminal = Terminal::spawn(home.path(), &[], command);
+    terminal.expect(PROMPT);
+    terminal.send("echo \"$TERM\"\r");
+    terminal.expect("echo \"$TERM\"\r\nxterm\r\n");
+    terminal.expect(PROMPT);
+    assert!(
+        !terminal.session.output().contains(&0x1b),
+        "an escape was written"
+    );
 }
 
 #[test]

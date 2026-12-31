@@ -72,6 +72,26 @@ fn assert_same(documented: &BTreeSet<String>, there: &BTreeSet<String>) {
     );
 }
 
+/// The long options that `text` names.
+fn long_options(text: &str) -> BTreeSet<String> {
+    let words = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
+    let options = words.filter(|word| word.starts_with("--") && word.len() > 2);
+    options.map(str::to_owned).collect()
+}
+
+#[test]
+fn every_long_option_of_the_shell_is_in_the_manual_and_in_its_help() {
+    let page = page("ponsh.md");
+    let documented: Vec<&str> = section(&page, "DESCRIPTION").collect();
+    let output = Command::new(env!("CARGO_BIN_EXE_ponsh"))
+        .arg("--help")
+        .output()
+        .expect("ponsh starts");
+    let help = String::from_utf8(output.stdout).expect("the output is text");
+    assert!(!long_options(&help).is_empty(), "{help:?}");
+    assert_same(&long_options(&documented.join("\n")), &long_options(&help));
+}
+
 #[test]
 fn every_builtin_is_in_the_manual() {
     let page = page("ponshbuiltins.md");

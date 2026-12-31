@@ -290,8 +290,24 @@ pub(crate) fn is_run_by_ssh(shell: &Shell) -> bool {
 /// Runs the files that set up the environment for the programs of a session, which is all
 /// that a shell that nobody types to reads: `/etc/profile` in a login shell, and
 /// `env.ponsh`. Returns whether the shell goes on.
-pub(crate) fn run_environment_files(shell: &mut Shell) -> ControlFlow<()> {
-    run_system_profile(shell, Path::new(SYSTEM_PROFILE))?;
+pub(crate) fn run_environment_files(shell: &mut Shell, startup: &Startup) -> ControlFlow<()> {
+    run_environment_files_with(Path::new(SYSTEM_PROFILE), shell, startup)
+}
+
+fn run_environment_files_with(
+    profile: &Path,
+    shell: &mut Shell,
+    startup: &Startup,
+) -> ControlFlow<()> {
+    // Who does not want the file of the system does not want such a shell to read any.
+    let Startup::Files {
+        system: System::Read,
+        ..
+    } = startup
+    else {
+        return ControlFlow::Continue(());
+    };
+    run_system_profile(shell, profile)?;
     let file = config_directory(shell).map(|directory| directory.join("env.ponsh"));
     run_files(shell, file)
 }
@@ -306,10 +322,35 @@ fn run_system_profile(shell: &mut Shell, profile: &Path) -> ControlFlow<()> {
     })
 }
 
-/// Runs the startup files that are there.
-fn run_startup_files(shell: &mut Shell) -> ControlFlow<()> {
-    run_system_profile(shell, Path::new(SYSTEM_PROFILE))?;
-    let files = startup_files(shell);
+/// `file`, in the home directory if it starts with a tilde and a slash. No other shell has
+/// expanded that if a program gave the name.
+fn at_home(shell: &Shell, file: &Path) -> PathBuf {
+    match (file.strip_prefix("~"), shell.variable("HOME")) {
+        (Ok(rest), Some(home)) => path(home).join(rest),
+        _ => file.to_owned(),
+    }
+}
+
+/// Runs the startup files of an interactive shell that are there.
+fn run_startup_files(shell: &mut Shell, startup: &Startup) -> ControlFlow<()> {
+    run_startup_files_with(Path::new(SYSTEM_PROFILE), shell, startup)
+}
+
+fn run_startup_files_with(profile: &Path, shell: &mut Shell, startup: &Startup) -> ControlFlow<()> {
+    let Startup::Files {
+        system,
+        configuration,
+    } = startup
+    else {
+        return ControlFlow::Continue(());
+    };
+    if *system == System::Read {
+        run_system_profile(shell, profile)?;
+    }
+    let files = match configuration {
+        Configuration::OfUser => startup_files(shell),
+        Configuration::File(file) => vec![at_home(shell, file)],
+    };
     run_files(shell, files)
 }
 
@@ -335,8 +376,8 @@ fn run_file(path: &Path, run: impl FnOnce(&[u8]) -> ControlFlow<()>) -> ControlF
 
 /// Reads commands from the terminal and runs them until `shell`, which is interactive, is
 /// told to exit. Returns the status it exits with.
-pub(crate) fn run(shell: &mut Shell, startup: Startup) -> i32 {
-    read_commands(shell, startup);
+pub(crate) fn run(shell: &mut Shell, startup: &Startup, editing: Editing) -> i32 {
+    read_commands(shell, startup, editing);
     finish(shell)
 }
 
@@ -350,8 +391,8 @@ fn finish(shell: &mut Shell) -> i32 {
 
 /// Runs `command`, the argument of `-c`, in `shell`, which is interactive: with the user's startup
 /// files read, but without a prompt. Returns the status the shell exits with.
-pub(crate) fn run_command(shell: &mut Shell, startup: Startup, command: &[u8]) -> i32 {
-    if startup == Startup::Bare || run_startup_files(shell).is_continue() {
+pub(crate) fn run_command(shell: &mut Shell, startup: &Startup, command: &[u8]) -> i32 {
+    if run_startup_files(shell, startup).is_continue() {
         // Nobody will be waited for: what was put off until then runs now.
         shell.run_all_deferred();
         shell.run_command_string(command);
@@ -359,23 +400,24 @@ pub(crate) fn run_command(shell: &mut Shell, startup: Startup, command: &[u8]) -
     finish(shell)
 }
 
-fn read_commands(shell: &mut Shell, startup: Startup) {
+fn read_commands(shell: &mut Shell, startup: &Startup, editing: Editing) {
     // The signal itself does nothing; it ends the wait for a key, and the line is drawn
     // again for the new size.
     let _ = ponsh_sys::catch_signal(ponsh_sys::SIGWINCH);
-    if startup == Startup::File && run_startup_files(shell).is_break() {
+    if run_startup_files(shell, startup).is_break() {
         return;
     }
     let mut editor = Editor::new(ponsh_sys::STDIN, ponsh_sys::STDERR);
     // A terminal that can only print gets a line that is only printed.
-    let mut plain = (shell.variable("TERM").as_deref() == Some(b"dumb"))
-        .then(|| Plain::new(ponsh_sys::STDIN, ponsh_sys::STDERR));
+    let only_prints =
+        editing == Editing::Plain || shell.variable("TERM").as_deref() == Some(b"dumb");
+    let mut plain = only_prints.then(|| Plain::new(ponsh_sys::STDIN, ponsh_sys::STDERR));
     let mut prompter = Prompter::default();
     let mut completer = Completer::default();
     let mut files = Files::default();
     let mut colors = Colors::default();
     // A shell that has read what its user wants kept of the history tidies the file.
-    let mut tidies = startup == Startup::File;
+    let mut tidies = startup.reads_configuration();
     loop {
         shell.report_jobs();
         if shell.before_prompt().is_break() {
@@ -460,11 +502,76 @@ fn read_commands(shell: &mut Shell, startup: Startup) {
     }
 }
 
-/// Whether an interactive shell runs the user's startup file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which startup files a shell reads. What it reads of them depends on the kind of the shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Startup {
-    File,
+    Files {
+        system: System,
+        configuration: Configuration,
+    },
+    /// None, whatever else is asked for.
     Bare,
+}
+
+/// Whether a login shell reads the file of the system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum System {
+    Read,
+    Skipped,
+}
+
+/// What an interactive shell is set up with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Configuration {
+    /// The files that the user keeps for every shell.
+    OfUser,
+    /// This one in the place of all of those.
+    File(PathBuf),
+}
+
+impl Default for Startup {
+    fn default() -> Self {
+        Startup::Files {
+            system: System::Read,
+            configuration: Configuration::OfUser,
+        }
+    }
+}
+
+impl Startup {
+    /// Leaves out the file of the system.
+    pub(crate) fn skip_system(&mut self) {
+        if let Startup::Files { system, .. } = self {
+            *system = System::Skipped;
+        }
+    }
+
+    /// Puts `file` in the place of the files of the user.
+    pub(crate) fn read_instead(&mut self, file: PathBuf) {
+        if let Startup::Files { configuration, .. } = self {
+            *configuration = Configuration::File(file);
+        }
+    }
+
+    /// Whether an interactive shell reads the files of the user.
+    fn reads_configuration(&self) -> bool {
+        matches!(
+            self,
+            Startup::Files {
+                configuration: Configuration::OfUser,
+                ..
+            }
+        )
+    }
+}
+
+/// How the lines that a person types are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Editing {
+    /// With the line editor, where the terminal can do more than print.
+    Lines,
+    /// As on a terminal that can only print.
+    Plain,
 }
 
 #[cfg(test)]
@@ -523,5 +630,84 @@ mod tests {
         assert!(run_system_profile(&mut shell, &path).is_break());
         let mut other = Shell::new(b"ponsh".to_vec(), Vec::new());
         assert!(run_system_profile(&mut other, &path).is_continue());
+    }
+
+    /// The files that a shell reads as `run` starts it, in order.
+    fn read_by(
+        startup: &Startup,
+        login: bool,
+        run: fn(&Path, &mut Shell, &Startup) -> ControlFlow<()>,
+    ) -> String {
+        let home = tempfile::tempdir().expect("a scratch directory");
+        let directory = home.path().join(".config/ponsh");
+        std::fs::create_dir_all(&directory).expect("the scratch directory can be written");
+        let profile = home.path().join("profile");
+        for (path, name) in [
+            (profile.clone(), "profile"),
+            (directory.join("env.ponsh"), "env"),
+            (directory.join("config.ponsh"), "config"),
+            (home.path().join("other"), "other"),
+        ] {
+            let text = format!("READ=\"$READ {name}\"\n");
+            std::fs::write(path, text).expect("the scratch directory can be written");
+        }
+        let mut shell = Shell::new(b"ponsh".to_vec(), Vec::new());
+        if login {
+            shell.set_login();
+        }
+        let place = format!(
+            "READ=; unset XDG_CONFIG_HOME; HOME='{0}'; cd '{0}'",
+            home.path().display()
+        );
+        shell.run(place.as_bytes());
+        // The file is named as on the command line, but the test is not in the directory.
+        let startup = match startup {
+            Startup::Files {
+                system,
+                configuration: Configuration::File(file),
+            } => Startup::Files {
+                system: *system,
+                configuration: Configuration::File(home.path().join(file)),
+            },
+            other => other.clone(),
+        };
+        assert!(run(&profile, &mut shell, &startup).is_continue());
+        let read = shell.variable("READ").expect("it was set");
+        String::from_utf8_lossy(&read).trim().to_owned()
+    }
+
+    #[test]
+    fn the_options_choose_the_files_of_the_system_and_of_the_user() {
+        let changed = |changes: &[fn(&mut Startup)]| {
+            let mut startup = Startup::default();
+            for change in changes {
+                change(&mut startup);
+            }
+            startup
+        };
+        let skip: fn(&mut Startup) = Startup::skip_system;
+        let instead: fn(&mut Startup) = |startup| startup.read_instead("other".into());
+        // What an interactive login shell, an interactive shell and another login shell read.
+        for (startup, login, plain, environment) in [
+            (
+                changed(&[]),
+                "profile env config",
+                "env config",
+                "profile env",
+            ),
+            (changed(&[skip]), "env config", "env config", ""),
+            (changed(&[instead]), "profile other", "other", "profile env"),
+            (changed(&[instead, skip]), "other", "other", ""),
+            (Startup::Bare, "", "", ""),
+        ] {
+            assert_eq!(read_by(&startup, true, run_startup_files_with), login);
+            assert_eq!(read_by(&startup, false, run_startup_files_with), plain);
+            let read = read_by(&startup, true, run_environment_files_with);
+            assert_eq!(read, environment, "{startup:?}");
+        }
+        let mut bare = Startup::Bare;
+        skip(&mut bare);
+        instead(&mut bare);
+        assert_eq!(bare, Startup::Bare);
     }
 }

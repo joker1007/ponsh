@@ -17,6 +17,7 @@ ponsh [option ...] [script [argument ...]]
 ponsh [option ...] -c command [name [argument ...]]
 ponsh [option ...] -s [argument ...]
 ponsh --lint script ...
+ponsh --help
 ponsh --version
 ```
 
@@ -57,14 +58,26 @@ The options are:
 - `-a`, `-e`, `-f`, `-n`, `-u`, `-v`, `-x` and the other letters of `set`: Turn that
   option on, and with `+` in place of the dash off. While the startup files are read, a
   command that fails does not end the shell.
-- `--norc`: Reads none of the startup files.
+- `--posix`: As `-o posix`; [ponshoptions(1)](ponshoptions.md) says how little that
+  changes.
+- `--verbose`: As `-v`.
+- `--norc`: Reads none of the startup files, `/etc/profile` included.
+- `--noprofile`: Does not read `/etc/profile`. An interactive shell still reads the files
+  of the user, and any other reads no startup file at all.
+- `--rcfile` *file*, `--init-file` *file*: Has an interactive shell read *file* in the place
+  of all the files of the user. If it is not there, nothing is read and nothing said. The
+  history file is not tidied by such a shell. With `--norc`, *file* is not read either.
+- `--noediting`: Reads lines as on a terminal that can only print, whatever `TERM` is.
 - `--lint` *script ...*: Runs nothing, but writes what in each *script* means another
   thing here than in zsh: syntax only zsh has, and variables without quotes, whose
   values are split into words here. There is a line for each finding.
+- `--help`: Writes how the shell is started and a list of the options.
 - `--version`: Writes the version and the license of this build.
 
 Letters can be written together, as in `-lc` and `-eo pipefail`. The options come before
-*script* and before *command*; `--` or `-` ends them.
+*script* and before *command*; `--` or `-` ends them. `--lint` has to be the first
+argument. The other long options can be written with one dash too, as in `-norc`, but only
+before any letters: `-posix` after `-e` is five letters.
 
 # STARTUP FILES
 
@@ -79,9 +92,10 @@ An interactive shell reads these files in this order, those that are there:
 Where `XDG_CONFIG_HOME` is not set, `~/.config` is used.
 
 A login shell, interactive or not, reads `/etc/profile` before all of them, for the
-environment of the system. While it does, `BASH`, `BASH_VERSION` and `BASH_VERSINFO` are
-not set, so that the file does not go on to set up bash. `PS1`, `HISTSIZE`, `HISTFILESIZE`
-and `HISTCONTROL` are put back afterwards; whatever else the file changes stays.
+environment of the system; `--noprofile` keeps it from that. While it does, `BASH`,
+`BASH_VERSION` and `BASH_VERSINFO` are not set, so that the file does not go on to set up
+bash. `PS1`, `HISTSIZE`, `HISTFILESIZE` and `HISTCONTROL` are put back afterwards;
+whatever else the file changes stays.
 
 A shell that is not interactive reads `env.ponsh` alone of the files above, and that only
 if it is a login shell or if ssh starts it to run a command: with `-c`, where `SSH_CLIENT`
