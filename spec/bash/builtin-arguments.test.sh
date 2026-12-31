@@ -602,3 +602,21 @@ kill -s 0 -- -- $! 2>/dev/null; kill -s TERM -- $!; echo $?; wait $! 2>/dev/null
 0
 143
 ## END
+
+#### command takes its options in one word and looks for programs with -p
+PATH=/nonexistent
+command -pv :; command -pv nosuch; echo $?
+command -vp ls > /dev/null; echo $?
+command -p env | command -p grep ^PATH
+ls() { echo function; }; command -p ls -d /
+command -p eval 'command -v env'; echo $?
+command -x ls 2> /dev/null; echo $?
+## STDOUT:
+:
+1
+0
+PATH=/nonexistent
+/
+1
+2
+## END

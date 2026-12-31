@@ -292,7 +292,8 @@ command [-p] [-v | -V] name [argument ...]
 ```
 
 Runs a command even where a function has its name. `-v` prints what the name stands for,
-and `-V` says it in words. `-p` is taken and changes nothing.
+and `-V` says it in words. With `-p`, programs are looked for in `/bin` and `/usr/bin`,
+whatever `PATH` is.
 
 ## `compgen`
 

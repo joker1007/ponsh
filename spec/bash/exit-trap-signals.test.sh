@@ -262,3 +262,14 @@ coproc ( echo $BASH_SUBSHELL ); cat <&${COPROC[0]}; wait
 ## STDOUT:
 2
 ## END
+
+#### command -p does not change where the EXIT trap looks for programs
+mkdir b; printf '#!/bin/sh\necho cleaned\n' > b/mycleanup; chmod +x b/mycleanup
+PATH=$PWD/b:/usr/bin:/bin
+{ (trap mycleanup EXIT; me=$BASHPID; { sleep 0.2; kill -TERM $me; } & command -p sleep 1); } 2> /dev/null
+trap mycleanup USR1; { sleep 0.2; kill -USR1 $$; } & command -p sleep 0.5; mycleanup
+## STDOUT:
+cleaned
+cleaned
+cleaned
+## END

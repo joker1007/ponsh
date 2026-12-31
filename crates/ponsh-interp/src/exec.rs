@@ -2289,11 +2289,15 @@ impl Shell {
         if name.contains(&b'/') {
             return Some(name.to_vec());
         }
-        self.refresh_command_paths();
-        if let Some(path) = self.command_paths.get(name) {
-            return Some(path.clone());
-        }
-        let search = self.lookup("PATH")?.into_owned();
+        let search = if self.standard_path {
+            crate::shell::STANDARD_PATH.to_vec()
+        } else {
+            self.refresh_command_paths();
+            if let Some(path) = self.command_paths.get(name) {
+                return Some(path.clone());
+            }
+            self.lookup("PATH")?.into_owned()
+        };
         for directory in search.split(|&byte| byte == b':') {
             let mut path = if directory.is_empty() {
                 b".".to_vec()
@@ -2303,7 +2307,9 @@ impl Shell {
             path.push(b'/');
             path.extend_from_slice(name);
             if crate::test::is_executable_file(&path) {
-                self.command_paths.insert(name.to_vec(), path.clone());
+                if !self.standard_path {
+                    self.command_paths.insert(name.to_vec(), path.clone());
+                }
                 return Some(path);
             }
         }

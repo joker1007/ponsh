@@ -1782,26 +1782,37 @@ fn type_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 
 fn command(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut words = &args[1..];
-    let (mut describe, mut verbose) = (false, false);
+    let (mut describe, mut verbose, mut standard) = (false, false, false);
     while let Some((first, rest)) = words.split_first() {
-        match first.as_slice() {
-            b"-v" => describe = true,
-            b"-V" => verbose = true,
-            b"-p" => {}
-            b"--" => {
-                words = rest;
-                break;
-            }
-            _ => break,
-        }
+        let Some(options @ [_, ..]) = first.strip_prefix(b"-") else {
+            break;
+        };
         words = rest;
+        if options == b"-" {
+            break;
+        }
+        for option in options {
+            match option {
+                b'v' => describe = true,
+                b'V' => verbose = true,
+                b'p' => standard = true,
+                _ => {
+                    let message = format!("-{}: invalid option", char::from(*option));
+                    return usage(shell, args, &message);
+                }
+            }
+        }
     }
     if !describe && !verbose {
         if words.is_empty() {
             return Ok(0);
         }
+        // A builtin that starts programs itself looks for them in `PATH`.
+        let standard = standard && enabled(shell, &words[0]).is_none();
         let around = std::mem::replace(&mut shell.refusals_pass, true);
+        let around_path = std::mem::replace(&mut shell.standard_path, standard);
         let ran = shell.run_argv(words);
+        shell.standard_path = around_path;
         shell.refusals_pass = around;
         ran?;
         return Ok(shell.status);
@@ -1809,7 +1820,10 @@ fn command(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut status = 1;
     let mut text = Bytes::new();
     for name in words {
-        let Some(kind) = classify(shell, name) else {
+        let around = std::mem::replace(&mut shell.standard_path, standard);
+        let kind = classify(shell, name);
+        shell.standard_path = around;
+        let Some(kind) = kind else {
             if verbose {
                 shell.report(format_args!("command: {}: not found", lossy(name)));
             }
@@ -2943,7 +2957,11 @@ impl Shell {
             self.status = builtin(self, args)?;
             return Ok(());
         }
-        let Some(path) = self.find_command(&args[0]) else {
+        let path = self.find_command(&args[0]);
+        // Only this program is looked for there, and not what a trap runs, which may be the
+        // last thing that the shell does.
+        self.standard_path = false;
+        let Some(path) = path else {
             self.report(format_args!("{}: command not found", lossy(&args[0])));
             self.status = 127;
             return Ok(());
