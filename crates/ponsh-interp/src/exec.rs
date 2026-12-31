@@ -564,6 +564,7 @@ impl Shell {
         // The jobs can still be listed and signalled, though no longer waited for.
         self.finished.clear();
         self.unreaped = 0;
+        self.unwatched.clear();
         // Traps are not inherited, except that ignored signals stay ignored, and those for
         // what commands do where an option asks for it.
         let (errtrace, functrace) = (self.options.errtrace, self.options.functrace);
@@ -2739,9 +2740,9 @@ impl Shell {
                 let result = self.run_list(chunk, list);
                 self.leave_subshell(result)
             }
-            Fork::Parent(_) => {
+            Fork::Parent(pid) => {
                 ponsh_sys::close(theirs);
-                self.unreaped += 1;
+                self.leave_unwatched(&[pid]);
                 // The low descriptors belong to the script: `cat <(echo a) 3</dev/null`.
                 let moved = ponsh_sys::dup_above(ours, FIRST_PRIVATE_FD);
                 ponsh_sys::close(ours);
@@ -2774,9 +2775,9 @@ impl Shell {
                 let _ = ponsh_sys::write_all(write, text);
                 ponsh_sys::exit(0)
             }
-            Ok(Fork::Parent(_)) => {
+            Ok(Fork::Parent(pid)) => {
                 ponsh_sys::close(write);
-                self.unreaped += 1;
+                self.leave_unwatched(&[pid]);
                 Ok(read)
             }
             Err(flow) => {

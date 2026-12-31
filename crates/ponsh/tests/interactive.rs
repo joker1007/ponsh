@@ -728,6 +728,55 @@ fn a_background_job_is_announced_and_waited_for() {
 }
 
 #[test]
+fn what_ends_while_the_prompt_waits_is_collected_at_once() {
+    for (term, started) in [
+        ("xterm", "(read -r < go; exit 3) &"),
+        ("xterm", "{ cat go & } 2> /dev/null; disown"),
+        ("xterm", ": <(cat go)"),
+        ("dumb", "(read -r < go; exit 3) &"),
+    ] {
+        let home = home();
+        let go = home.path().join("go");
+        let made = Command::new("mkfifo").arg(&go).status();
+        assert!(made.is_ok_and(|status| status.success()), "mkfifo works");
+        let mut terminal = Terminal::start_with(home.path(), &[("TERM", term)], PROMPT);
+        terminal.send(&format!("{started}\r"));
+        terminal.expect(PROMPT);
+        terminal.send("echo ty");
+        terminal.expect(" ty");
+        let shell = terminal.session.pid();
+        let children = || {
+            // Each thread has its own.
+            let threads = std::fs::read_dir(format!("/proc/{shell}/task"));
+            let of = |thread: std::fs::DirEntry| {
+                std::fs::read_to_string(thread.path().join("children")).unwrap_or_default()
+            };
+            let threads = threads.expect("the threads of the shell").flatten();
+            threads.map(of).collect::<String>()
+        };
+        assert_ne!(children(), "", "{started}: nothing was started");
+        // This waits until the child has opened it, too.
+        std::fs::write(&go, "\n").expect("the child reads");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !children().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "{term}: {started}: {}",
+                children()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // What was typed is still there, and the job is still told of.
+        terminal.send("ped\r");
+        terminal.expect("\r\ntyped\r\n");
+        if started.contains("exit 3") {
+            terminal.expect("[1]+  Exit 3");
+        }
+        terminal.expect(PROMPT);
+    }
+}
+
+#[test]
 fn suspend_stops_the_shell_until_it_is_continued() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

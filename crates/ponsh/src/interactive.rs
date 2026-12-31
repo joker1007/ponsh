@@ -223,6 +223,10 @@ impl Context for Typing<'_> {
         self.completer.complete(self.shell, before)
     }
 
+    fn collect_children(&mut self) -> bool {
+        self.shell.collect_children()
+    }
+
     fn has_idle_work(&self) -> bool {
         self.shell.has_deferred()
     }

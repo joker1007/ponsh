@@ -80,6 +80,18 @@ impl Plain {
         ponsh_sys::write_all(self.output, text.as_bytes())
     }
 
+    /// Waits until there is something to read, and collects the children that end meanwhile.
+    fn wait(&self, context: &mut dyn Context) -> io::Result<()> {
+        let mut collect = || context.collect_children();
+        loop {
+            match ponsh_sys::wait_readable_collecting(&[self.input], None, &mut collect) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// The next byte that is typed; `None` at the end of the input.
     fn byte(&self) -> io::Result<Option<u8>> {
         let mut byte = [0_u8; 1];
@@ -226,6 +238,7 @@ impl Plain {
         self.partial.clear();
         self.write(&self.prompt)?;
         loop {
+            self.wait(context)?;
             let Some(byte) = self.byte()? else {
                 return Ok(Outcome::Eof);
             };
