@@ -223,3 +223,42 @@ ex
 ex
 130
 ## END
+
+#### a signal for a subshell in the background reaches its trap
+( trap 'echo in; exit 3' TERM; sleep 2 & wait ) & sleep 0.3; kill $!; wait $!; echo $?
+( trap 'echo in; exit 4' TERM; sleep 2 & wait ) > out & sleep 0.3; kill $!; wait $!; echo $?; cat out
+## STDOUT:
+in
+3
+4
+in
+## END
+
+#### a subshell with a process of its own is one level
+(echo $BASH_SUBSHELL) & wait; (echo $BASH_SUBSHELL) | cat; ((echo $BASH_SUBSHELL); :) & wait; { echo $BASH_SUBSHELL; } | cat
+(echo $BASHPID > a; sh -c 'echo $PPID' > b; :) & wait; cmp a b && echo same; (echo $BASHPID > a; :) & wait; [ $(cat a) = $! ] && echo same
+(trap 'echo end' EXIT; false) > out & wait $!; echo $?; cat out; (:) > /nonexist/x 2>/dev/null & wait $!; echo $?
+## STDOUT:
+1
+1
+2
+1
+same
+same
+1
+end
+1
+## END
+
+#### a subshell with a process of its own that cannot redirect runs no trap
+set -E; trap 'echo ERR' ERR; { ( : ) > /nonexist/x | cat; } 2> /dev/null; { ( : ) > /nonexist/x & } 2> /dev/null; wait $!; echo $?
+## STDOUT:
+ERR
+1
+## END
+
+#### the subshell of a coprocess is two levels
+coproc ( echo $BASH_SUBSHELL ); cat <&${COPROC[0]}; wait
+## STDOUT:
+2
+## END

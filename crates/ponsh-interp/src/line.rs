@@ -228,11 +228,11 @@ impl Shell {
         let Some(source) = self.line.deferred.pop_front() else {
             return false;
         };
-        let status = self.status;
+        let outcome = self.outcome();
         self.line.running_deferred = true;
         let ended = self.run_lines(&source, Extent::Nested);
         self.line.running_deferred = false;
-        self.status = status;
+        self.restore_outcome(outcome);
         // A command that ends the shell does not end it from here.
         !matches!(ended, Err(Flow::Interrupt))
     }
@@ -258,7 +258,7 @@ impl Shell {
         let Some(functions) = self.line.hooks.get(&hook).cloned() else {
             return Ok(0);
         };
-        let status = self.status;
+        let outcome = self.outcome();
         let typed = std::mem::take(&mut self.typed_line);
         self.line.running.push(hook);
         let mut worst = Ok(0);
@@ -274,7 +274,7 @@ impl Shell {
         }
         self.line.running.retain(|running| *running != hook);
         self.typed_line = typed;
-        self.status = status;
+        self.restore_outcome(outcome);
         worst
     }
 
@@ -291,10 +291,10 @@ impl Shell {
     pub fn before_prompt(&mut self) -> ControlFlow<()> {
         let again = std::mem::take(&mut self.line.deferred_again);
         self.line.deferred.extend(again);
-        let status = self.status;
+        let outcome = self.outcome();
         for command in self.elements("PROMPT_COMMAND") {
             self.run_untyped(&command)?;
-            self.status = status;
+            self.restore_outcome(outcome.clone());
         }
         self.hooks_from_outside(Hook::Precmd, &[])?;
         ControlFlow::Continue(())
@@ -422,7 +422,7 @@ impl Shell {
         // The variable is the widget's: what it was before is what it is afterwards.
         let outside = self.lookup("KEYS").map(std::borrow::Cow::into_owned);
         self.set("KEYS", keys.to_vec());
-        let status = self.status;
+        let outcome = self.outcome();
         self.line.session = Some(Session {
             buffer: std::mem::take(buffer),
             requests: Vec::new(),
@@ -437,7 +437,7 @@ impl Shell {
             Err(Flow::Exit | Flow::Refused)
         );
         if !ended {
-            self.status = status;
+            self.restore_outcome(outcome);
         }
         match outside {
             Some(value) => self.set("KEYS", value),

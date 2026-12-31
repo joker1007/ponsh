@@ -1357,6 +1357,37 @@ fn functions_are_called_around_commands() {
 }
 
 #[test]
+fn the_last_argument_is_that_of_the_line_before() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("PROMPT_COMMAND='true asked'; f() { true hooked; }; hook add precmd f; hook add preexec f; PS1='$(true shown)'$PS1\r");
+    terminal.expect(PROMPT);
+    terminal.send("mkdir -p some/where\r");
+    terminal.expect(PROMPT);
+    terminal.run("cd $_; echo \"${PWD##*/} $_\"", "where some/where");
+    terminal.send("_tool() { true completed; COMPREPLY=(word); }; complete -F _tool tool; tool() { :; }; true one\r");
+    terminal.expect(PROMPT);
+    terminal.send("tool \t");
+    terminal.expect("word");
+    terminal.send("; true two\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo \"[$_]\"", "[two]");
+}
+
+#[test]
+fn a_copy_of_the_shell_names_no_file_in_its_errors_either() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("echo 'f() { nosuch_command; }' > lib; . ./lib\r");
+    terminal.expect(PROMPT);
+    terminal.run("(f) 2>&1 | grep -c '^[.]/lib'", "0");
+    terminal.run(
+        "x=$(f 2>&1); echo \"<${x##*: }> ${x%%/lib*}\" | grep -c '[.]$'",
+        "0",
+    );
+}
+
+#[test]
 fn a_paste_that_never_ends_is_left_with_the_interrupt_key() {
     // Three times what the editor takes for a pause, for a machine that is busy.
     let pause = Duration::from_millis(1500);

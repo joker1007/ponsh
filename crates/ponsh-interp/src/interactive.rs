@@ -355,9 +355,9 @@ impl Shell {
             }
         }
         source.push(b'"');
-        let status = self.status;
+        let outcome = self.outcome();
         let expanded = self.interruptible(|shell| shell.expand_argument(&source));
-        self.status = status;
+        self.restore_outcome(outcome);
         expanded.unwrap_or(decoded)
     }
 

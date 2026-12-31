@@ -892,7 +892,7 @@ impl Shell {
         call: &Call,
         start: usize,
     ) -> Option<Programmed> {
-        let status = self.status;
+        let outcome = self.outcome();
         let mut made = None;
         for _ in 0..MAX_RETRIES {
             let Some(spec) = spec(&self.completions) else {
@@ -911,7 +911,7 @@ impl Shell {
                 Err(_) => break,
             }
         }
-        self.status = status;
+        self.restore_outcome(outcome);
         let (replies, behavior) = made?;
         Some(Programmed {
             replies: replies

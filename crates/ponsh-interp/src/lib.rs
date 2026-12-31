@@ -25,7 +25,7 @@ mod vars;
 pub use builtins::{OptionName, StartOption, UnknownOption};
 pub use complete::{Behavior, Engine, Origin, Programmed, Source};
 pub use interactive::{CommandSearch, CommandWord};
-pub use shell::Shell;
+pub use shell::{Outcome, Shell};
 
 /// Whether the crate that lays commands out as bash does, which is under the GPL, is
 /// linked into this one. A program that has it is under the GPL too.

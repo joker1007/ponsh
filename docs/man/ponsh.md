@@ -26,6 +26,8 @@ ponsh --version
 `ponsh` is a command language interpreter. It runs scripts written for bash and for the
 POSIX shell, and has a line editor of its own for the terminal, in the manner of zsh. It
 reads commands from *script*, from the argument of `-c`, or from the standard input.
+A *script* without a slash in its name that is not in the current directory is looked for
+in `PATH`.
 
 When it is started without *script* and `-c`, and the standard input and the standard
 error are terminals, it is interactive: it shows a prompt and reads commands with the
@@ -152,6 +154,9 @@ change what the interactive shell does. They need not be exported.
 - `PROMPT_COMMAND`: A command that runs before each prompt, or an array of them.
 - `PS1`, `PS2`: The prompt, and the one for the further lines of a command. See
   [ponshline(1)](ponshline.md).
+- `PATH`: The directories in which commands are looked for. If it is not set at the start,
+  it is `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, which programs that
+  the shell starts do not get.
 - `TERM`: If it is `dumb`, the line editor only prints: no colors, and nothing is drawn
   again.
 - `TIMEFORMAT`: The format in which `time` writes its result.

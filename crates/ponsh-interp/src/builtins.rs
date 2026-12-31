@@ -646,6 +646,7 @@ impl Shell {
     ///
     /// If there is no option of the name.
     pub fn start_with(&mut self, option: &StartOption) -> Result<(), UnknownOption> {
+        let was_posix = self.is_posix();
         let found = match &option.name {
             OptionName::Letter(letter) => {
                 let known = SET_OPTIONS
@@ -662,11 +663,28 @@ impl Shell {
             OptionName::Shopt(name) => self.shopt_by_name(name),
         };
         *found.ok_or_else(|| UnknownOption(option.clone()))? = option.on;
+        if matches!(&option.name, OptionName::Set(name) if name == "posix") {
+            self.heed_posix(was_posix);
+        }
         // Nobody could take that back at a prompt.
         if self.interactive && !self.subshell {
             self.options.noexec = false;
         }
         Ok(())
+    }
+
+    /// Whether `set -o posix` is in effect.
+    pub(crate) fn is_posix(&self) -> bool {
+        self.other_options.get("posix") == Some(&true)
+    }
+
+    /// Does what follows from `set -o posix` or `set +o posix`, if the option `was` not so
+    /// before: aliases are expanded in the POSIX mode, and after it as if nobody had asked.
+    fn heed_posix(&mut self, was: bool) {
+        let is = self.is_posix();
+        if is != was {
+            self.shopts.expand_aliases = is || self.interactive;
+        }
     }
 
     /// The option of `set -o` spelled `name`.
@@ -939,10 +957,12 @@ fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 };
                 index += 1;
                 let name = lossy(name).into_owned();
+                let was_posix = shell.is_posix();
                 match shell.option_by_name(&name) {
                     Some(option) => *option = enable,
                     None => return usage(shell, args, &format!("{name}: invalid option name")),
                 }
+                shell.heed_posix(was_posix);
                 continue;
             }
             let option = StartOption {
@@ -989,6 +1009,7 @@ fn shopt(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         shopt_names().into_iter().map(str::to_owned).collect()
     };
     let listed = names.is_empty();
+    let was_posix = shell.is_posix();
     let mut status = 0;
     let mut listing = String::new();
     for name in if listed { &all } else { &names } {
@@ -1028,6 +1049,7 @@ fn shopt(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             }
         }
     }
+    shell.heed_posix(was_posix);
     if !quiet && !listing.is_empty() {
         return Ok(print(shell, listing.as_bytes()).max(status));
     }
@@ -2226,7 +2248,7 @@ fn kill(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 return usage(shell, args, "invalid signal specification");
             };
             signal = found;
-            operands = &rest[1..];
+            operands = self::operands(rest);
         } else if text == "--" {
             operands = rest;
         } else if let Some(name) = text.strip_prefix('-') {
@@ -2238,7 +2260,7 @@ fn kill(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 );
             };
             signal = found;
-            operands = rest;
+            operands = self::operands(operands);
         }
     }
     if operands.is_empty() {
