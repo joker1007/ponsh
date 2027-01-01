@@ -2592,6 +2592,28 @@ fn a_listing_that_is_late_is_not_asked_for_over_and_over() {
 }
 
 #[test]
+fn a_listing_that_fails_is_asked_for_again_for_the_next_completion() {
+    let (home, tools) = (home(), home());
+    // As carapace does while a spec that it lists is half written.
+    let failing = CARAPACE.replace(
+        "if [ \"$1\" = --list ]; then\n",
+        "if [ \"$1\" = --list ]; then\n    [ -f \"$HOME/whole\" ] || exit 1\n",
+    );
+    script(tools.path(), "carapace", &failing);
+    let path = format!("{}:/usr/bin:/bin", tools.path().display());
+    let mut terminal = Terminal::start_with(home.path(), &[("PATH", &path)], PROMPT);
+    // Not by a command, which would suggest the name from the history.
+    std::fs::write(home.path().join("bundlefile"), "").expect("a file");
+    terminal.send("mytool() { echo \"got $*\"; }\r");
+    terminal.expect(PROMPT);
+    terminal.complete("mytool bun\t", "bundlefile");
+    terminal.run("", "got bundlefile");
+    std::fs::write(home.path().join("whole"), "").expect("a file");
+    terminal.complete("mytool bui\t", "build ");
+    terminal.run("", "got build");
+}
+
+#[test]
 fn a_completion_that_does_not_end_can_be_interrupted() {
     let (home, tools) = (home(), home());
     let mut terminal = completing(home.path(), tools.path());

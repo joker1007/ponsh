@@ -262,16 +262,21 @@ impl Completer {
             if self.unlisted {
                 return false;
             }
-            let listing = match self.carapace(shell, &["--list"]) {
-                Said::Answered(listing) => listing,
-                Said::Missing => String::new(),
-                Said::Pending => return false,
-                Said::Late => {
-                    self.unlisted = true;
+            let commands = match self.carapace(shell, &["--list"]) {
+                Said::Answered(listing) => carapace::commands(&listing),
+                Said::Missing => {
+                    self.known = Some(HashMap::new());
                     return false;
                 }
+                Said::Pending => return false,
+                Said::Late => Vec::new(),
             };
-            self.known = Some(carapace::commands(&listing).into_iter().collect());
+            if commands.is_empty() {
+                // It was late, or it failed, as it does while a spec is half written.
+                self.unlisted = true;
+                return false;
+            }
+            self.known = Some(commands.into_iter().collect());
         }
         self.known
             .as_ref()
