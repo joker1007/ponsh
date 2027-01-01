@@ -111,7 +111,7 @@ pub(crate) fn invalid_name(text: &[u8]) -> ArithError {
 }
 
 /// The error for the element of `array` where only a whole variable will do.
-fn no_variable(array: &str, subscript: &[u8]) -> ArithError {
+pub(crate) fn no_variable(array: &str, subscript: &[u8]) -> ArithError {
     invalid_name(&[array.as_bytes(), b"[", subscript, b"]"].concat())
 }
 
@@ -216,16 +216,28 @@ impl Shell {
     /// Assigns to what an argument of a builtin names, as [`Shell::assign_or_report`] does.
     pub(crate) fn assign_target(&mut self, target: Target, value: Bytes) -> Exec<Assigned> {
         let Some(subscript) = target.subscript else {
+            if self.vars.is_reference(target.name)
+                && self.expands_once()
+                && let Referent::Element { array, subscript } = self.follow(target.name)
+            {
+                return self.assign_or_report(&array, Some(&subscript), value);
+            }
             return self.assign_or_report(target.name, None, value);
         };
-        // The two names are those of one option, which bash has renamed.
-        if self.shopt("assoc_expand_once") || self.shopt("array_expand_once") {
+        if self.expands_once() {
             return self.assign_or_report(target.name, Some(subscript), value);
         }
         match self.expand_subscript(subscript) {
             Ok(key) => self.assign_or_report(target.name, Some(&key), value),
             Err(error) => self.fail_for(&error),
         }
+    }
+
+    /// Whether a subscript that a builtin gets as text stands for itself: the command line has
+    /// expanded it already.
+    pub(crate) fn expands_once(&mut self) -> bool {
+        // The two names are those of one option, which bash has renamed.
+        self.shopt("assoc_expand_once") || self.shopt("array_expand_once")
     }
 
     /// Assigns through the reference `name`.
@@ -247,6 +259,10 @@ impl Shell {
             } => {
                 if subscript.is_some() {
                     return Err(no_variable(&array, &own));
+                }
+                // Found before the subscript runs any commands.
+                if let Referent::Element { array, subscript } = self.follow(&array) {
+                    return Err(no_variable(&array, &subscript));
                 }
                 let key = self.expand_subscript(&own)?;
                 if matches!(&*key, b"@" | b"*") {
@@ -278,6 +294,22 @@ impl Shell {
     fn refers_to_itself(&self, name: &str) -> bool {
         let value = self.vars.get(name).and_then(|var| var.scalar());
         value == Some(name.as_bytes())
+    }
+
+    /// Makes the last of the references that start with `name` stand for what `text` names.
+    pub(crate) fn bind_last(&mut self, name: &str, text: Bytes) -> Result<(), ArithError> {
+        let mut last = Cow::Borrowed(name);
+        for _ in 0..=MOST_REFERENCES {
+            let target = self.vars.get(&last).and_then(|var| var.scalar());
+            match target.and_then(Target::parse) {
+                Some(Target {
+                    name,
+                    subscript: None,
+                }) if self.vars.is_reference(name) => last = Cow::Owned(name.to_owned()),
+                _ => return self.bind(&last, text),
+            }
+        }
+        Err(ArithError::name(circle(name)))
     }
 
     /// Makes the reference `name` stand for what `text` names.
@@ -317,10 +349,7 @@ impl Shell {
             Referent::Variable(target) => Ok(target),
             Referent::Element { array, subscript } => Err(no_variable(&array, &subscript)),
             Referent::Unbound(reference) => {
-                self.report(format_args!(
-                    "warning: {reference}: removing nameref attribute"
-                ));
-                self.release_reference(&reference);
+                self.stop_reference(&reference);
                 Ok(reference)
             }
             Referent::Circle => {
@@ -333,7 +362,10 @@ impl Shell {
 
     /// The name of the variable that a builtin is to fill with a list, which the argument `text`
     /// names. It is no associative array.
-    pub(crate) fn indexed_target(&mut self, text: &[u8]) -> Result<String, ArithError> {
+    pub(crate) fn indexed_target<'t>(
+        &mut self,
+        text: &'t [u8],
+    ) -> Result<Cow<'t, str>, ArithError> {
         let Some(Target {
             name,
             subscript: None,
@@ -341,12 +373,18 @@ impl Shell {
         else {
             return Err(invalid_name(text));
         };
-        let target = self.list_target(name)?.into_owned();
+        let target = self.list_target(name)?;
         let value = self.vars.get(&target).and_then(|var| var.value.as_ref());
         if matches!(value, Some(Value::Assoc(_))) {
             return Err(ArithError::name(format!("{name}: not an indexed array")));
         }
         Ok(target)
+    }
+
+    /// Makes the reference `name`, which leads nowhere, a variable like any other, and says so.
+    pub(crate) fn stop_reference(&mut self, name: &str) {
+        self.report(format_args!("warning: {name}: removing nameref attribute"));
+        self.release_reference(name);
     }
 
     /// Makes the reference `name` a variable like any other, without a value.

@@ -428,3 +428,242 @@ a a 5
 b
 nosuch
 ## END
+
+#### a declaration runs the subscript only for an element that gets a value
+exec 3>&1
+k='$(echo ran >&3; echo 1)'
+declare -A h; declare "h[$k]"; declare -A "h[$k]"; declare -p h
+declare -i "x[$k]"; f() { local "x[$k]"; typeset "y[$k]"; declare -g "z[$k]"; }; f
+readonly w=1; declare "w[$k]=1" 2> /dev/null; echo $?
+readonly -A v=([1]=1); declare "v[$k]=1" 2> /dev/null; echo $?
+g() { local w; declare -g "w[$k]=1"; }; g 2> /dev/null; echo $?
+a=(1); declare -A "a[$k]=1" 2> /dev/null; echo $?
+export "x[$k]=1" 2> /dev/null; readonly "x[$k]=1" 2> /dev/null
+declare -n "r[$k]=x" 2> /dev/null; echo $?
+echo now; declare "a[$k]=2"; declare -p a
+## STDOUT:
+declare -A h
+1
+1
+1
+1
+1
+now
+ran
+declare -a a=([0]="1" [1]="2")
+## END
+
+#### a reference runs its subscript only for what is there
+exec 3>&1
+declare -n r='w[$(echo ran >&3; echo 1)]'
+unset r; echo "${#r}"; export r 2> /dev/null; declare -i 'r[0]' 2> /dev/null; echo $?
+readonly -a w=(1 2); declare r=1 2> /dev/null; echo $?
+echo now; echo "${#r}"
+f() { local -n p; declare 'p[$(echo ran >&3; echo 1)]=5' 2> /dev/null; echo $?; }; f
+declare -n p; declare 'p[$(echo ran >&3; echo 1)]=5' 2> /dev/null; echo $?; declare -p p
+( set -u; declare -n q='none[$(echo ran >&3; echo 1)]'; echo $((q)) ) 2> /dev/null; echo $?
+## STDOUT:
+0
+1
+1
+now
+ran
+1
+1
+ran
+0
+declare -a p=([1]="5")
+1
+## END
+
+#### only read and mapfile convert the elements of a list
+declare -u BASH_REMATCH; [[ abc =~ b ]]; echo "${BASH_REMATCH[0]}"
+declare -au u; compgen -V u -W 'ab c'; declare -p u
+declare -ai i; compgen -V i -W '1+1 2'; declare -p i
+read -a i <<< '1+1 2'; declare -p i; mapfile -t u <<< ab; declare -p u
+## STDOUT:
+b
+declare -au u=([0]="ab" [1]="c")
+declare -ai i=([0]="1+1" [1]="2")
+declare -ai i=([0]="2" [1]="2")
+declare -au u=([0]="AB")
+## END
+
+#### an error in an integer array keeps the elements before it
+( declare -ai a=(7 8); trap 'declare -p a' EXIT; read -a a <<< '1 1/0 3'; echo not reached ) 2> /dev/null
+( declare -ai a=(7 8); trap 'declare -p a' EXIT; mapfile a <<< $'2\n1/0\n3'; echo not reached ) 2> /dev/null; echo $?
+## STDOUT:
+declare -ai a=([0]="1")
+declare -ai a=([0]="2")
+1
+## END
+
+#### a string is the first element of the array that it becomes
+v=1; v[-1]=5; declare -p v; v=1; read 'v[-1]' <<< 6; declare -p v; declare x; x[-1]=7; declare -p x
+declare y; declare 'y[-1]=1' 2> /dev/null; echo $?
+( set -e; v=1; (exit 3) & wait -n -p 'v[-1]' || echo "rc $?"; echo "${#v[@]}" )
+( set -e; v=1; (exit 3) & wait -n -p 'v[-2]' || echo not reached; echo not reached ) 2> /dev/null; echo $?
+## STDOUT:
+declare -a v=([0]="5")
+declare -a v=([0]="6")
+declare -a x=([0]="7")
+1
+rc 3
+1
+1
+## END
+
+#### an element cannot become a reference
+v=1; declare -n 'v[0]=w' 2> /dev/null; echo $?; declare -p v
+declare -n 'u[0]=w' 2> /dev/null; echo $?; declare -p u 2> /dev/null || echo none
+f() { local -n 'v[0]=w' 2> /dev/null; echo $?; declare -p v; }; f
+declare -n r=v; declare -n 'r[0]=w' 2> /dev/null; echo $?; declare -p r
+## STDOUT:
+1
+declare -- v="1"
+1
+none
+1
+declare -- v="1"
+1
+declare -n r="v"
+## END
+
+#### a function declares what its own reference stands for
+f() { local -n r=$1; declare r=5; echo "$? ${v-unset}"; declare -p r; }; v=1; f v; echo $v
+f() { local -n r=$1; local r=abc; echo "$? ${v-unset}"; }; f v; echo $v
+f() { local -n r=$1; local r; echo "$? ${v-unset}"; }; f v; echo $v
+f() { local -n r=$1; declare -i r=2+3; declare -p v; declare r+=4; declare -p v; }; f v; echo $v
+f() { local -n r=$1; declare -a r=(1 2); declare -p v; declare 'r[1]=x'; declare -p v; }; f v; echo $v
+f() { local -n r=$1; declare +n r; declare -p r; local -n r=w; declare -p r; }; f v
+f() { local -n r=$1; g; }; g() { declare r=5; echo "$r $v"; }; f v
+f() { local -n r='a[1]'; declare r=5; echo $?; declare -p r; }; a=(1 2); f; declare -p a
+f() { local -n r; declare r=5 2> /dev/null; echo $?; declare r=v; echo "$r"; }; f
+readonly w=1; f() { local -n r=w; declare r=5 2> /dev/null; echo "$? $w"; }; f
+## STDOUT:
+0 5
+declare -n r="v"
+1
+0 abc
+1
+0 unset
+1
+declare -i v="5"
+declare -i v="9"
+1
+declare -a v=([0]="1" [1]="2")
+declare -a v=([0]="1" [1]="x")
+1
+declare -- r="v"
+declare -n r="w"
+5 1
+0
+declare -n r="a[1]"
+declare -a a=([0]="1" [1]="2")
+1
+1
+1 1
+## END
+
+#### with assoc_expand_once the subscript of a reference stands for itself
+shopt -s assoc_expand_once; k=x; declare -n r='h[$k]'
+keys() { [[ -v h[x] ]] && echo "x: ${h[x]}"; echo "${#h[@]}"; }
+declare -A h; read r <<< 2; keys; printf -v r 3; keys; declare r=4; keys
+r=5; keys; export r=6 2> /dev/null; keys; set -- -a; getopts a r; keys
+unset r; keys
+## STDOUT:
+1
+1
+1
+x: 5
+2
+x: 6
+2
+x: a
+2
+x: a
+1
+## END
+
+#### wait -n -p makes a reference to no variable a variable
+is_pid() { [[ $1 == [1-9]*([0-9]) ]] && echo pid; }
+declare -n r; (exit 3) & wait -n -p r; echo $?; is_pid "$r"; echo "${!r-none}"
+declare -n s=none; (exit 3) & wait -n -p s; echo $?; is_pid "$s"; echo "${none-unset}"
+declare -n t=v; v=1; (exit 3) & wait -n -p t; echo $?; is_pid "$v"; declare -p t
+## STDOUT:
+3
+pid
+none
+3
+pid
+unset
+3
+pid
+declare -n t="v"
+## END
+
+#### unset leaves a reference that has no element
+declare -n r; unset 'r[1]'; echo $?; declare -p r; unset 'r[@]'; declare -p r
+declare -n q='a[1]'; a=(1 2); unset 'q[1]'; echo $?; declare -p a; unset q; declare -p a q
+## STDOUT:
+0
+declare -n r
+declare -n r
+0
+declare -a a=([0]="1" [1]="2")
+declare -a a=([0]="1")
+declare -n q="a[1]"
+## END
+
+#### export -n makes no variable
+declare -n r=nope; export -n r; echo $?; declare -p nope 2> /dev/null || echo none
+export -n nope; echo $?; declare -p nope 2> /dev/null || echo none
+export -n nope=1; declare -p nope
+## STDOUT:
+0
+none
+0
+none
+declare -- nope="1"
+## END
+
+#### a loop changes the last of several references
+x=1 y=2 z=3; declare -n a=b b=x; for a in y z; do echo $a $b; done; declare -p a b x
+declare -n b=x; for a in b; do echo not reached; done 2> /dev/null; echo $?; declare -p a b
+## STDOUT:
+2 2
+3 3
+declare -n a="b"
+declare -n b="z"
+declare -- x="1"
+1
+declare -n a="b"
+declare -n b="x"
+## END
+
+#### an array does not become one of the other kind
+a=(1 2); declare -A a 2> /dev/null; echo $?; declare -p a
+declare -A h=([x]=1); declare -a h 2> /dev/null; echo $?; echo "${h[x]}"; readonly -a h; echo $?; echo "${h[x]}"
+f() { local -A a=([x]=1); echo "${a[x]}"; local -a a=(1) 2> /dev/null; echo $?; }; f
+( declare -A a=([x]=1); echo not reached ) 2> /dev/null; echo $?
+## STDOUT:
+1
+declare -a a=([0]="1" [1]="2")
+1
+1
+0
+1
+1
+1
+1
+## END
+
+#### an expression has its value although the reference leads nowhere
+declare -n r=s s=r; echo $((r=5)) 2> /dev/null; ((r=5)) 2> /dev/null; echo $?
+declare -n q; echo $((q=5)) 2> /dev/null; declare -p q
+## STDOUT:
+5
+0
+5
+declare -n q
+## END

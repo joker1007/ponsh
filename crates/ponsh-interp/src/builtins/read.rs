@@ -848,7 +848,7 @@ fn read_line(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 return Ok(1);
             }
         };
-        if !shell.set_array(&array, split(line, usize::MAX))? {
+        if !shell.fill_array(&array, split(line, usize::MAX))? {
             return Ok(1);
         }
     } else if names.is_empty() {
@@ -996,7 +996,7 @@ fn read_lines(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         _ => line.to_vec(),
     };
     if origin.is_none() || shell.vars.get(&name).is_none() {
-        shell.set_array(&name, [])?;
+        shell.replace_array(&name, [])?;
     } else {
         // It has a value from now on, also if there is no line to read.
         shell.vars.entry(&name).bare = false;
@@ -1014,7 +1014,7 @@ fn read_lines(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         };
         let lines = input.split_inclusive(|&byte| byte == delimiter).skip(skip);
         if origin.is_none() {
-            shell.set_array(&name, lines.map(trimmed))?;
+            shell.fill_array(&name, lines.map(trimmed))?;
             return Ok(status);
         }
         for (read, line) in lines.enumerate() {

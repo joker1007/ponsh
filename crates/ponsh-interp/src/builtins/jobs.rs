@@ -320,11 +320,19 @@ fn wait_next(shell: &mut Shell, variable: Option<Target>, among: &[usize]) -> Ex
         name,
         subscript: None,
     }) = variable
-        && let Referent::Variable(name) = shell.follow(name)
-        && let Err(error) = shell.unset(&name, None)
     {
-        shell.report(format_args!("wait: {error}"));
-        return Ok(1);
+        let emptied = match shell.follow(name) {
+            Referent::Variable(target) if shell.vars.get(&target).is_some() => Some(target),
+            // As in bash, a reference to no variable is itself the one that gets the value.
+            Referent::Variable(_) | Referent::Unbound(_) | Referent::Circle => Some(name.into()),
+            Referent::Element { .. } => None,
+        };
+        if let Some(name) = emptied
+            && let Err(error) = shell.unset(&name, None)
+        {
+            shell.report(format_args!("wait: {error}"));
+            return Ok(1);
+        }
     }
     loop {
         let done = shell

@@ -251,7 +251,7 @@ pub(super) fn compgen(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 return Ok(1);
             }
         };
-        if !shell.set_array(&array, reply.words)? {
+        if !shell.replace_array(&array, reply.words)? {
             return Ok(1);
         }
         return Ok(status);

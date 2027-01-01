@@ -979,7 +979,16 @@ impl Shell {
         {
             return self.variable_into(cx, name, out);
         }
-        let value = self.param_value(cx, param, name)?;
+        let counts_nothing = matches!(param.op, Some(ParamOp::Length))
+            && param.subscript.is_none()
+            && self.vars.is_reference(name)
+            && !self.has_value(name);
+        let value = if counts_nothing {
+            // As in bash, the subscript of the reference is not looked at, which may run commands.
+            Val::Scalar(None)
+        } else {
+            self.param_value(cx, param, name)?
+        };
         if self.options.nounset && self.lacks_value(cx, param, name, &value) {
             let error = ArithError::unset(&shown_parameter(cx, param, name));
             // As in bash, this one costs the line and not the shell.

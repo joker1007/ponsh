@@ -1420,7 +1420,7 @@ impl Shell {
                     };
                     // A reference goes from one variable to the next.
                     let assigned = if shell.vars.is_reference(variable) {
-                        match shell.bind(variable, value) {
+                        match shell.bind_last(variable, value) {
                             Ok(()) => Assigned::Done,
                             Err(error) => shell.report_unassigned(&error)?,
                         }

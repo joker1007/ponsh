@@ -66,6 +66,11 @@ impl Computed {
         matches!(self, Computed::CommandText | Computed::Directories)
     }
 
+    /// Whether an assignment to one of its elements has an effect.
+    pub(crate) fn takes_elements(self) -> bool {
+        self == Computed::Directories
+    }
+
     /// Whether `unset` takes it away.
     fn can_be_unset(self) -> bool {
         !matches!(self, Computed::ArgumentCount | Computed::Arguments)

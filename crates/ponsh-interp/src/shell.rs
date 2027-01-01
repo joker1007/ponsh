@@ -669,6 +669,7 @@ impl Shell {
     /// Creates a shell named `name` with the positional parameters `args`. Its variables
     /// start as the environment of the process.
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "one line for each field")]
     pub fn new(name: Vec<u8>, args: Vec<Vec<u8>>) -> Self {
         let (vars, functions) = Self::read_environment();
         let pid = ponsh_sys::pid();
@@ -1272,10 +1273,24 @@ impl Shell {
 
     /// Turns the text of a subscript into the key it names in `name`.
     fn key(&mut self, name: &str, subscript: &[u8]) -> Result<Key, ArithError> {
-        let (associative, top) = match self.vars.get(name).and_then(|var| var.value.as_ref()) {
-            Some(Value::Assoc(_)) => (true, None),
-            Some(Value::Indexed(elements)) => (false, elements.keys().next_back().copied()),
-            _ => (false, None),
+        self.key_in(name, subscript, None)
+    }
+
+    /// Does what [`Shell::key`] does. The last index of a string is `top`.
+    fn key_in(
+        &mut self,
+        name: &str,
+        subscript: &[u8],
+        top: Option<i64>,
+    ) -> Result<Key, ArithError> {
+        let (associative, top) = match self.vars.get(name) {
+            Some(var) => match &var.value {
+                Some(Value::Assoc(_)) => (true, None),
+                Some(Value::Indexed(elements)) => (false, elements.keys().next_back().copied()),
+                // One that is only declared is taken for an empty string.
+                Some(Value::Scalar(_)) | None => (false, top),
+            },
+            None => (false, None),
         };
         if associative {
             return Ok(Key::Text(subscript.to_vec()));
@@ -1399,7 +1414,8 @@ impl Shell {
             }
         }
         let key = match subscript {
-            Some(subscript) => Some(self.key(name, subscript)?),
+            // The variable becomes an array, and what it has now is the first element.
+            Some(subscript) => Some(self.key_in(name, subscript, Some(0))?),
             None => None,
         };
         if matches!(&key, Some(Key::Text(key)) if key.is_empty()) {
@@ -1538,27 +1554,35 @@ impl Shell {
             Ok(target) => target,
             Err(error) => return Ok(self.report_unassigned(&error)?.is_done()),
         };
-        let name = &*name;
-        let converts = |var: &Var| var.integer || var.lower || var.upper;
-        if self
-            .vars
-            .get(name)
-            .is_some_and(|var| converts(var) && !var.readonly)
-        {
-            let converted: Result<Vec<Bytes>, ArithError> = values
-                .into_iter()
-                .map(|value| self.convert(name, value))
-                .collect();
-            return match converted {
-                Ok(values) => self.replace_array(name, values),
-                Err(error) => self.fail_for(&error),
-            };
-        }
-        self.replace_array(name, values)
+        self.replace_array(&name, values)
     }
 
-    /// Does what [`Shell::set_array`] does, for the values as they are.
-    fn replace_array(&mut self, name: &str, values: impl IntoIterator<Item = Bytes>) -> Exec<bool> {
+    /// Does what [`Shell::replace_array`] does, with what the attributes of `name` make of the
+    /// values. An error in one of them abandons the command line, and those before it stay.
+    pub(crate) fn fill_array(
+        &mut self,
+        name: &str,
+        values: impl IntoIterator<Item = Bytes>,
+    ) -> Exec<bool> {
+        let converts = |var: &Var| var.integer || var.lower || var.upper;
+        if !self.vars.get(name).is_some_and(converts) {
+            return self.replace_array(name, values);
+        }
+        if !self.replace_array(name, [])? {
+            return Ok(false);
+        }
+        for (index, value) in (0..).zip(values) {
+            self.assign(name, Some(&int_bytes(index)), value, false)?;
+        }
+        Ok(true)
+    }
+
+    /// Does what [`Shell::set_array`] does, for a variable that is no reference.
+    pub(crate) fn replace_array(
+        &mut self,
+        name: &str,
+        values: impl IntoIterator<Item = Bytes>,
+    ) -> Exec<bool> {
         if self.computed(name).is_some_and(Computed::is_array) {
             return Ok(true);
         }
@@ -1656,6 +1680,14 @@ impl Shell {
 
 impl arith::Env for Shell {
     fn get(&mut self, name: &str, subscript: Option<&[u8]>) -> Result<Option<Vec<u8>>, ArithError> {
+        if self.options.nounset
+            && subscript.is_none()
+            && self.vars.is_reference(name)
+            && !self.has_value(name)
+        {
+            // Found before the subscript of the reference runs any commands.
+            return Err(ArithError::unset(name));
+        }
         let value = self.scalar_value(name, subscript)?;
         // An element that is not set is zero, as long as the array has a value.
         if value.is_none() && self.options.nounset && !self.has_value(name) {
@@ -1665,6 +1697,13 @@ impl arith::Env for Shell {
     }
 
     fn set(&mut self, name: &str, subscript: Option<&[u8]>, value: i64) -> Result<(), ArithError> {
-        self.try_assign(name, subscript, int_bytes(value), false)
+        match self.try_assign(name, subscript, int_bytes(value), false) {
+            // As in bash, the expression has its value all the same.
+            Err(error) if error.is_name() => {
+                self.report(format_args!("{error}"));
+                Ok(())
+            }
+            result => result,
+        }
     }
 }
