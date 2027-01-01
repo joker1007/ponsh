@@ -628,3 +628,9 @@ b[1&2]+ () {
 function c[1] () {
   :
 }
+=====
+${a////b} ${a///} ${a/#//b} ${a/%/b} ${a///${b////c}/d}
+--- tree
+(simple (w (param "a" (replace // (w "/") (w "b")))) (w (param "a" (replace // (w "/")))) (w (param "a" (replace /# (w) (w "/b")))) (w (param "a" (replace /% (w) (w "b")))) (w (param "a" (replace // (w "/" (param "b" (replace // (w "/") (w "c")))) (w "d")))))
+--- printed
+${a////b} ${a///} ${a/#//b} ${a/%/b} ${a///${b////c}/d}

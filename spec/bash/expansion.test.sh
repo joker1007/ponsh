@@ -541,3 +541,141 @@ out
 a\
 y
 ## END
+
+#### a slash behind // is the start of the pattern
+x=a//b p=/ q='a b'
+echo "${x////_}" ${x////_} "${x///_}" "${x/////_}" "${x///b/_}" "${x////b/_}"
+echo "${x///}" "${x////}" "${x///$p}" "${x//$p/_}" "${x/$p/_}" "${q///_}"
+echo "${x//\//_}" "${x/\//_}" "${x//"/"/_}" "${x/"/"/_}" "${x//}" "${x/}"
+echo "${x/#//_}" "${x/%//_}" "${x/a//_}" "${x//a//_}" "${x////&&}"
+echo "${x//\
+//_}"
+a=(/a/ b//b c); echo "${a[@]////_}" "${a[*]////}" "${a[@]/#//_}"
+declare -A h=([k]=//v); echo "${h[k]////_}"
+set -- /usr/lib b; echo "${@////.}" "${1////-}"
+f() { echo "${x////_}" "${x/#//_}"; }; eval "$(declare -f f)"; f
+cat <<E
+${x////_}
+E
+## STDOUT:
+a__b a__b a//b a/_/_b a/_ ab/_b/_b
+ab ab ab a__b a_/b a b
+a__b a_/b a__b a_/b a//b a//b
+/_a//b a//b/_ /_//b /_//b a////b
+a__b
+_a_ b__b c a bb c /_/a/ /_b//b /_c
+__v
+.usr.lib b -usr-lib
+a__b /_a//b
+a__b
+## END
+
+#### a tilde at the start of a pattern or a replacement
+HOME=/h z='~/a' y=/h/a u='a~b~'
+echo "${z/#~/$HOME}" ${z/#~/$HOME} "${y/#~/X}" ${y/#~/X} "${z/#~}" "${u/%~/X}" "${z/#~\//X}"
+echo "${z/~/X}" "${z//~/X}" "${y/~/X}" ${y//~/X} "${y/"~"/X}" "${z/#"~"/X}" "${z/#\~/X}"
+echo "${y#~}" ${y##~/} "${z#~}" "${z#\~}" "${u%~}" "${u%"~"}"
+echo "${y/a/~}" ${y/a/~/b} "${y/#$HOME/~}" "${y/#$HOME/\~}" "${y/a/x~}"
+echo "${y/#${n:-~}/X}" "${z/#${n:-~}/X}" "${z/#"${n:-~}"/X}" "${z/#~$n/X}"
+v=${z/#~/X} w=${y/#~/X}; echo "$v" "$w"
+a=(/h/b '~/c'); echo "${a[@]/#~/X}" ${a[@]#~}
+[[ ${y/#~/X} == "$y" ]]; echo $?
+HOME=; echo ${z/#~/X}
+## STDOUT:
+/h/a /h/a /h/a /h/a /a a~bX Xa
+~/a ~/a X/a X/a /h/a X/a X/a
+/a a ~/a /a a~b~ a~b
+/h//h /h//h/b /h/a ~/a /h/x~
+X/a ~/a X/a X/a
+X/a /h/a
+/h/b X/c /b ~/c
+0
+X/a
+## END
+
+#### a tilde prefix ends at a colon
+HOME=/h PWD=/p y=/h/a w=/h:b
+echo "${w#~:}" "${w/~:b/X}" "${w/#~:/X}" "${y/a/~:b}" "${y/a/~+:b}" ${y/a/b:~}
+case $w in ~:b) echo prefix;; esac
+case a:/h in a:~) echo no;; a:"~") echo no;; *) echo behind a colon;; esac
+[[ $w == ~:b ]]; echo $?
+echo ~:b ~:~ ~/c:~ a:~ '~':b ~"":b ${n:-~:b} "${n:-~:b}"
+echo ~:"b" ~:b\c ~:b/"c" ~:/\c "${y/a/~:"b"}"; [[ /h:b == ~:"b" ]]; echo $?
+v=~:~; echo "$v"; v=~:"b"; echo "$v"
+## STDOUT:
+b X /h:b /h//h:b /h//p:b /h/b:~
+prefix
+behind a colon
+0
+/h:b /h:~ /h/c:~ a:~ ~:b ~:b /h:b ~:b
+~:b ~:bc /h:b/c /h:/c /h/~:b
+1
+/h:/h
+/h:b
+## END
+
+#### quotes in the commands and expansions of a prompt
+v=abc PS1=
+p() { for PS1; do echo "[${PS1@P}]"; done; }
+p '$(echo "a  b")' '"$(echo "a  b")"' '`echo "a  b"`' '`echo \"a  b\"`' '$(/bin/sh -c "exit 3")x'
+p '$(echo "$(echo "x  y")")' "$(printf %s '$(echo ' "'a\"b'" ')')" '$(echo ")")' '$(echo "\"")' '\[$(echo "a  b")\]c'
+p '${n:-"a  b"}' '"${n:-"a  b"}"' '${v:+"}"}' '${v/"a"/"}  "}' '${v#"a"}' "\${n:-'a  b'}" '${n:-"$(echo "k  l")"}'
+p 'a"b"c' '\"' '\\"' '"' 'a\' '"\' '$"hi"' '\$(echo "a")' '\\$v' '\042x\042' '$((1+"2"))"'
+p '$(printf "%s\n" "a  b")' '$(printf "a\nb")' '$(case a in a) echo "x  y";; esac)"z"'
+p '$(cat <<"E"
+"q"  $v
+E
+)'
+## STDOUT:
+[a  b]
+["a  b"]
+[a  b]
+["a b"]
+[x]
+[x  y]
+[a"b]
+[)]
+["]
+[a  bc]
+[a  b]
+["a  b"]
+[}]
+[}  bc]
+[bc]
+['a  b']
+[k  l]
+[a"b"c]
+["]
+["]
+["]
+[a\]
+["\]
+[$"hi"]
+[$(echo "a")]
+[$v]
+["x"]
+[3"]
+[a  b]
+[a
+b]
+[x  y"z"]
+["q"  $v]
+## END
+
+#### the directory in a prompt is text, whatever its name has
+mkdir 'a"b' 'c$v`d' 'e\f'; v=abc; PS1='\W $(echo "\W") ${v:+"\W"} $(echo \W)'
+for d in 'a"b' 'c$v`d' 'e\f'; do (cd "$d"; echo "${PS1@P}"); done
+## STDOUT:
+a"b a"b a"b a"b
+c$v`d c$v`d c$v`d c$v`d
+e\f e\f e\f e\f
+## END
+
+#### without promptvars a prompt is not expanded
+shopt -u promptvars; v=abc; mkdir 'a"$v'; cd 'a"$v'
+PS1='"\W" $v \$v \\$v `echo` $(echo "x") \044v\$ \[x\]\"'; echo "${PS1@P}"
+shopt -s promptvars; PS1='$v'; echo "${PS1@P}"
+## STDOUT:
+"a"$v" $v $v \$v `echo` $(echo "x") $v$ x\"
+abc
+## END

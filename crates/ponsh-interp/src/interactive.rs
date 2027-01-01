@@ -6,15 +6,15 @@ use std::io;
 use std::iter::Peekable;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::str::Chars;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ponsh_history::{Duplicates, Entry, History, Keeping, Stage};
-use ponsh_syntax::ast::{Arg, CommandKind};
 use ponsh_sys::Interrupts;
 
 use crate::exec::Extent;
-use crate::shell::{BASH_VERSION, Flow, JobsTold, Shell, TrapStatus};
+use crate::shell::{BASH_VERSION, Chunk, Flow, JobsTold, Shell, TrapStatus};
 use crate::util::{Bytes, lossy, os_str, parse_int};
 
 /// What a name stands for where a command is expected.
@@ -103,6 +103,15 @@ fn octal_bytes(first: char, rest: &mut Peekable<Chars<'_>>) -> Vec<u8> {
 pub(crate) enum Marks {
     Kept,
     Dropped,
+}
+
+/// What becomes of the values that the escapes of a prompt stand for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptValues {
+    /// The prompt is expanded afterwards, and what would mean something then is quoted.
+    Protected,
+    /// The prompt is not expanded: `shopt -u promptvars`.
+    Plain,
 }
 
 /// The format, in the notation of `strftime`, of the time that the escape `escape` of a
@@ -344,46 +353,43 @@ impl Shell {
 
     /// Does what [`Shell::expand_prompt`] does, and keeps the bytes that are no text.
     pub(crate) fn expand_prompt_bytes(&mut self, raw: &[u8], marks: Marks) -> Bytes {
+        let values = if self.shopt("promptvars") {
+            PromptValues::Protected
+        } else {
+            PromptValues::Plain
+        };
         let mut decoded = Bytes::new();
         for chunk in raw.utf8_chunks() {
-            decoded.extend_from_slice(self.decode_prompt(chunk.valid(), marks).as_bytes());
+            decoded.extend_from_slice(self.decode_prompt(chunk.valid(), marks, values).as_bytes());
             decoded.extend_from_slice(chunk.invalid());
         }
-        if !decoded.iter().any(|byte| b"$`\\".contains(byte)) {
+        if values == PromptValues::Plain || !decoded.iter().any(|byte| b"$`\\".contains(byte)) {
             return decoded;
         }
-        // The text is expanded as if it stood between double quotes. A quoted name is no alias.
-        let mut source = b"\\: \"".to_vec();
-        let mut bytes = decoded.iter();
-        while let Some(&byte) = bytes.next() {
-            match byte {
-                // A backslash and what it quotes stay together; one at the end stands
-                // for itself.
-                b'\\' => match bytes.next() {
-                    Some(&quoted) => source.extend([b'\\', quoted]),
-                    None => source.extend_from_slice(b"\\\\"),
-                },
-                b'"' => source.extend_from_slice(b"\\\""),
-                _ => source.push(byte),
-            }
-        }
-        source.push(b'"');
         let outcome = self.outcome();
-        let expanded = self.interruptible(|shell| shell.expand_argument(&source));
+        let expanded = self.interruptible(|shell| shell.expand_decoded_prompt(&decoded));
         self.restore_outcome(outcome);
         expanded.unwrap_or(decoded)
     }
 
-    /// The expansion of the one argument of the command `source`.
-    fn expand_argument(&mut self, source: &[u8]) -> Option<Bytes> {
-        let (chunk, script) = self.parse(source)?;
-        let CommandKind::Simple(simple) = &script.items.first()?.list.first.first.kind else {
-            return None;
+    /// The expansion of `text`, a prompt whose escapes have been replaced. A syntax error in
+    /// it is reported, and gives `None`.
+    fn expand_decoded_prompt(&mut self, text: &[u8]) -> Option<Bytes> {
+        let (word, heredocs) = match ponsh_syntax::parse_prompt(text, self.parse_options()) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.report(format_args!("syntax error: {error}"));
+                return None;
+            }
         };
-        let Some(Arg::Word(word)) = simple.args.get(1) else {
-            return None;
+        let chunk = Chunk {
+            source: Rc::from(text),
+            heredocs: Rc::from(heredocs),
+            lines_before: 0,
+            charset: self.vars.charset(),
+            written: None,
         };
-        self.expand_string(&chunk, word).ok()
+        self.expand_prompt_text(&chunk, &word).ok()
     }
 
     /// The working directory, with the home directory written as a tilde.
@@ -400,14 +406,17 @@ impl Shell {
         }
     }
 
-    fn decode_prompt(&self, raw: &str, marks: Marks) -> String {
+    fn decode_prompt(&self, raw: &str, marks: Marks, values: PromptValues) -> String {
         let text = |name: &str| self.variable(name).map(|value| lossy(&value).into_owned());
         let directory = || self.short_directory();
         // What a variable or a directory name holds is text, not something to expand.
         let protect = |value: &str| {
+            if values == PromptValues::Plain {
+                return value.to_owned();
+            }
             let mut protected = String::with_capacity(value.len());
             for character in value.chars() {
-                if matches!(character, '\\' | '$' | '`') {
+                if matches!(character, '\\' | '$' | '`' | '"') {
                     protected.push('\\');
                 }
                 protected.push(character);
@@ -464,11 +473,8 @@ impl Shell {
                     out.push_str(&protect(last.unwrap_or(&directory)));
                 }
                 // A dollar sign that the escape made is not the start of an expansion.
-                '$' => out.push_str(if ponsh_sys::user_ids().1 == 0 {
-                    "#"
-                } else {
-                    "\\$"
-                }),
+                '$' if ponsh_sys::user_ids().1 == 0 => out.push('#'),
+                '$' => out.push_str(&protect("$")),
                 // The version of bash that the shell says it is: 5.2, and 5.2.0.
                 'v' | 'V' => {
                     let patched = BASH_VERSION.split('(').next().unwrap_or(BASH_VERSION);

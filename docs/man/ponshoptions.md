@@ -61,8 +61,8 @@ that a configuration does not count on what does not happen.
 - `pipefail`: This is `set -o pipefail`.
 - `interactivecomments`: Stands for `shopt -s interactive_comments`, which has no
   effect: comments are always read.
-- `promptsubst`: Stands for `shopt -s promptvars`, which has no effect: variables in
-  `PS1` are always expanded.
+- `promptsubst`: Variables and commands in prompts are expanded. This is
+  `shopt -s promptvars`, which is on unless it is turned off.
 
 ## Options that are always on
 
@@ -163,6 +163,8 @@ alone lists all of them.
 - `nocaseglob`: File names are matched without regard to case.
 - `nocasematch`: `case` and `[[` match without regard to case.
 - `nullglob`: A pattern that matches nothing is removed.
+- `promptvars`: Variables and commands in `PS1`, `PS2` and `PS4` are expanded, after the
+  escapes. On at the start.
 
 ## Without effect
 
@@ -177,7 +179,7 @@ whether they are on or off:
   `histreedit`, `histverify`, `hostcomplete`, `huponexit`, `interactive_comments`,
   `lithist`, `localvar_inherit`, `localvar_unset`, `login_shell`, `mailwarn`,
   `no_empty_cmd_completion`, `noexpand_translation`, `patsub_replacement`, `progcomp`,
-  `progcomp_alias`, `promptvars`, `restricted_shell`, `shift_verbose`, `sourcepath`,
+  `progcomp_alias`, `restricted_shell`, `shift_verbose`, `sourcepath`,
   `varredir_close`, `xpg_echo`: `login_shell` tells whether this is a login shell. Use
   `setopt histverify` for what `histverify` does in bash.
 

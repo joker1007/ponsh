@@ -84,8 +84,9 @@ This is \f[B]shopt \-s nullglob\f[R].
 \f[B]shopt \-s interactive_comments\f[R], which has no effect: comments
 are always read.
 .IP \(bu 2
-\f[B]promptsubst\f[R]: Stands for \f[B]shopt \-s promptvars\f[R], which
-has no effect: variables in \f[B]PS1\f[R] are always expanded.
+\f[B]promptsubst\f[R]: Variables and commands in prompts are expanded.
+This is \f[B]shopt \-s promptvars\f[R], which is on unless it is turned
+off.
 .SS Options that are always on
 The shell does this anyway.
 Asking for it is taken, and turning it off is refused.
@@ -259,6 +260,10 @@ itself, where there is no job control.
 regard to case.
 .IP \(bu 2
 \f[B]nullglob\f[R]: A pattern that matches nothing is removed.
+.IP \(bu 2
+\f[B]promptvars\f[R]: Variables and commands in \f[B]PS1\f[R],
+\f[B]PS2\f[R] and \f[B]PS4\f[R] are expanded, after the escapes.
+On at the start.
 .SS Without effect
 These options of bash are taken and listed, so that scripts go on, but
 change nothing, whether they are on or off:
@@ -277,10 +282,10 @@ change nothing, whether they are on or off:
 \f[B]login_shell\f[R], \f[B]mailwarn\f[R],
 \f[B]no_empty_cmd_completion\f[R], \f[B]noexpand_translation\f[R],
 \f[B]patsub_replacement\f[R], \f[B]progcomp\f[R],
-\f[B]progcomp_alias\f[R], \f[B]promptvars\f[R],
-\f[B]restricted_shell\f[R], \f[B]shift_verbose\f[R],
-\f[B]sourcepath\f[R], \f[B]varredir_close\f[R], \f[B]xpg_echo\f[R]:
-\f[B]login_shell\f[R] tells whether this is a login shell.
+\f[B]progcomp_alias\f[R], \f[B]restricted_shell\f[R],
+\f[B]shift_verbose\f[R], \f[B]sourcepath\f[R], \f[B]varredir_close\f[R],
+\f[B]xpg_echo\f[R]: \f[B]login_shell\f[R] tells whether this is a login
+shell.
 Use \f[B]setopt histverify\f[R] for what \f[B]histverify\f[R] does in
 bash.
 .SH SEE ALSO

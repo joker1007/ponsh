@@ -343,3 +343,15 @@ PS4='[$x] '
 ## STDOUT:
  5b ff 5d 20 3a 0a
 ## END
+
+#### quotes in the commands and expansions of PS4
+exec 2>&1
+n=abc PS4='+$(echo "a  b")"c"${u:-"d  e"}${n/"a"/"  "}> '; set -x
+: 1
+shopt -u promptvars
+: 2
+## STDOUT:
++a  b"c"d  e  bc> : 1
++a  b"c"d  e  bc> shopt -u promptvars
++$(echo "a  b")"c"${u:-"d  e"}${n/"a"/"  "}> : 2
+## END

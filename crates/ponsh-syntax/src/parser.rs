@@ -127,6 +127,29 @@ where
     parser.script(Extent::Line)
 }
 
+/// Parses `source` as the text of a prompt whose escapes have been replaced.
+///
+/// It is read like the text between two double quotes, except that a double quote stands for
+/// itself. In the substitutions and expansions it holds, quotes have their usual meaning.
+/// Returns the text and the here-documents of the commands in it.
+///
+/// # Errors
+///
+/// Returns an error if a substitution or an expansion in `source` is not valid.
+pub fn parse_prompt<S>(
+    source: &S,
+    options: ParseOptions,
+) -> std::result::Result<(Word, Vec<HereDoc>), ParseError>
+where
+    S: AsRef<[u8]> + ?Sized,
+{
+    let source = source.as_ref();
+    check_length(source.len())?;
+    let mut parser = Parser::new(source, options);
+    let text = parser.word(Mode::Prompt)?;
+    Ok((text, parser.heredocs))
+}
+
 /// The state of one parse. The lexer's methods are in [`crate::lexer`].
 #[expect(
     clippy::struct_excessive_bools,
