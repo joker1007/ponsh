@@ -218,6 +218,8 @@ pub fn exec(path: &CStr, args: &Strings, env: &Strings) -> io::Error {
 pub struct Setup<'a> {
     /// The signals that get their usual meaning, where the caller ignores them.
     pub defaults: &'a [i32],
+    /// The signals that are ignored, where the caller does not ignore them.
+    pub ignored: &'a [i32],
     /// The process group to put the program in: zero for a new one of its own.
     pub group: Option<Pid>,
     /// The terminal that the group of the program becomes the foreground group of.

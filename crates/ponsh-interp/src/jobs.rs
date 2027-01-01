@@ -490,6 +490,7 @@ impl Shell {
         let defaults: Vec<i32> = self.released_signals(group).collect();
         let setup = Setup {
             defaults: &defaults,
+            ignored: self.ignored_by_programs(),
             group: launch.grouped.then_some(launch.group),
             terminal: self
                 .terminal
@@ -581,6 +582,17 @@ impl Shell {
             // A trapped signal stays ignored, or is reset with the other traps.
             !(trapped || stops && group == Group::Shared)
         })
+    }
+
+    /// The signals that the programs the shell starts ignore, while it does not do so itself: with
+    /// the signal for children ignored, the system would not keep for the shell how they end.
+    pub(crate) fn ignored_by_programs(&self) -> &'static [i32] {
+        let trap = self.traps.get("CHLD");
+        if trap.is_some_and(Vec::is_empty) {
+            &[ponsh_sys::SIGCHLD]
+        } else {
+            &[]
+        }
     }
 
     /// What the shell itself does with `signal` when no trap is set for it.

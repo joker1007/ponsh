@@ -62,6 +62,15 @@ fn the_last_child_that_a_wait_is_for_may_end_while_the_trap_runs() {
 }
 
 #[test]
+fn a_shell_that_outlives_an_exec_learns_how_its_children_end() {
+    // The signal is ignored for the program that was to take its place, and not for the shell.
+    let script = "shopt -s execfail; trap '' CHLD; cd \"$(mktemp -d)\"
+        printf '#!/nowhere/at/all\\n' > lost; chmod +x lost
+        exec ./lost 2>/dev/null; echo $?; /bin/false; echo $?; rm lost; rmdir \"$PWD\"";
+    assert_eq!(output(script), "126\n1\n");
+}
+
+#[test]
 fn a_wait_is_for_what_the_trap_starts_too() {
     // Each child that ends makes room for the next.
     let script = "left=5; next() { if [ $left -gt 0 ]; then left=$((left - 1)); /bin/true & fi; }

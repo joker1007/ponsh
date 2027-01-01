@@ -31,6 +31,7 @@ struct Plan<'a> {
     arguments: &'a [*const libc::c_char],
     environment: &'a [*const libc::c_char],
     defaults: &'a [i32],
+    ignored: &'a [i32],
     group: Option<Pid>,
     terminal: Option<Fd>,
     mask: &'a SignalMask,
@@ -54,6 +55,7 @@ pub(crate) fn spawn(
         arguments: &arguments,
         environment: &environment,
         defaults: setup.defaults,
+        ignored: setup.ignored,
         group: setup.group,
         terminal: setup.terminal,
         mask: &mask,
@@ -182,6 +184,9 @@ fn become_program(plan: &Plan) -> c_int {
         }
         for &signal in plan.defaults {
             libc::signal(signal, libc::SIG_DFL);
+        }
+        for &signal in plan.ignored {
+            libc::signal(signal, libc::SIG_IGN);
         }
         if let Some(group) = plan.group
             && libc::setpgid(0, group) != 0

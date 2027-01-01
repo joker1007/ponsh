@@ -2471,6 +2471,10 @@ impl Shell {
     /// Replaces the process with the program at `path`, which gets `environment`. Returns
     /// only on failure, after a message, with the exit status that stands for it.
     pub(crate) fn exec_with(&mut self, path: &[u8], args: &[Bytes], environment: &Strings) -> i32 {
+        let ignored = self.ignored_by_programs();
+        for &signal in ignored {
+            let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Ignore);
+        }
         let path_c = c_string(path);
         let mut error = ponsh_sys::exec(&path_c, &strings(args), environment);
         if error.raw_os_error() == Some(8) {
@@ -2482,6 +2486,10 @@ impl Shell {
                 arguments.push(&[arg]);
             }
             error = ponsh_sys::exec(c"/bin/sh", &arguments, environment);
+        }
+        // The shell may go on, and has to learn how its children end.
+        for &signal in ignored {
+            let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Default);
         }
         let (path_text, reason) = (lossy(path), describe(&error));
         if error.kind() != io::ErrorKind::NotFound {
