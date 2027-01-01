@@ -9,8 +9,9 @@ use std::rc::Rc;
 
 use ponsh_expand::arith::ArithError;
 use ponsh_syntax::ParseOptions;
-use ponsh_syntax::ast::{AssignValue, CommandKind, Word};
+use ponsh_syntax::ast::{AssignValue, Assignment, CommandKind, Word};
 
+use crate::exec::Rhs;
 use crate::shell::{Chunk, Exec, Flow, Shell};
 use crate::util::{Bytes, is_name, lossy};
 use crate::vars::Value;
@@ -58,7 +59,18 @@ fn parse_subscript(text: &[u8]) -> Option<(Chunk, Word)> {
     // If the text closes the subscript before its end, the rest of it becomes a value, a
     // further word or a further command.
     let source = [b"a[", text, b"]="].concat();
-    let mut script = ponsh_syntax::parse_with(&source, ParseOptions::default()).ok()?;
+    let (chunk, assignment) = parse_assignment(source, ParseOptions::default())?;
+    match assignment.value {
+        AssignValue::Scalar(value) if value.parts.is_empty() => {
+            Some((chunk, assignment.subscript?))
+        }
+        _ => None,
+    }
+}
+
+/// Parses `source`, which has to be one assignment and nothing else.
+fn parse_assignment(source: Bytes, options: ParseOptions) -> Option<(Chunk, Assignment)> {
+    let mut script = ponsh_syntax::parse_with(&source, options).ok()?;
     let chunk = Chunk::new(
         Rc::from(source),
         &mut script,
@@ -76,13 +88,7 @@ fn parse_subscript(text: &[u8]) -> Option<(Chunk, Word)> {
     if !simple.args.is_empty() || !command.redirects.is_empty() {
         return None;
     }
-    let assignment = single(simple.assignments)?;
-    match assignment.value {
-        AssignValue::Scalar(value) if value.parts.is_empty() => {
-            Some((chunk, assignment.subscript?))
-        }
-        _ => None,
-    }
+    Some((chunk, single(simple.assignments)?))
 }
 
 /// The one element of `list`, if it has no other.
@@ -205,6 +211,19 @@ impl Shell {
             Ok(key) => Ok(Cow::Owned(key)),
             Err(flow) => Err(shell.stop(flow)),
         })
+    }
+
+    /// Reads `text`, a list in parentheses that was given as text, and expands what is in it.
+    pub(crate) fn expand_list(&mut self, text: &[u8]) -> Exec<Rhs> {
+        let parsed = parse_assignment([b"a=", text].concat(), self.parse_options());
+        let Some((mut chunk, assignment)) =
+            parsed.filter(|(_, assignment)| matches!(assignment.value, AssignValue::Array(_)))
+        else {
+            let error = format!("`{}': syntax error in the list", lossy(text));
+            return self.fail_for(&ArithError::new(error));
+        };
+        chunk.charset = self.vars.charset();
+        Ok(self.eval_assignment(&chunk, &assignment)?.value)
     }
 
     /// Keeps `flow` for [`Shell::fail_for`], which the returned error is to come to.

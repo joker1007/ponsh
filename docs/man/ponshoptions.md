@@ -141,7 +141,8 @@ These options of bash are taken and listed, so that scripts go on, but change no
 alone lists all of them.
 
 - `array_expand_once`, `assoc_expand_once`: With either, the subscript of an element that is
-  named to `read`, `printf -v` or `wait -p` is not expanded. Off by default.
+  named to `read`, `printf -v` or `wait -p` is not expanded, and neither is that of a
+  reference that is read in an expression of `let`. Off by default.
 - `autocd`: A command that is the name of a directory changes to it. It works in an
   interactive shell. Off by default.
 - `cdable_vars`: Where `cd` finds no directory, its argument may be the name of a

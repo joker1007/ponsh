@@ -667,3 +667,149 @@ declare -n q; echo $((q=5)) 2> /dev/null; declare -p q
 5
 declare -n q
 ## END
+
+#### a quoted list for an array drops the subscript unread
+exec 3>&1
+t=e; declare -a 't[$(echo ran >&3; echo 1)]=(1 2)'; echo $?; declare -p t
+declare -a 't[$(echo ran >&3; echo 1)]+=(3)'; declare -p t
+declare -A 'h[$(echo ran >&3; echo 1)]=([a]=1)'; echo $?; declare -p h
+f() { local i=7; local -a 'v[$(echo ran >&3; echo 1)]=(1 2)'; declare -p v; declare -ga 'g[$(echo ran >&3; echo 1)]=($i [i]=3)'; }; f; declare -p g
+t=s; declare -n r=t; declare -a 'r=(4 5)'; declare -p r t
+declare -a 'r[$(echo ran >&3; echo 1)]=(6)' 2> /dev/null; echo $?; declare -p r t
+declare -n q='t[1]'; declare -a 'q=(7)'; declare -p q t
+readonly t; declare -a 't[$(echo ran >&3; echo 1)]=($(echo ran >&3; echo 1))' 2> /dev/null; echo $?; declare -p t
+## STDOUT:
+0
+declare -a t=([0]="1" [1]="2")
+declare -a t=([0]="1" [1]="2" [2]="3")
+0
+declare -A h=([a]="1" )
+declare -a v=([0]="1" [1]="2")
+declare -a g=([0]="7" [7]="3")
+declare -n r="t"
+declare -a t=([0]="4" [1]="5")
+0
+declare -a r=([0]="6")
+declare -a t=([0]="4" [1]="5")
+declare -n q="t[1]"
+declare -a t=([0]="7")
+1
+declare -ar t=([0]="7")
+## END
+
+#### a quoted list is read as one without quotes
+exec 3>&1; x='1 $(echo no >&3)'
+declare -a "t=(\$x 'a b' \"c d\" {e,f} [9]=g \$(echo ran >&3; echo h i) # end
+j)"; declare -p t
+declare -ai 'n=(1+1 2)'; declare -p n; declare -a 'e=()'; declare -p e
+declare -a 'p=(1 2) ' 'o=(1 2' 'l=(3)'; declare -p p o l
+declare 's=(1 2)'; declare -p s
+readonly -a 'c=(1 2)'; declare -p c
+(declare -a 'z=(a;echo ran >&3)'; echo not reached) 2> /dev/null; echo $?
+(declare -a 'z=(a) b=(c)'; echo not reached) 2> /dev/null; echo $?
+## STDOUT:
+ran
+declare -a t=([0]="1" [1]="\$(echo" [2]="no" [3]=">&3)" [4]="a b" [5]="c d" [6]="e" [7]="f" [9]="g" [10]="h" [11]="i" [12]="j")
+declare -ai n=([0]="2" [1]="2")
+declare -a e=()
+declare -a p=([0]="(1 2) ")
+declare -a o=([0]="(1 2")
+declare -a l=([0]="3")
+declare -- s="(1 2)"
+declare -ar c=([0]="1" [1]="2")
+1
+1
+## END
+
+#### declare +a and +A do not take away an array
+exec 3>&1; exec 2> /dev/null
+a=(1); declare -A h=([x]=1)
+declare +a 'a[$(echo ran >&3; echo 1)]=5'; echo $?; declare +a a; echo $?; declare +A 'h[$(echo ran >&3; echo 1)]=5'; echo $?; declare +A h; echo $?
+declare +a a=5 b=2; echo $?; declare -p a b h
+declare +A 'a[$(echo ran >&3; echo 1)]=5'; echo $?; declare -p a
+declare +a 'new[$(echo ran >&3; echo 1)]=5'; echo $?; s=1; declare +a s; echo $?; declare +a 's[$(echo ran >&3; echo 1)]=5'; echo $?
+declare +a l=(1 2); echo $?; declare -p l
+f() { local +a a; echo $?; declare -p a; local +a 'v[$(echo ran >&3; echo 1)]=5'; echo $?; declare -g +a 'a[$(echo ran >&3; echo 1)]=5'; echo $?; }; f
+declare -a +a 'a[$(echo ran >&3; echo 1)]=5'; echo $?; declare -p a
+export -A 'a=($(echo ran >&3; echo 1))'; echo $?; export -A a=5; echo $?; declare -p a; readonly -a h=5; echo $?; declare -p h
+## STDOUT:
+1
+1
+1
+1
+1
+declare -a a=([0]="1")
+declare -- b="2"
+declare -A h=([x]="1" )
+ran
+0
+declare -a a=([0]="1" [1]="5")
+1
+0
+ran
+0
+1
+declare -a l=([0]="1" [1]="2")
+0
+declare -- a
+1
+1
+2
+declare -a a=([0]="1" [1]="5")
+1
+1
+declare -ax a=([0]="1" [1]="5")
+1
+declare -Ar h=([x]="1" )
+## END
+
+#### declare +n with an element gives the value to what the reference stands for
+exec 3>&1; exec 2> /dev/null
+t=s; declare -n r='t[1]'; declare +n 'r[$(echo ran >&3; echo 1)]=5'; echo $?; declare -p r t
+declare +n r=5; echo $?; declare -p r t
+declare -n r=t; declare +n 'r[$(echo ran >&3; echo 1)+1]=6'; echo $?; declare -p r t
+declare -n r=t; declare +n r=(1 2); declare -p r t
+declare -n r=t; declare +n r; declare -p r t
+declare -n r=t; declare +n 'r[-5]=6'; echo $?; declare -p r
+readonly t; declare -n r=t; declare +n 'r[$(echo ran >&3; echo 1)]=5'; echo $?; declare -p r
+## STDOUT:
+1
+declare -n r="t[1]"
+declare -- t="s"
+0
+declare -- r="t[1]"
+declare -a t=([0]="s" [1]="5")
+ran
+0
+declare -- r="t"
+declare -a t=([0]="s" [1]="5" [2]="6")
+declare -- r="t"
+declare -a t=([0]="1" [1]="2")
+declare -- r="t"
+declare -a t=([0]="1" [1]="2")
+1
+declare -n r="t"
+1
+declare -n r="t"
+## END
+
+#### the length of an element through a reference under set -u
+exec 3>&1; exec 2> /dev/null; set -u
+t=s; declare -n r='t[$(echo ran >&3; echo 1)]'; (echo "${#r}"; echo not reached); echo $?
+declare -n q='t[0]'; (echo "${#q}"; echo not reached); echo $?
+declare -A h=([k]=abc); declare -n r='h[none]'; echo "${#r}"; declare -n r='h[k]'; echo "${#r}"
+a=(x); declare -n r='a[$(echo ran >&3; echo 1)]'; echo "${#r}"; (echo "$r"; echo not reached); echo $?
+(echo "${#t[$(echo ran >&3; echo 1)]}"; echo not reached); echo $?; (echo "${#none[$(echo ran >&3; echo 1)]}"; echo not reached); echo $?; echo "${#a[5]}"
+## STDOUT:
+1
+1
+0
+3
+ran
+0
+ran
+1
+1
+1
+0
+## END
