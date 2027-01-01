@@ -722,3 +722,34 @@ jobs; kill %1; wait 2>/dev/null
 [1]+  Running                    { sleep 5; echo \&; } &
 ## END
 
+#### declare -f keeps the tabs of a line that continues another
+f() { cat <<-E
+	x\
+	E
+	a\
+		b
+	\\
+	c
+	E
+}
+f; eval "$(declare -f f)"; f
+g() { cat <<-'E'
+	x\
+	y
+	E
+}
+g; eval "$(declare -f g)"; g
+## STDOUT:
+x	E
+a		b
+\
+c
+x	E
+a		b
+\
+c
+x\
+y
+x\
+y
+## END
