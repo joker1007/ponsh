@@ -998,7 +998,13 @@ impl Shell {
                 .processes
                 .iter()
                 .any(|process| process.status == Some(INTERRUPTED));
-        match job.state() {
+        let state = match job.state() {
+            // The key ends the command line also if a process that ended later, or that had ended
+            // before, made nothing of it.
+            State::Done(_) if self.interactive && interrupted => State::Done(INTERRUPTED),
+            state => state,
+        };
+        match state {
             State::Stopped(_) => {
                 if self.interactive
                     && let Some(terminal) = terminal
