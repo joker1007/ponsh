@@ -40,3 +40,27 @@ fn without_a_locale_for_utf8_bytes_are_matched() {
     let script = "[[ あ =~ ^...$ ]]; echo $?; [[ xあ =~ x(あ) ]]; echo \"$? ${BASH_REMATCH[1]}\"";
     assert_eq!(output(&[("LOCPATH", "/nonexistent")], script), "0\n0 あ\n");
 }
+
+// Without a free descriptor the C library cannot read a locale. That says nothing about
+// whether the system has one.
+#[test]
+fn a_locale_that_could_not_be_read_is_looked_for_again() {
+    let script = "limit=$(ulimit -Sn); ulimit -Sn 3; [[ あ =~ ^.$ ]]; [[ あ =~ ^.$ ]]; echo $?; \
+                  ulimit -Sn \"$limit\"; [[ あ =~ ^.$ ]]; echo $?";
+    assert_eq!(output(&[], script), "1\n0\n");
+}
+
+#[test]
+fn nocasematch_goes_for_a_negated_range_beyond_ascii() {
+    let script = "r='^[^á-ý]$'; for x in é È あ; do [[ $x =~ $r ]]; echo -n $?; done; \
+                  shopt -s nocasematch; for x in é È あ; do [[ $x =~ $r ]]; echo -n $?; done; echo";
+    assert_eq!(output(&[], script), "100110\n");
+}
+
+// A backslash in a bracket expression is a member like any other.
+#[test]
+fn a_backslash_does_not_keep_a_bracket_expression_open() {
+    let script = "r='^[a\\]-あ][ぁ-ん]$'; [[ '\\-あ]い' =~ $r ]]; echo $?; [[ いい =~ $r ]]; echo $?; \
+                  r='^[\\-あ]$'; [[ ']' =~ $r ]]; echo $?; [[ い =~ $r ]]; echo $?";
+    assert_eq!(output(&[], script), "0\n1\n0\n1\n");
+}

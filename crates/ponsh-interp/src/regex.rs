@@ -3,19 +3,39 @@
 use std::collections::BTreeSet;
 
 use ponsh_pattern::Charset;
-use ponsh_sys::Case;
+use ponsh_sys::{Case, Encoding, Regex};
 
-use crate::util::{Bytes, char_len, chars};
+use crate::util::{Bytes, c_string, char_len, chars};
 
 /// The last character of ASCII.
 const LAST_ASCII: u8 = 0x7f;
 
+/// Compiles `regex` to match `text`, and no other text, or returns `None` if it is not a
+/// valid expression.
+pub(crate) fn compile_for(
+    text: &[u8],
+    regex: &[u8],
+    case: Case,
+    encoding: Encoding,
+) -> Option<Regex> {
+    let compiled = Regex::new(&c_string(regex), case, encoding);
+    if compiled.is_some() || encoding == Encoding::Bytes {
+        return compiled;
+    }
+    // The C library has no order for letters beyond ASCII, so it refuses their ranges.
+    let spelled_out = spell_out_ranges(regex, text, case)?;
+    Regex::new(&c_string(&spelled_out), case, encoding)
+}
+
 /// Writes the ranges of `regex` that go beyond ASCII, such as `[ぁ-ん]`, as lists of their
-/// characters in the order of Unicode, as the patterns of the shell take them.
+/// characters in the order of Unicode, as the patterns of the shell take them where the case
+/// matters. Where it does not, the C library puts the ends of a range within ASCII and the
+/// text in the same case first, which the patterns do not: for `[_-あ]` only a pattern takes
+/// `z`.
 ///
 /// Only the characters that `text` has are listed: the others make no difference to whether
 /// `text` matches. `None` if there is no such range or one is wrong.
-pub(crate) fn spell_out_ranges(regex: &[u8], text: &[u8], case: Case) -> Option<Bytes> {
+fn spell_out_ranges(regex: &[u8], text: &[u8], case: Case) -> Option<Bytes> {
     let present = characters_beyond_ascii(text, case);
     let mut out = Bytes::with_capacity(regex.len() + 16);
     let mut spelled_out = false;
@@ -62,7 +82,8 @@ fn copy<'a>(out: &mut Bytes, rest: &'a [u8], count: usize) -> &'a [u8] {
 
 /// Copies the bracket expression at the start of `rest`, with its ranges beyond ASCII
 /// spelled out. Returns what follows it and whether there was such a range, or `None` if a
-/// range is wrong.
+/// range is wrong. A range with a collating symbol (`[.x.]`) for an end is not spelled out,
+/// and the C library goes on refusing it.
 fn bracket<'a>(
     out: &mut Bytes,
     rest: &'a [u8],
@@ -124,6 +145,9 @@ fn class_len(rest: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use ponsh_pattern::{MatchOptions, Pattern};
+    use proptest::prelude::*;
+
     use super::*;
 
     #[track_caller]
@@ -140,12 +164,16 @@ mod tests {
         check("[]ぁ-ん-]", "あ", Some("[]ぁあ-]"));
         check("[^]-é]", "è", Some("[^]-\u{7f}è]"));
         check("[a-z[:digit:]à-ý]", "é", Some("[a-z[:digit:]àé]"));
+        check("[a\\]-あ][ぁ-ん]", "あ", Some("[a\\]-あ][ぁあ]"));
+        check("[\\-あ]", "あ", Some("[\\-\u{7f}あ]"));
         check("(\\[[あ-い])", "い", Some("(\\[[あい])"));
     }
 
     #[test]
     fn what_has_no_range_beyond_ascii_is_left_alone() {
         for regex in [
+            "[[.a.]-あ]",
+            "[あ-[.い.]]",
             "あ-い",
             "[あい-]",
             "[a-z]あ",
@@ -170,5 +198,58 @@ mod tests {
     fn without_case_a_range_has_the_other_letter_too() {
         let spelled = spell_out_ranges("[á-ý]".as_bytes(), "È".as_bytes(), Case::Insensitive);
         assert_eq!(spelled, Some("[áè]".as_bytes().to_vec()));
+    }
+
+    /// Whether `regex` matches `text`, which must not make the expression a wrong one.
+    fn matches(regex: &str, text: &str) -> bool {
+        compile_for(
+            text.as_bytes(),
+            regex.as_bytes(),
+            Case::Sensitive,
+            Encoding::Utf8,
+        )
+        .unwrap_or_else(|| panic!("{regex} is a valid expression"))
+        .captures(&c_string(text.as_bytes()))
+        .is_some()
+    }
+
+    /// Any character, but often one of a few that lie close together.
+    fn any_character() -> impl Strategy<Value = char> {
+        prop_oneof![
+            proptest::char::range('a', 'f'),
+            proptest::char::range('à', 'å'),
+            proptest::char::range('あ', 'お'),
+            proptest::char::range('\u{10000}', '\u{10004}'),
+            any::<char>().prop_filter("a letter or beyond ASCII", |character| {
+                character.is_ascii_alphanumeric() || !character.is_ascii()
+            }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn ranges_are_those_of_the_patterns(
+            ends in prop::collection::vec((any_character(), any_character()), 1..4),
+            text in any_character(),
+        ) {
+            // A system without a locale for UTF-8 has no characters to compare.
+            if !matches("^.$", "あ") {
+                return Ok(());
+            }
+            let mut members = String::new();
+            for &(a, b) in &ends {
+                members.extend([a.min(b), '-', a.max(b)]);
+            }
+            let text = text.to_string();
+            for negation in ["", "^"] {
+                let set = format!("[{negation}{members}]");
+                let pattern = Pattern::new(set.as_bytes(), MatchOptions::default());
+                prop_assert_eq!(
+                    matches(&format!("^{set}$"), &text),
+                    pattern.matches(text.as_bytes()),
+                    "{} and {}", set, text
+                );
+            }
+        }
     }
 }

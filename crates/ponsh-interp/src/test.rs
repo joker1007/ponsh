@@ -6,10 +6,10 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 use ponsh_pattern::{Charset, Pattern};
 use ponsh_syntax::ast::CondExpr;
-use ponsh_sys::{Access, Case, Encoding, Regex};
+use ponsh_sys::{Access, Case, Encoding};
 
 use crate::fields::Field;
-use crate::regex::spell_out_ranges;
+use crate::regex::compile_for;
 use crate::shell::{Chunk, Exec, Shell};
 use crate::util::{Bytes, c_string, lossy, os_str, parse_int};
 
@@ -291,13 +291,7 @@ impl Shell {
         } else {
             Encoding::Utf8
         };
-        let mut compiled = Regex::new(&c_string(regex), case, encoding);
-        if compiled.is_none() && encoding == Encoding::Utf8 {
-            // The C library has no order for letters beyond ASCII, so it refuses their ranges.
-            compiled = spell_out_ranges(regex, text, case)
-                .and_then(|regex| Regex::new(&c_string(&regex), case, encoding));
-        }
-        let Some(compiled) = compiled else {
+        let Some(compiled) = compile_for(text, regex, case, encoding) else {
             self.report(format_args!("{}: invalid regular expression", lossy(regex)));
             return Ok(Verdict::Invalid);
         };
