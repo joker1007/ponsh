@@ -1176,6 +1176,10 @@ fn unset_named(
     let Some(text) = subscript else {
         return shell.unset(name, None);
     };
+    if text.is_empty() {
+        // As in bash, this names nothing, whatever the variable is.
+        return Ok(());
+    }
     // What is read-only is refused before the subscript runs any commands.
     let is_final = key == Key::Expanded || shell.expands_once() || !shell.is_associative(name);
     if is_final || shell.vars.is_readonly(name) {

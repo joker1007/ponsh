@@ -774,6 +774,8 @@ unset [-f | -v | -n] name ...
 
 Removes variables, or functions with `-f`. For a reference, what it refers to is
 removed, or with `-n` the reference itself. An element of an array is `name[index]`.
+`name[@]` and `name[*]` are all elements of an indexed array, which itself stays. In an
+associative array they are the elements with these keys.
 
 The key of an element of an associative array is expanded, so quote the whole operand:
 `unset 'map[$key]'` removes the element with the key that `$key` stands for, whatever is

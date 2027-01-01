@@ -842,6 +842,9 @@ Removes variables, or functions with \f[B]\-f\f[R].
 For a reference, what it refers to is removed, or with \f[B]\-n\f[R] the
 reference itself.
 An element of an array is \f[B]name[index]\f[R].
+\f[B]name[\(at]\f[R] and \f[B]name[*]\f[R] are all elements of an
+indexed array, which itself stays.
+In an associative array they are the elements with these keys.
 .PP
 The key of an element of an associative array is expanded, so quote the
 whole operand: \f[B]unset \(aqmap[$key]\(aq\f[R] removes the element

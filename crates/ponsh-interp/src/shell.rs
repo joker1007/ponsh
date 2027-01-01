@@ -1666,9 +1666,10 @@ impl Shell {
         Ok(true)
     }
 
-    /// Removes the variable `name`, or its element `subscript`. An error is that the variable is
-    /// read-only, or one in the expression of the subscript. It is one of a name if the variable
-    /// is no array and the element is another than the first.
+    /// Removes the variable `name`, or its element `subscript`. With `@` or `*` all elements of an
+    /// indexed array are removed; for an associative array it is a key. An error is that the
+    /// variable is read-only, or one in the expression of the subscript. It is one of a name if the
+    /// variable is no array and the element is another than the first.
     pub(crate) fn unset(&mut self, name: &str, subscript: Option<&[u8]>) -> Result<(), ArithError> {
         if self.vars.get(name).is_some_and(|var| var.readonly) {
             return Err(ArithError::new(format!(
@@ -1680,14 +1681,25 @@ impl Shell {
             self.vars.unset(name);
             return Ok(());
         };
-        if matches!(subscript, b"@" | b"*") {
-            self.vars.unset(name);
-            return Ok(());
-        }
         let Some(var) = self.vars.get(name) else {
             // There is nothing that the subscript would be one of.
             return Ok(());
         };
+        if matches!(subscript, b"@" | b"*") {
+            return match &mut self.vars.entry(name).value {
+                // The variable stays, without elements.
+                Some(Value::Indexed(elements)) => {
+                    elements.clear();
+                    Ok(())
+                }
+                // It is a key as any other.
+                Some(Value::Assoc(elements)) => {
+                    elements.remove(subscript);
+                    Ok(())
+                }
+                _ => Err(ArithError::name(format!("{name}: not an array variable"))),
+            };
+        }
         if !matches!(var.value, Some(Value::Indexed(_) | Value::Assoc(_))) {
             if subscript.is_empty() {
                 return Ok(());

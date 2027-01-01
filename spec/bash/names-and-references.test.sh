@@ -1207,3 +1207,95 @@ ran
 0
 1
 ## END
+
+#### unset of all elements of an indexed array leaves the variable
+declare -ai a=(1 2); unset 'a[@]'; echo $?; declare -p a; a[0]=1+2; declare -p a
+declare -ax b=([5]=x); unset b[*]; echo $?; declare -p b
+c=(1 2); declare -n r=c; unset 'r[@]'; declare -p c r
+c=(1 2); declare -n e='c[@]'; unset e; echo $?; declare -p c e
+unset 'c[@]'; echo $?; echo "${#c[@]} [${c-unset}]"
+readonly d=(1 2); unset 'd[@]' 2> /dev/null; echo $?; declare -p d
+unset 'none[@]'; echo $?; declare -p none 2> /dev/null; echo $?
+## STDOUT:
+0
+declare -ai a=()
+declare -ai a=([0]="3")
+0
+declare -ax b=()
+declare -a c=()
+declare -n r="c"
+0
+declare -a c=()
+declare -n e="c[@]"
+0
+0 [unset]
+1
+declare -ar d=([0]="1" [1]="2")
+0
+1
+## END
+
+#### unset of all elements of a local array does not uncover the one outside
+f() { local -a v=(1 2); unset 'v[@]'; declare -p v; v=(5); declare -p v; }; v=(7 8); f; declare -p v
+g() { unset 'v[@]'; }; f() { local -a v=(1 2); g; declare -p v; }; f; declare -p v
+f() { local -n v=$1; unset 'v[@]'; echo "${#v[@]}"; v+=(3); }; f v 2> /dev/null; declare -p v
+## STDOUT:
+declare -a v=()
+declare -a v=([0]="5")
+declare -a v=([0]="7" [1]="8")
+declare -a v=()
+declare -a v=([0]="7" [1]="8")
+0
+declare -a v=([0]="3")
+## END
+
+#### for unset the subscripts @ and * are keys of an associative array
+declare -A h=([@]=1 ['*']=2 [a]=3)
+unset 'h[*]'; echo $?; echo "${#h[@]} ${h[a]} ${h[@]:+set}"; echo "[${h['*']}]"
+unset 'h[@]'; echo $?; declare -p h
+unset 'h[@]'; echo $?; declare -p h
+k=@; h[$k]=1; unset 'h[$k]'; declare -p h; h[$k]=1; unset h["$k"]; declare -p h
+shopt -s assoc_expand_once; h[$k]=1; unset "h[$k]"; declare -p h
+## STDOUT:
+0
+2 3 set
+[]
+0
+declare -A h=([a]="3" )
+0
+declare -A h=([a]="3" )
+declare -A h=([a]="3" )
+declare -A h=([a]="3" )
+declare -A h=([a]="3" )
+## END
+
+#### unset of all elements of a variable that is no array fails
+s=7; unset 's[@]' 2> /dev/null; echo "$? $s"; unset s[*] 2>&1 | grep -c 'not an array variable'
+declare t; unset 't[@]' 2> /dev/null; echo $?; declare -p t
+readonly r=7; unset 'r[@]' 2> /dev/null; echo "$? $r"
+declare -n e='s[@]'; unset e; echo "$? $s"
+## STDOUT:
+1 7
+1
+1
+declare -- t
+1 7
+0 7
+## END
+
+#### unset with an empty subscript removes nothing of an array
+a=(1 2); unset 'a[]'; echo $?; declare -p a; unset a[$none]; echo $?; declare -p a
+declare -A h=([a]=1); unset 'h[]'; echo $?; declare -p h
+readonly a; unset 'a[]'; echo $?
+declare -n r=h; unset 'r[]'; echo $?; declare -p h
+## STDOUT:
+0
+declare -a a=([0]="1" [1]="2")
+0
+declare -a a=([0]="1" [1]="2")
+0
+declare -A h=([a]="1" )
+0
+0
+declare -A h=([a]="1" )
+## END
