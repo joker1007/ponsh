@@ -33,10 +33,25 @@ fn a_range_of_letters_beyond_ascii_goes_by_their_numbers() {
     assert_eq!(output(&[], script), "0 ひらがなy ひらがな y\n0\n1\n");
 }
 
+/// Whether the C library finds no C.UTF-8 if it is to look for its locales in a directory that
+/// does not exist. On some systems, such as Ubuntu, it has that one in any case.
+#[cfg(target_env = "gnu")]
+fn locpath_hides_the_locale() -> bool {
+    Command::new("locale")
+        .arg("charmap")
+        .env("LOCPATH", "/nonexistent")
+        .env("LC_ALL", "C.UTF-8")
+        .output()
+        .is_ok_and(|output| output.stdout.trim_ascii() != b"UTF-8")
+}
+
 // The C library looks for its locales where LOCPATH says.
 #[cfg(target_env = "gnu")]
 #[test]
 fn without_a_locale_for_utf8_bytes_are_matched() {
+    if !locpath_hides_the_locale() {
+        return;
+    }
     let script = "[[ あ =~ ^...$ ]]; echo $?; [[ xあ =~ x(あ) ]]; echo \"$? ${BASH_REMATCH[1]}\"";
     assert_eq!(output(&[("LOCPATH", "/nonexistent")], script), "0\n0 あ\n");
 }
