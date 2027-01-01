@@ -1,6 +1,5 @@
 //! Word expansion: from the words of the syntax tree to the strings a command gets.
 
-use std::borrow::Cow;
 use std::rc::Rc;
 
 use ponsh_expand::arith::{ArithError, Expr};
@@ -17,6 +16,7 @@ use crate::escape::{self, Dialect};
 use crate::fields::{Field, Fields};
 use crate::interactive::Marks;
 use crate::shell::{Chunk, Commands, Exec, Flow, Shell};
+use crate::targets::Referent;
 use crate::util::{Bytes, c_string, char_count, char_len, chars, int_bytes, is_name, lossy};
 use crate::vars::{Value, Var};
 
@@ -697,7 +697,7 @@ impl Shell {
             Err(error) => Err(error),
         };
         result.map(Some).or_else(|error| {
-            if error.is_unset() {
+            if error.is_fatal() {
                 return self.fail_for(&error);
             }
             self.report(format_args!("{}: {error}", lossy(text).trim()));
@@ -801,7 +801,11 @@ impl Shell {
                 Err(_) => Val::Scalar(None),
             },
             _ => match subscript {
-                None => Val::Scalar(self.lookup(name).map(Cow::into_owned)),
+                None => match self.lookup(name) {
+                    Some(value) => Val::Scalar(Some(value.into_owned())),
+                    None if self.vars.is_reference(name) => return self.referred_value(cx, name),
+                    None => Val::Scalar(None),
+                },
                 Some(Subscript::At) => Val::List {
                     items: self.elements(name),
                     star: false,
@@ -832,6 +836,39 @@ impl Shell {
         })
     }
 
+    /// The value of the element that the reference `name` leads to, or of all of them for the
+    /// subscript `@` or `*`. It is unset if the reference leads to something else.
+    #[cold]
+    fn referred_value(&mut self, cx: Cx, name: &str) -> Exec<Val> {
+        let value = match self.referred_element(name) {
+            Ok(None) => return Ok(Val::Scalar(None)),
+            Ok(Some((array, key))) => match key.as_slice() {
+                b"@" => return self.base_value(cx, &array, Some(&Subscript::At)),
+                b"*" => return self.base_value(cx, &array, Some(&Subscript::Star)),
+                key => self.element(&array, key),
+            },
+            Err(error) => Err(error),
+        };
+        match value {
+            Ok(value) => Ok(Val::Scalar(value)),
+            Err(error) => self.fail_for(&error),
+        }
+    }
+
+    /// What the reference `name` leads to, for `${!name}`: as in bash, its name and not its value.
+    #[cold]
+    fn referred_name(&mut self, name: &str) -> Exec<Val> {
+        Ok(Val::Scalar(Some(match self.follow(name) {
+            Referent::Variable(target) => target.into_owned().into_bytes(),
+            Referent::Element { array, subscript } => {
+                [array.as_bytes(), b"[", &subscript, b"]"].concat()
+            }
+            Referent::Unbound(_) | Referent::Circle => {
+                return self.fail_refused(format_args!("{name}: invalid indirect expansion"));
+            }
+        })))
+    }
+
     /// The value of the parameter that the text `reference` names, for `${!name}`.
     fn reference_value(&mut self, cx: Cx, reference: &[u8]) -> Exec<Val> {
         let text = lossy(reference).into_owned();
@@ -850,10 +887,16 @@ impl Shell {
             None => self.base_value(cx, name, None),
             Some("@") => self.base_value(cx, name, Some(&Subscript::At)),
             Some("*") => self.base_value(cx, name, Some(&Subscript::Star)),
-            Some(key) => match self.element(name, key.as_bytes()) {
-                Ok(value) => Ok(Val::Scalar(value)),
-                Err(error) => self.fail_for(&error),
-            },
+            Some(key) => {
+                let value = match self.expand_subscript(key.as_bytes()) {
+                    Ok(key) => self.element(name, &key),
+                    Err(error) => Err(error),
+                };
+                match value {
+                    Ok(value) => Ok(Val::Scalar(value)),
+                    Err(error) => self.fail_for(&error),
+                }
+            }
         }
     }
 
@@ -887,6 +930,9 @@ impl Shell {
                 star: matches!(subscript, Subscript::Star),
             });
         }
+        if param.subscript.is_none() && self.vars.is_reference(name) {
+            return self.referred_name(name);
+        }
         match self.base_value(cx, name, param.subscript.as_ref())? {
             Val::Scalar(Some(target)) => self.reference_value(cx, &target),
             // One that is declared may lack a value; the positional parameters may too.
@@ -908,6 +954,13 @@ impl Shell {
         if let Some(value) = self.lookup(name) {
             Self::emit(cx, &value, out);
             return Ok(());
+        }
+        if self.vars.is_reference(name) {
+            let value = self.referred_value(cx, name)?;
+            if !matches!(value, Val::Scalar(None)) {
+                Self::emit_value(cx, value, out);
+                return Ok(());
+            }
         }
         if self.options.nounset {
             return self.fail_for(&ArithError::unset(name));
@@ -1272,6 +1325,13 @@ impl Shell {
                         self.expand_prompt(&lossy(text), Marks::Dropped)
                             .into_bytes()
                     }),
+                    // An element has no attributes of its own.
+                    "a" | "A"
+                        if !param.indirect
+                            && matches!(self.follow(name), Referent::Element { .. }) =>
+                    {
+                        Val::Scalar(None)
+                    }
                     "a" => Val::Scalar(Some(self.attribute_flags(name))),
                     "A" => match value {
                         Val::Scalar(Some(text)) => {
@@ -1338,15 +1398,21 @@ impl Shell {
 
     /// The variable `name` if it is an array.
     fn array(&self, name: &str) -> Option<&Var> {
-        let var = self.vars.get(&self.resolve(name))?;
+        let var = self.vars.get(name)?;
+        if var.nameref {
+            return self.array(&self.referred(name)?);
+        }
         matches!(var.value, Some(Value::Indexed(_) | Value::Assoc(_))).then_some(var)
     }
 
     /// The letters of the attributes of `name`, as `declare -p` shows them.
     pub(crate) fn attribute_flags(&self, name: &str) -> Bytes {
-        let name = self.resolve(name);
-        let Some(var) = self.vars.get(&name) else {
-            let array = self.computed(&name).is_some_and(Computed::is_array);
+        if self.vars.is_reference(name) {
+            let target = self.referred(name);
+            return target.map_or_else(Bytes::new, |target| self.attribute_flags(&target));
+        }
+        let Some(var) = self.vars.get(name) else {
+            let array = self.computed(name).is_some_and(Computed::is_array);
             return if array { b"a".to_vec() } else { Bytes::new() };
         };
         var.letters()

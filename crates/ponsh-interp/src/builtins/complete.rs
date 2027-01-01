@@ -244,7 +244,14 @@ pub(super) fn compgen(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         if !is_name(&variable) {
             return usage(shell, args, "not a valid identifier");
         }
-        if !shell.set_array(&lossy(&variable), reply.words)? {
+        let array = match shell.indexed_target(&variable) {
+            Ok(array) => array,
+            Err(error) => {
+                shell.report(format_args!("compgen: {error}"));
+                return Ok(1);
+            }
+        };
+        if !shell.set_array(&array, reply.words)? {
             return Ok(1);
         }
         return Ok(status);

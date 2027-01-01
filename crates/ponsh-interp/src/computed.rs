@@ -169,7 +169,7 @@ impl Shell {
         let (Computed::Directories, Some(subscript)) = (computed, subscript) else {
             return Ok(());
         };
-        let index = arith::eval_text(subscript, self)?;
+        let index = self.index(subscript)?;
         // The current directory is the first element, and the stack has its top at the end.
         let length = self.dir_stack.len();
         let index = usize::try_from(index)

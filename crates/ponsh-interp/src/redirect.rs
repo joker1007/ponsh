@@ -441,9 +441,9 @@ impl Shell {
             None => (name, None),
         };
         if let Source::Close = source {
-            let value = match subscript {
-                Some(subscript) => self.element(name, subscript.as_bytes()).ok().flatten(),
-                None => self.lookup(name).map(std::borrow::Cow::into_owned),
+            let value = match self.scalar_value(name, subscript.map(str::as_bytes)) {
+                Err(error) if error.is_stopped() => return self.fail_for(&error),
+                value => value.ok().flatten(),
             };
             let Some(number) = value
                 .and_then(|value| parse_int(&value))
@@ -477,7 +477,8 @@ impl Shell {
                 let done = self
                     .assign_or_report(name, subscript, int_bytes(i64::from(copy)))
                     // Without its number nobody could close it.
-                    .inspect_err(|_| ponsh_sys::close(copy))?;
+                    .inspect_err(|_| ponsh_sys::close(copy))?
+                    .is_done();
                 if !done {
                     self.report(format_args!("{name}: cannot assign fd to variable"));
                     ponsh_sys::close(copy);

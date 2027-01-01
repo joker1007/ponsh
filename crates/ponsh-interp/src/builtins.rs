@@ -13,6 +13,7 @@ use crate::exec::{Assign, Extent, Rhs};
 use crate::interactive::CommandSearch;
 use crate::jobs::Ground;
 use crate::shell::{Exec, Flow, Shell, TrapStatus};
+use crate::targets::{Assigned, Referent, Target, invalid_name};
 use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int};
 use crate::vars::{Hidden, Value, Var};
 use std::fmt::Write as _;
@@ -1137,7 +1138,7 @@ fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             shell.unset(variable, subscript.map(str::as_bytes))
         };
         if let Err(error) = removed {
-            if error.is_unset() {
+            if error.is_fatal() {
                 return shell.fail_for(&error);
             }
             shell.report(format_args!("unset: {error}"));
@@ -1158,20 +1159,17 @@ fn unset_referent(
     name: &str,
     subscript: Option<&str>,
 ) -> Result<(), ArithError> {
-    let target = shell.resolve(name).into_owned();
-    // It may lead to an element of an array, which is no name.
-    let element = shell
-        .vars
-        .get(&target)
-        .filter(|var| var.nameref)
-        .and_then(Var::scalar)
-        .map(|text| lossy(text).into_owned());
-    match element.as_deref().map(split_subscript) {
-        Some((array, Some(index))) if is_name(array.as_bytes()) => {
-            let array = shell.resolve(array).into_owned();
-            shell.unset(&array, Some(index.as_bytes()))
+    match shell.follow(name) {
+        Referent::Variable(target) => shell.unset(&target, subscript.map(str::as_bytes)),
+        Referent::Element { array, subscript } => {
+            let key = shell.expand_subscript(&subscript)?;
+            match shell.follow(&array) {
+                Referent::Variable(array) => shell.unset(&array, Some(&key)),
+                _ => Ok(()),
+            }
         }
-        _ => shell.unset(&target, subscript.map(str::as_bytes)),
+        Referent::Unbound(reference) => shell.unset(&reference, None),
+        Referent::Circle => shell.unset(name, None),
     }
 }
 
@@ -1441,20 +1439,41 @@ impl Default for GetoptsState {
 /// the place of `optind`.
 fn leave_getopts(shell: &mut Shell, optind: usize, index: usize, offset: usize) -> Exec {
     let value = int_bytes(i64::try_from(index).unwrap_or(i64::MAX));
-    let done = shell.set_or_report("OPTIND", value);
+    let done = shell.assign_or_report("OPTIND", None, value);
     shell.getopts_state = GetoptsState {
-        optind: if done == Ok(true) { index } else { optind },
+        optind: if done == Ok(Assigned::Done) {
+            index
+        } else {
+            optind
+        },
         index,
         offset,
     };
     done.map(|_| ())
 }
 
+/// Leaves the option `result` in the variable `name`. Returns the status of `getopts`, which is
+/// `status` if that worked.
+fn leave_option(shell: &mut Shell, name: &[u8], result: Bytes, status: i32) -> Exec<i32> {
+    // Unlike other builtins, it takes no element, except through a reference.
+    let Some(Target {
+        name,
+        subscript: None,
+    }) = Target::parse(name)
+    else {
+        return Ok(read::refuse_name(shell, "getopts", name));
+    };
+    Ok(match shell.assign_or_report(name, None, result)? {
+        Assigned::Done => status,
+        Assigned::Refused => 2,
+        Assigned::Nowhere => 1,
+    })
+}
+
 fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let [_, spec, name, rest @ ..] = args else {
         return usage(shell, args, "usage: getopts optstring name [arg ...]");
     };
-    let name = lossy(name).into_owned();
     let words: Vec<Bytes> = if rest.is_empty() {
         shell.positional.clone()
     } else {
@@ -1482,7 +1501,7 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let finish = |shell: &mut Shell, index: usize| {
         let _ = shell.unset("OPTARG", None);
         leave_getopts(shell, optind, index, 0)?;
-        shell.set_or_report(&name, b"?".to_vec())?;
+        let _ = leave_option(shell, name, b"?".to_vec(), 1)?;
         Ok(1)
     };
     let Some(word) = words.get(index - 1) else {
@@ -1538,7 +1557,7 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     }
     match argument {
         Some(argument) => {
-            shell.set_or_report("OPTARG", argument)?;
+            let _ = shell.assign_or_report("OPTARG", None, argument)?;
         }
         None => {
             let _ = shell.unset("OPTARG", None);
@@ -1549,11 +1568,7 @@ fn getopts(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         offset = 0;
     }
     leave_getopts(shell, optind, index, offset)?;
-    Ok(if shell.set_or_report(&name, result)? {
-        0
-    } else {
-        2
-    })
+    leave_option(shell, name, result, 0)
 }
 
 /// What a command name stands for.
@@ -2498,6 +2513,8 @@ fn declaration_after(start: &str, name: &str, var: &Var, charset: Charset) -> By
 struct Operand<'a> {
     name: std::borrow::Cow<'a, str>,
     subscript: Option<Bytes>,
+    /// Whether the subscript is the text of a word, which still has to be expanded.
+    raw_subscript: bool,
     append: bool,
     value: Option<Rhs>,
 }
@@ -2513,15 +2530,18 @@ fn word_operand(word: &[u8]) -> Operand<'static> {
         Some(target) if value.is_some() => (target, true),
         _ => (target, false),
     };
-    let (name, subscript) = match target.split_once('[') {
-        Some((name, rest)) if rest.ends_with(']') => {
-            (name, Some(rest.as_bytes()[..rest.len() - 1].to_vec()))
-        }
-        _ => (target, None),
+    let (name, subscript) = match Target::parse(target.as_bytes()) {
+        Some(target) => (target.name, target.subscript),
+        // Without a subscript there is an error of its own.
+        None => match target.strip_suffix("[]") {
+            Some(name) => (name, Some(b"".as_slice())),
+            None => (target, None),
+        },
     };
     Operand {
         name: std::borrow::Cow::Owned(name.to_owned()),
-        subscript,
+        raw_subscript: subscript.is_some(),
+        subscript: subscript.map(<[u8]>::to_vec),
         append,
         value: value.map(|value| Rhs::Scalar(value.as_bytes().to_vec())),
     }
@@ -2564,6 +2584,7 @@ pub(crate) fn declare(
             operands.push(Operand {
                 name: std::borrow::Cow::Borrowed(assign.name),
                 subscript: assign.subscript,
+                raw_subscript: false,
                 append: assign.append,
                 value: Some(assign.value),
             });
@@ -2683,8 +2704,8 @@ pub(crate) fn declare(
     }
     let mut status = 0;
     for mut operand in operands {
-        let name = operand.name.clone();
-        let name = &*name;
+        let written = operand.name.clone();
+        let name = &*written;
         if name == "-" && command == b"local" && operand.value.is_none() {
             // The options are put back when the function returns.
             let options = shell.options;
@@ -2713,6 +2734,25 @@ pub(crate) fn declare(
             status = 1;
             continue;
         }
+        if operand.raw_subscript
+            && let Some(subscript) = &mut operand.subscript
+            && !subscript.is_empty()
+        {
+            *subscript = match shell.expand_subscript(subscript) {
+                Ok(key) => key.into_owned(),
+                Err(error) => return shell.fail_for(&error),
+            };
+        }
+        // A function makes a variable of its own, and does not ask what a reference stands for.
+        if !local
+            && !set.nameref
+            && !clear.nameref
+            && follow_operand(shell, command, &mut operand, set)? == Followed::Done
+        {
+            continue;
+        }
+        let name = operand.name.clone();
+        let name = &*name;
         if let Some(computed) = shell.computed(name) {
             if local && !computed.can_be_local() {
                 shell.report(format_args!(
@@ -2791,6 +2831,125 @@ pub(crate) fn declare(
     Ok(status)
 }
 
+/// Whether there is something left to declare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Followed {
+    Declare,
+    Done,
+}
+
+/// Puts the variable that the reference `operand` stands for in its place, if it is one.
+fn follow_operand(
+    shell: &mut Shell,
+    command: &[u8],
+    operand: &mut Operand,
+    set: Attributes,
+) -> Exec<Followed> {
+    // With `-g`, a variable of a function may hide the one that is meant.
+    let swapped = set.global && shell.vars.swap_global(&operand.name);
+    let referent = shell
+        .vars
+        .is_reference(&operand.name)
+        .then(|| shell.follow(&operand.name));
+    let target = match referent {
+        Some(Referent::Variable(target)) => Some((target.into_owned(), None)),
+        Some(Referent::Element { array, subscript }) => Some((array, Some(subscript))),
+        // The value, if there is one, is what the reference is to stand for.
+        Some(Referent::Unbound(_) | Referent::Circle) | None => None,
+    };
+    if swapped {
+        shell.vars.swap_global(&operand.name);
+    }
+    let Some((target, subscript)) = target else {
+        return Ok(Followed::Declare);
+    };
+    if let Some(subscript) = subscript {
+        if matches!(command, b"export" | b"readonly") {
+            // As in bash, the element gets the value, and the status is not that of a failure.
+            if let Some(Rhs::Scalar(value)) = operand.value.take() {
+                shell.assign(&operand.name, None, value, operand.append)?;
+            }
+            let element = [target.as_bytes(), b"[", &subscript, b"]"].concat();
+            shell.report(format_args!(
+                "{}: {}",
+                lossy(command),
+                invalid_name(&element)
+            ));
+            return Ok(Followed::Done);
+        }
+        if operand.value.is_some() {
+            operand.subscript = match shell.expand_subscript(&subscript) {
+                Ok(key) => Some(key.into_owned()),
+                Err(error) => return shell.fail_for(&error),
+            };
+        }
+    }
+    operand.name = std::borrow::Cow::Owned(target);
+    Ok(Followed::Declare)
+}
+
+/// Checks what `operand` is to stand for if it is or becomes a reference, and puts the whole name
+/// into its value. Returns false after a report if it cannot be a reference to that.
+fn check_reference(
+    shell: &mut Shell,
+    command: &[u8],
+    operand: &mut Operand,
+    set: Attributes,
+    clear: Attributes,
+) -> bool {
+    let name = &*operand.name;
+    let binds = if shell.vars.is_reference(name) {
+        !clear.nameref && matches!(operand.value, Some(Rhs::Scalar(_)))
+    } else {
+        set.nameref
+    };
+    // One that is read-only is refused for that.
+    if !binds || operand.subscript.is_some() || shell.vars.is_readonly(name) {
+        return true;
+    }
+    let var = shell.vars.get(name);
+    let old = var.and_then(Var::scalar).unwrap_or_default();
+    let is_array = matches!(
+        var.and_then(|var| var.value.as_ref()),
+        Some(Value::Indexed(_) | Value::Assoc(_))
+    );
+    let text = match &operand.value {
+        Some(Rhs::Scalar(value)) if operand.append => [old, value].concat(),
+        Some(Rhs::Scalar(value)) => value.clone(),
+        None if !old.is_empty() => old.to_vec(),
+        None if !is_array => return true,
+        None | Some(Rhs::Array(_)) => Bytes::new(),
+    };
+    let wrong = match Target::parse(&text) {
+        _ if is_array || matches!(operand.value, Some(Rhs::Array(_))) => {
+            format!("{name}: reference variable cannot be an array")
+        }
+        None if text.is_empty() => invalid_name(&text).to_string(),
+        None => format!(
+            "`{}': invalid variable name for name reference",
+            lossy(&text)
+        ),
+        Some(target) if target.name == name && !shell.vars.in_scope() => {
+            format!("{name}: nameref variable self references not allowed")
+        }
+        Some(target) => {
+            if target.name == name {
+                shell.report(format_args!(
+                    "{}: warning: {name}: circular name reference",
+                    lossy(command)
+                ));
+            }
+            if let Some(value) = &mut operand.value {
+                *value = Rhs::Scalar(text);
+                operand.append = false;
+            }
+            return true;
+        }
+    };
+    shell.report(format_args!("{}: {wrong}", lossy(command)));
+    false
+}
+
 /// Makes `name` local to the function that runs. `hidden` is what the assignments in front of the
 /// builtin have hidden.
 fn declare_local(shell: &mut Shell, hidden: &mut Hidden, name: &str, set: Attributes) {
@@ -2853,6 +3012,9 @@ fn declare_variable(
     set: Attributes,
     clear: Attributes,
 ) -> Exec<bool> {
+    if !check_reference(shell, command, operand, set, clear) {
+        return Ok(false);
+    }
     let name = &*operand.name;
     let var = shell.vars.entry(name);
     // Only `declare` and its like change what kind of variable it is.
@@ -2930,7 +3092,7 @@ fn declare_variable(
     };
     if let Err(error) = assigned {
         // One in a list ends the line, as without the builtin.
-        if list || error.is_unset() {
+        if list || error.is_fatal() {
             return shell.fail_for(&error);
         }
         shell.report(format_args!("{}: {error}", lossy(command)));

@@ -363,6 +363,12 @@ impl Vars {
         self.table.get(name).is_some_and(|var| var.readonly)
     }
 
+    /// Whether `name` is a name reference.
+    #[inline]
+    pub(crate) fn is_reference(&self, name: &str) -> bool {
+        self.table.get(name).is_some_and(|var| var.nameref)
+    }
+
     /// Returns whether `name` is a global variable that cannot be assigned. As in bash, no
     /// function can have a variable of its own of that name.
     pub(crate) fn is_readonly_global(&self, name: &str) -> bool {

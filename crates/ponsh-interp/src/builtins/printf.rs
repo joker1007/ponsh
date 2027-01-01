@@ -5,6 +5,7 @@ use ponsh_pattern::Charset;
 use super::{print_added, printed, usage};
 use crate::escape::{self, Dialect};
 use crate::shell::{Exec, Shell};
+use crate::targets::{Target, invalid_name};
 use crate::util::{Bytes, char_count, char_len, chars, lossy};
 
 /// The flags, width and precision of one conversion.
@@ -497,7 +498,11 @@ pub(super) fn printf(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     if let [flag, name, rest @ ..] = operands
         && flag == b"-v"
     {
-        variable = Some(lossy(name).into_owned());
+        let Some(target) = Target::parse(name) else {
+            shell.report(format_args!("printf: {}", invalid_name(name)));
+            return Ok(2);
+        };
+        variable = Some(target);
         operands = rest;
     }
     if let [first, rest @ ..] = operands
@@ -533,17 +538,8 @@ pub(super) fn printf(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let (out, failed) = (formatter.out, formatter.failed);
     let status = match variable {
         Some(target) => {
-            // The variable may be an array element: `name[subscript]`.
-            let element = target
-                .strip_suffix(']')
-                .and_then(|target| target.split_once('['));
-            let done = match element {
-                Some((name, subscript)) => {
-                    shell.assign_or_report(name, Some(subscript.as_bytes()), out)?
-                }
-                None => shell.assign_or_report(&target, None, out)?,
-            };
-            i32::from(!done)
+            let assigned = shell.assign_target(target, out)?;
+            i32::from(!assigned.is_done())
         }
         None => print_added(shell, out),
     };
