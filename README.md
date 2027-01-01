@@ -105,26 +105,27 @@ rewrite when you come from zsh.
 ## Performance
 
 Measured on the author's machine against bash 5.3, zsh 5.9 and dash. The scripts are in
-`bench/scripts/`, and how they are taken is in `docs/design.md`. Times are milliseconds;
+`bench/scripts/`, and how they are taken is in `docs/design.md`. Times are milliseconds, those
+of ponsh from 2027-01-01 and those of the others from 2026-12-30;
 `make bench BENCH_SHELLS=all` takes them on yours.
 
 | Workload | ponsh | ponsh (PGO) | bash | zsh | dash |
 |---|---|---|---|---|---|
-| `-c exit` | 1.1 | 1.0 | 1.2 | 1.1 | 0.6 |
-| loop | 175 | 105 | 686 | 779 | 273 |
-| function calls | 193 | 138 | 681 | 1252 | 178 |
-| string operations | 276 | 176 | 994 | 803 | 492 |
-| word splitting | 148 | 99 | 505 | 360 | 162 |
-| glob | 82 | 68 | 380 | 468 | 299 |
-| `x=$(echo a)`, 2000 times | 3.1 | 2.3 | 757 | 580 | 360 |
-| `x=$(f a b)`, a function, 2000 times | 41 | 39 | 827 | 715 | 438 |
-| `x=$(/bin/true)`, 2000 times | 752 | 757 | 1319 | 1355 | 1018 |
-| `while read` over 200,000 lines | 599 | 532 | 1148 | 3067 | 209 |
+| `-c exit` | 1.1 | 1.0 | 1.1 | 1.1 | 0.6 |
+| loop | 174 | 108 | 640 | 762 | 266 |
+| function calls | 192 | 138 | 650 | 1223 | 176 |
+| string operations | 264 | 160 | 1015 | 767 | 507 |
+| word splitting | 154 | 88 | 498 | 360 | 163 |
+| glob | 80 | 65 | 379 | 460 | 299 |
+| `x=$(echo a)`, 2000 times | 3.0 | 2.2 | 750 | 612 | 402 |
+| `x=$(f a b)`, a function, 2000 times | 7.5 | 5.2 | 814 | 708 | 438 |
+| `x=$(/bin/true)`, 2000 times | 677 | 673 | 1239 | 1234 | 957 |
+| `while read` over 200,000 lines | 596 | 534 | 1134 | 2966 | 204 |
 
 Interactively, with the author's configuration: the first output after start comes after
-7 ms (zsh: 52 ms), the prompt of starship after 40 ms (zsh: 88 ms), a prompt after a
-command after 6.5 ms (zsh: 69 ms), and a key is drawn, with highlighting and suggestion,
-in about 0.1 ms (zsh: 3 ms).
+7 ms (zsh: 50 ms), the prompt of starship after 38 ms (zsh: 85 ms), a prompt after a
+command after 6.1 ms (zsh: 67 ms), and a key is drawn, with highlighting and suggestion,
+in about 0.1 ms (zsh: 2 ms).
 
 How it gets there:
 
@@ -145,13 +146,13 @@ How it gets there:
   another thread with a deadline of 10 ms, so a dead network mount in `PATH` does not freeze
   the line. A completion that carapace is slow to answer is dropped by the next key.
 - **One working thread, no async runtime.** A shell forks, and a fork with other threads
-  holding locks deadlocks; an event loop over `poll` does the waiting. Start-up makes 120
+  holding locks deadlocks; an event loop over `poll` does the waiting. Start-up makes 123
   system calls.
 - **Algorithms where they matter.** Pattern matching reads the text once with a bit set of
   the places it can be in, `read` takes a file in blocks and seeks back, the environment of a
   program is built once and reused until an exported variable changes, and the location of
   commands is remembered.
-- **`lto = "fat"`, one codegen unit, and optionally PGO**, which takes a sixth to
+- **`lto = "fat"`, one codegen unit, and optionally PGO**, which takes a tenth to
   two fifths off the time the interpreter needs.
 
 ## Building
