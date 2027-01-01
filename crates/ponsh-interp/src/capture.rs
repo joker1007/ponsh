@@ -343,12 +343,6 @@ impl Shell {
             .any(|(name, command)| name != "EXIT" && !command.is_empty())
     }
 
-    /// Whether a trap is set that runs when a subshell has ended.
-    fn awaits_children(&self) -> bool {
-        let trap = self.traps.get("CHLD");
-        trap.is_some_and(|command| !command.is_empty())
-    }
-
     /// Whether the word `name` runs the builtin of that name, and nothing shows or follows
     /// what the shell does around a command.
     fn runs_builtin(&self, name: &str) -> bool {

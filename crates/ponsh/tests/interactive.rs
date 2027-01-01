@@ -2302,6 +2302,107 @@ fn an_exec_that_fails_leaves_the_shell_and_its_terminal_usable() {
 }
 
 #[test]
+fn a_trap_for_children_that_starts_programs_leaves_the_prompt_usable() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("n=0; t() { n=$((n+1)); [ $n -lt 50 ] || trap - CHLD; }\r");
+    terminal.expect(PROMPT);
+    terminal.send("trap 't; x=$(/bin/echo run); /bin/echo $x:$n.' CHLD\r");
+    terminal.expect(PROMPT);
+    terminal.run("/bin/true; echo after:$n", "run:1.\r\nafter:1");
+    // One that ends at the prompt.
+    terminal.send("(/bin/sleep 0.1; echo over) &\r");
+    terminal.expect("over\r\n");
+    terminal.send("wait\r");
+    terminal.expect("run:2.");
+    terminal.expect(PROMPT);
+    terminal.send("trap - CHLD; echo less:$((n < 50))\r");
+    terminal.expect("\r\nless:1\r\n");
+    terminal.expect(PROMPT);
+}
+
+#[test]
+fn an_exit_in_a_trap_that_runs_at_the_prompt_ends_the_shell() {
+    for (signal, command) in [("USR1", "kill -USR1 $$; "), ("CHLD", "")] {
+        let home = home();
+        let mut terminal = Terminal::start(home.path());
+        terminal.send(&format!(
+            "trap 'echo bye:$?.' EXIT; trap 'exit 5' {signal}\r"
+        ));
+        terminal.expect(PROMPT);
+        // The child lives until the prompt is there.
+        terminal.send(&format!(
+            "({command}echo $((6*7)):$BASHPID.; exec sleep 0.2) &\r"
+        ));
+        terminal.expect("42:");
+        terminal.expect(".");
+        let output = String::from_utf8_lossy(terminal.session.output()).into_owned();
+        let (_, pid) = output.rsplit_once("42:").expect("the number was seen");
+        let (pid, _) = pid.split_once('.').expect("its end was seen");
+        let process = Path::new("/proc").join(pid);
+        let deadline = Instant::now() + TIMEOUT;
+        while process.exists() {
+            assert!(Instant::now() < deadline, "{signal}: it was not collected");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        terminal.send("echo reached:$((1))\r");
+        terminal.expect("\r\nbye:5.\r\n");
+        let closed = terminal.session.wait_for(b"never printed", 0, TIMEOUT);
+        assert!(matches!(closed, Err(WaitError::Closed)), "{closed:?}");
+        let output = String::from_utf8_lossy(terminal.session.output()).into_owned();
+        assert!(!output.contains("reached:1"), "{signal}: {output:?}");
+    }
+}
+
+#[test]
+fn an_exit_in_a_trap_that_runs_after_the_editor_ends_the_shell() {
+    let home = home();
+    let editor = home.path().join("editor");
+    std::fs::write(&editor, "#!/bin/sh\nkill -USR1 $PPID\n").expect("the editor is written");
+    let made = Command::new("chmod").arg("+x").arg(&editor).status();
+    assert!(made.is_ok_and(|status| status.success()), "chmod works");
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("VISUAL=./editor; trap 'echo bye:$?.' EXIT; trap 'exit 5' USR1\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo word\x18\x05");
+    terminal.expect("bye:5.");
+}
+
+#[test]
+fn an_exit_in_a_trap_ends_the_shell_while_it_starts() {
+    for action in [
+        "trap 'exit 5' USR1; kill -USR1 $$",
+        "trap 'exit 5' CHLD; /bin/true",
+    ] {
+        let home = home();
+        let startup = format!("{action}; echo reached:$((1))\necho reached:$((1))\n");
+        std::fs::write(home.path().join("rc"), startup).expect("the startup file is written");
+        let mut terminal =
+            Terminal::start_script(home.path(), "ponsh --rcfile rc -i; echo left:$?.");
+        terminal.expect("left:5.");
+        let output = String::from_utf8_lossy(terminal.session.output()).into_owned();
+        assert!(!output.contains("reached:1"), "{action}: {output:?}");
+    }
+}
+
+#[test]
+fn an_exit_in_a_trap_that_a_completion_runs_leaves_later_traps() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("f() { trap 'exit 3' CHLD; /bin/true; COMPREPLY=(); }; complete -F f cmd\r");
+    terminal.expect(PROMPT);
+    terminal.send("f2() { COMPREPLY=(word); }; complete -F f2 other\r");
+    terminal.expect(PROMPT);
+    // The function of the completion is given up, and the shell goes on.
+    terminal.send("cmd a\t");
+    terminal.send("\x15");
+    terminal.complete("other \t", "word");
+    terminal.send("\x15");
+    terminal.send("trap 'echo run:$((1))' CHLD; /bin/true\r");
+    terminal.expect("run:1\r\n");
+}
+
+#[test]
 fn a_trap_for_the_signal_of_the_background_does_not_hang_the_shell() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

@@ -5,6 +5,7 @@
 
 mod builtins;
 mod capture;
+mod child_trap;
 mod complete;
 mod computed;
 mod escape;

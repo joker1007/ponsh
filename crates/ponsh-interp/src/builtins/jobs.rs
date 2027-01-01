@@ -246,6 +246,8 @@ pub(super) fn disown(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 }
 
 pub(super) fn wait(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    // For children that ended while the trap ran: there may be none left to wait for.
+    shell.run_child_trap_in_wait()?;
     let mut operands = operands(args);
     let mut next = false;
     let mut variable = None;

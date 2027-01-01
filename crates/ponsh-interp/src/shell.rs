@@ -16,6 +16,7 @@ use ponsh_syntax::ast::{CaseChange, Command, HereDoc, ListItem, RedirectTarget};
 use ponsh_syntax::{AliasTable, Expanded, ParseOptions, Replacements, Script, Span};
 use ponsh_sys::Pid;
 
+use crate::child_trap::ChildEnds;
 use crate::computed::Computed;
 use crate::expand::{CaseScope, change_case};
 use crate::jobs::Jobs;
@@ -591,6 +592,8 @@ pub struct Shell {
     pub(crate) finished: Vec<(Pid, i32)>,
     /// How many children run with nothing waiting for them; see `reap`.
     pub(crate) unreaped: usize,
+    /// The children that the `CHLD` trap is still to run for.
+    pub(crate) child_ends: ChildEnds,
     /// Which children those are, in an interactive shell; see `collect_children`.
     pub(crate) unwatched: Vec<Pid>,
     /// Where commands were found in `PATH`.
@@ -726,6 +729,7 @@ impl Shell {
             environment: RefCell::new(None),
             finished: Vec::new(),
             unreaped: 0,
+            child_ends: ChildEnds::default(),
             unwatched: Vec::new(),
             command_paths: FastMap::default(),
             paths_stamp: 0,
