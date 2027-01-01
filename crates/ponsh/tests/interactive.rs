@@ -2413,6 +2413,63 @@ fn tab_asks_carapace_for_the_commands_it_knows() {
     terminal.run("completer", "completer carapace mytool");
 }
 
+/// A stand-in for carapace that lists where its words come from. What it knows of `gone`
+/// is no longer there when it is asked for by the place.
+const PLACED: &str = r#"#!/bin/sh
+sleep 0.15
+echo "$*" >> "$HOME/asked"
+case $1 in
+--list) [ -f "$HOME/.config/carapace/specs/mytool.yaml" ] &&
+        echo '{"mytool": [{"group": "user", "spec": "/specs/other.yaml"}]}' && exit
+        echo '{"mytool": [{"group": "unix"}], "other": [{"group": "user", "spec": "/specs/other.yaml"}],
+               "gone": [{"group": "user", "spec": "/specs/gone.yaml"}]}';;
+mytool@unix) echo '{"version":"v1","values":[{"value":"build"}]}';;
+--run) [ "$2" = /specs/other.yaml ] && echo '{"version":"v1","values":[{"value":"bundle"}]}';;
+gone) echo '{"version":"v1","values":[{"value":"bust"}]}';;
+esac
+"#;
+
+#[test]
+fn carapace_is_asked_for_a_command_by_where_its_words_come_from() {
+    let (home, tools) = (home(), home());
+    script(tools.path(), "carapace", PLACED);
+    let path = format!("{}:/usr/bin:/bin", tools.path().display());
+    let mut terminal = Terminal::start_with(home.path(), &[("PATH", &path)], PROMPT);
+    terminal.send("for name in mytool other gone; do eval \"$name() { echo got \\$*; }\"; done\r");
+    terminal.expect(PROMPT);
+    for (typed, completed) in [
+        ("mytool b\t", "build"),
+        ("other b\t", "bundle"),
+        // By its name alone, as the spec is gone, and the next time at once.
+        ("gone b\t", "bust"),
+        ("gone bu\t", "bust"),
+    ] {
+        // With the blank that follows it, which a suggestion from the history has not.
+        terminal.complete(typed, &format!("{completed} "));
+        terminal.run("", &format!("got {completed}"));
+    }
+    // A spec that comes later is found by the shell that runs.
+    let specs = home.path().join(".config/carapace/specs");
+    std::fs::create_dir_all(&specs).expect("a directory for specs");
+    std::fs::write(specs.join("mytool.yaml"), "name: mytool\n").expect("a spec");
+    terminal.complete("mytool bun\t", "bundle ");
+    terminal.run("", "got bundle");
+    let asked = std::fs::read_to_string(home.path().join("asked")).expect("what was asked");
+    assert_eq!(
+        asked.lines().collect::<Vec<_>>(),
+        [
+            "--list",
+            "mytool@unix export mytool b",
+            "--run /specs/other.yaml _carapace export other b",
+            "--run /specs/gone.yaml _carapace export gone b",
+            "gone export gone b",
+            "gone export gone bu",
+            "--list",
+            "--run /specs/other.yaml _carapace export mytool bun",
+        ]
+    );
+}
+
 #[test]
 fn keys_typed_right_after_the_one_that_completes_find_the_word_completed() {
     let (home, tools) = (home(), home());
@@ -2532,6 +2589,28 @@ fn a_listing_that_is_late_is_not_asked_for_over_and_over() {
     terminal.expect("xylophone");
     terminal.run("", "xylophone");
     terminal.run("wc -l < asked", "2");
+}
+
+#[test]
+fn a_listing_that_fails_is_asked_for_again_for_the_next_completion() {
+    let (home, tools) = (home(), home());
+    // As carapace does while a spec that it lists is half written.
+    let failing = CARAPACE.replace(
+        "if [ \"$1\" = --list ]; then\n",
+        "if [ \"$1\" = --list ]; then\n    [ -f \"$HOME/whole\" ] || exit 1\n",
+    );
+    script(tools.path(), "carapace", &failing);
+    let path = format!("{}:/usr/bin:/bin", tools.path().display());
+    let mut terminal = Terminal::start_with(home.path(), &[("PATH", &path)], PROMPT);
+    // Not by a command, which would suggest the name from the history.
+    std::fs::write(home.path().join("bundlefile"), "").expect("a file");
+    terminal.send("mytool() { echo \"got $*\"; }\r");
+    terminal.expect(PROMPT);
+    terminal.complete("mytool bun\t", "bundlefile");
+    terminal.run("", "got bundlefile");
+    std::fs::write(home.path().join("whole"), "").expect("a file");
+    terminal.complete("mytool bui\t", "build ");
+    terminal.run("", "got build");
 }
 
 #[test]
