@@ -18,6 +18,8 @@
 )]
 mod start;
 
+mod locale;
+
 use std::ffi::{CStr, c_int};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering, compiler_fence};
@@ -1001,6 +1003,9 @@ pub fn cpu_time(who: Who) -> CpuTime {
 /// A compiled POSIX extended regular expression, as `[[ text =~ regex ]]` uses.
 pub struct Regex {
     compiled: libc::regex_t,
+    /// The locale to match in, which is the one the expression was compiled in; `None` for
+    /// that of the process, where every byte is a character.
+    locale: Option<&'static locale::Locale>,
     /// How many parenthesized groups the expression has.
     groups: usize,
 }
@@ -1061,20 +1066,37 @@ pub enum Case {
     Insensitive,
 }
 
+/// What a character is to a [`Regex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    /// Every byte is one.
+    Bytes,
+    /// The characters of UTF-8. On a system without any locale for it, it is as `Bytes`.
+    Utf8,
+}
+
 impl Regex {
     /// Compiles `pattern`, or returns `None` if it is not a valid expression.
     #[must_use]
-    pub fn new(pattern: &CStr, case: Case) -> Option<Self> {
+    pub fn new(pattern: &CStr, case: Case, encoding: Encoding) -> Option<Self> {
+        let locale = match encoding {
+            Encoding::Bytes => None,
+            Encoding::Utf8 => locale::utf8(),
+        };
         let mut flags = libc::REG_EXTENDED;
         if case == Case::Insensitive {
             flags |= libc::REG_ICASE;
         }
         // SAFETY: an all-zero regex_t is a valid value for regcomp to overwrite.
         let mut compiled: libc::regex_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `compiled` is a valid place to write to and `pattern` is NUL-terminated.
-        let result = unsafe { libc::regcomp(&raw mut compiled, pattern.as_ptr(), flags) };
+        let result = {
+            let _in_locale = locale.map(locale::Locale::enter);
+            // SAFETY: `compiled` is a valid place to write to and `pattern` is NUL-terminated.
+            unsafe { libc::regcomp(&raw mut compiled, pattern.as_ptr(), flags) }
+        };
         (result == 0).then(|| Regex {
             compiled,
+            locale,
             groups: count_groups(pattern.to_bytes()),
         })
     }
@@ -1089,6 +1111,7 @@ impl Regex {
             rm_eo: -1,
         };
         let mut groups = vec![unset; self.groups + 1];
+        let _in_locale = self.locale.map(locale::Locale::enter);
         // SAFETY: `compiled` came from a successful regcomp, `text` is NUL-terminated and
         // `groups` is valid for writes of the count given.
         let result = unsafe {
@@ -1114,6 +1137,7 @@ impl Regex {
 
 impl Drop for Regex {
     fn drop(&mut self) {
+        let _in_locale = self.locale.map(locale::Locale::enter);
         // SAFETY: `compiled` came from a successful regcomp and is freed exactly once.
         unsafe { libc::regfree(&raw mut self.compiled) };
     }
@@ -2406,11 +2430,30 @@ mod tests {
 
     #[test]
     fn a_regex_reports_its_groups() {
-        let regex = Regex::new(c"^([a-z]+)-([0-9]+)?[()]$", Case::Sensitive).expect("valid");
+        let regex = Regex::new(
+            c"^([a-z]+)-([0-9]+)?[()]$",
+            Case::Sensitive,
+            Encoding::Bytes,
+        )
+        .expect("valid");
         let groups = regex.captures(c"abc-(").expect("matches");
         assert_eq!(groups, [Some((0, 5)), Some((0, 3)), None]);
         assert!(regex.captures(c"abc").is_none());
-        assert!(Regex::new(c"(", Case::Sensitive).is_none());
+        assert!(Regex::new(c"(", Case::Sensitive, Encoding::Bytes).is_none());
+    }
+
+    #[test]
+    fn a_regex_takes_the_characters_it_was_compiled_for() {
+        let compile = |encoding| Regex::new(c"^(.)", Case::Sensitive, encoding).expect("valid");
+        let bytes = compile(Encoding::Bytes);
+        let utf8 = compile(Encoding::Utf8);
+        let first = |regex: &Regex| regex.captures(c"\u{3042}").expect("matches")[1];
+        // A system without a locale for UTF-8 has only bytes.
+        let width = if locale::utf8().is_some() { 3 } else { 1 };
+        for _ in 0..2 {
+            assert_eq!(first(&bytes), Some((0, 1)));
+            assert_eq!(first(&utf8), Some((0, width)));
+        }
     }
 
     #[test]

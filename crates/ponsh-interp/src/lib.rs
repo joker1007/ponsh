@@ -15,6 +15,7 @@ mod interactive;
 mod jobs;
 mod line;
 mod redirect;
+mod regex;
 mod shell;
 mod shown;
 mod test;
