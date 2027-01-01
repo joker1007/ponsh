@@ -239,7 +239,8 @@ The first prompt has none before it to show, and waits for up to two
 seconds.
 Otherwise the prompt is \f[B]PS1\f[R], and \f[B]PS2\f[R] for further
 lines.
-Variables and commands in them are expanded, and these escapes:
+Variables and commands in them are expanded, unless
+\f[B]shopt \-u promptvars\f[R] is given, and these escapes:
 .IP \(bu 2
 \f[B]\(rsu\f[R]: The user, from \f[B]USER\f[R].
 .IP \(bu 2

@@ -165,8 +165,8 @@ With `PONSH_PROMPT=starship`, starship draws the prompt, a right prompt and the 
 further lines. The shell does not wait for it longer than `PONSH_PROMPT_WAIT` says: it
 shows the prompt as it was last, and corrects it when the new one is there. The first
 prompt has none before it to show, and waits for up to two seconds. Otherwise the prompt
-is `PS1`, and `PS2` for further lines. Variables and commands in them are expanded, and
-these escapes:
+is `PS1`, and `PS2` for further lines. Variables and commands in them are expanded, unless
+`shopt -u promptvars` is given, and these escapes:
 
 - `\u`: The user, from `USER`.
 - `\h`, `\H`: The host, up to the first dot or in full.

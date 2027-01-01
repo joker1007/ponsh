@@ -184,6 +184,9 @@ pub(crate) enum Mode {
     },
     /// An arithmetic expression.
     Arith(ArithEnd),
+    /// The text of a prompt: as inside double quotes, except that a double quote stands for
+    /// itself, and so ended only by the parser's input limit.
+    Prompt,
     /// The body of an unquoted here-document, ended by the parser's input limit.
     HereDoc,
 }
@@ -985,7 +988,7 @@ impl<S: Text> Parser<S> {
                         break;
                     }
                 }
-                Mode::HereDoc => {}
+                Mode::Prompt | Mode::HereDoc => {}
             }
 
             let in_double = matches!(
@@ -1035,7 +1038,7 @@ impl<S: Text> Parser<S> {
                     self.pos = start + close + 2;
                     Some(WordPartKind::SingleQuoted)
                 }
-                b'"' if mode != Mode::HereDoc => {
+                b'"' if !matches!(mode, Mode::Prompt | Mode::HereDoc) => {
                     self.pos += 1;
                     Some(WordPartKind::DoubleQuoted(self.double_quoted(start)?))
                 }
@@ -1051,6 +1054,7 @@ impl<S: Text> Parser<S> {
                 }
                 b'$' => {
                     let quoting = match mode {
+                        Mode::Prompt => Quoting::Double,
                         Mode::DoubleQuote if !self.in_heredoc => Quoting::Double,
                         Mode::DoubleQuote | Mode::HereDoc => Quoting::Text,
                         Mode::Param { quoting, .. } if single => quoting.in_single(),
@@ -1114,7 +1118,7 @@ impl<S: Text> Parser<S> {
             return Backslash::Continuation;
         }
         let escapable = match mode {
-            Mode::DoubleQuote => matches!(next, b'$' | b'`' | b'"' | b'\\'),
+            Mode::DoubleQuote | Mode::Prompt => matches!(next, b'$' | b'`' | b'"' | b'\\'),
             Mode::HereDoc => matches!(next, b'$' | b'`' | b'\\'),
             Mode::Normal
             | Mode::Regex

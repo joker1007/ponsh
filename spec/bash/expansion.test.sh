@@ -613,3 +613,69 @@ behind a colon
 /h:/h
 /h:b
 ## END
+
+#### quotes in the commands and expansions of a prompt
+v=abc PS1=
+p() { for PS1; do echo "[${PS1@P}]"; done; }
+p '$(echo "a  b")' '"$(echo "a  b")"' '`echo "a  b"`' '`echo \"a  b\"`' '$(/bin/sh -c "exit 3")x'
+p '$(echo "$(echo "x  y")")' "$(printf %s '$(echo ' "'a\"b'" ')')" '$(echo ")")' '$(echo "\"")' '\[$(echo "a  b")\]c'
+p '${n:-"a  b"}' '"${n:-"a  b"}"' '${v:+"}"}' '${v/"a"/"}  "}' '${v#"a"}' "\${n:-'a  b'}" '${n:-"$(echo "k  l")"}'
+p 'a"b"c' '\"' '\\"' '"' 'a\' '"\' '$"hi"' '\$(echo "a")' '\\$v' '\042x\042' '$((1+"2"))"'
+p '$(printf "%s\n" "a  b")' '$(printf "a\nb")' '$(case a in a) echo "x  y";; esac)"z"'
+p '$(cat <<"E"
+"q"  $v
+E
+)'
+## STDOUT:
+[a  b]
+["a  b"]
+[a  b]
+["a b"]
+[x]
+[x  y]
+[a"b]
+[)]
+["]
+[a  bc]
+[a  b]
+["a  b"]
+[}]
+[}  bc]
+[bc]
+['a  b']
+[k  l]
+[a"b"c]
+["]
+["]
+["]
+[a\]
+["\]
+[$"hi"]
+[$(echo "a")]
+[$v]
+["x"]
+[3"]
+[a  b]
+[a
+b]
+[x  y"z"]
+["q"  $v]
+## END
+
+#### the directory in a prompt is text, whatever its name has
+mkdir 'a"b' 'c$v`d' 'e\f'; v=abc; PS1='\W $(echo "\W") ${v:+"\W"} $(echo \W)'
+for d in 'a"b' 'c$v`d' 'e\f'; do (cd "$d"; echo "${PS1@P}"); done
+## STDOUT:
+a"b a"b a"b a"b
+c$v`d c$v`d c$v`d c$v`d
+e\f e\f e\f e\f
+## END
+
+#### without promptvars a prompt is not expanded
+shopt -u promptvars; v=abc; mkdir 'a"$v'; cd 'a"$v'
+PS1='"\W" $v \$v \\$v `echo` $(echo "x") \044v\$ \[x\]\"'; echo "${PS1@P}"
+shopt -s promptvars; PS1='$v'; echo "${PS1@P}"
+## STDOUT:
+"a"$v" $v $v \$v `echo` $(echo "x") $v$ x\"
+abc
+## END

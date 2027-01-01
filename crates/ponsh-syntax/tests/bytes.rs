@@ -1,7 +1,7 @@
 //! Checks that the parser takes sources that are not text.
 
 use ponsh_syntax::ast::CommandKind;
-use ponsh_syntax::{parse, print_command, print_function};
+use ponsh_syntax::{ParseOptions, parse, parse_prompt, print_command, print_function};
 use proptest::prelude::*;
 
 #[test]
@@ -60,6 +60,15 @@ proptest! {
                 let printed = print_command(command, &script.heredocs, &source);
                 prop_assert!(parse(&printed).is_ok(), "printed form {:?} of {:?}", printed, source);
             }
+        }
+    }
+
+    /// The text of a prompt is read to its end or refused.
+    #[test]
+    fn any_bytes_are_read_as_a_prompt_or_refused(pieces in prop::collection::vec(piece(), 0..24)) {
+        let source = pieces.concat();
+        if let Ok((text, _)) = parse_prompt(&source, ParseOptions::default()) {
+            prop_assert_eq!(text.span.bytes(&source), &source);
         }
     }
 }

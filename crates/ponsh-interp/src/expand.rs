@@ -707,6 +707,30 @@ impl Shell {
         Ok(fields.finish().pop().unwrap_or_default().text)
     }
 
+    /// The text of a prompt, which `ponsh_syntax::parse_prompt` has read.
+    pub(crate) fn expand_prompt_text(&mut self, chunk: &Chunk, text: &Word) -> Exec<Bytes> {
+        let ifs = self.ifs();
+        let cx = Cx {
+            chunk,
+            ifs: &ifs,
+            quoted: true,
+            split_literals: false,
+            tildes: Tildes::AtStart,
+        };
+        let mut fields = Fields::new(false);
+        for part in &text.parts {
+            if matches!(part.kind, WordPartKind::Backquote) {
+                // There are no quotes around it, so a `\"` in it is left to the command.
+                let raw = &chunk.source[part.span.range()];
+                let output = self.backquote(&raw[1..raw.len() - 1], false)?;
+                Self::emit(cx, &output, &mut fields);
+            } else {
+                self.part_into(cx, part, &mut fields)?;
+            }
+        }
+        Ok(fields.finish().pop().unwrap_or_default().text)
+    }
+
     /// Evaluates `text` as an arithmetic expression, for a command that fails if there is
     /// an error in it: that is reported, and the value is `None` and the status 1.
     pub(crate) fn try_arith(&mut self, text: &[u8]) -> Exec<Option<i64>> {

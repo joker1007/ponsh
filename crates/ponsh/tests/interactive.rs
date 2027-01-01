@@ -1090,6 +1090,32 @@ fn the_startup_file_and_the_prompt_escapes_are_used() {
     terminal.expect("~/sub:hello");
 }
 
+#[test]
+fn quotes_in_the_commands_of_a_prompt_are_quotes() {
+    let home = home();
+    std::fs::write(
+        home.path().join(".ponshrc"),
+        "ll() { echo \"$#:$1\"; }; alias al=ll\n\
+         PROMPT_COMMAND='last=\"<$?  $?>\"'\n\
+         PS1='\\[\\e[1m\\]\"$(ll \"a  b\")\" ${last:+\"$last\"} $(al \"c  d\")\\[\\e[0m\\] ready> '\n\
+         PS2='$(ll \"more  $(echo \"to  come\")\")`echo \"  \"`> '\n",
+    )
+    .expect("the scratch directory is writable");
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("\r");
+    terminal.expect("\x1b[1m\"1:a  b\" <0  0> 1:c  d\x1b[0m ready> ");
+    // What a prompt runs leaves the status alone.
+    terminal.send("PS1='$(/bin/sh -c \"exit 3\")'$PS1; false\r");
+    terminal.expect("\x1b[1m\"1:a  b\" <1  1> 1:c  d\x1b[0m ready> ");
+    terminal.send("echo \"one\r");
+    terminal.expect("1:more  to  come  > ");
+    terminal.send("two\"\r");
+    terminal.expect("\r\none\r\ntwo\r\n");
+    terminal.expect("ready> ");
+    terminal.send("shopt -u promptvars; PS1='$(ll \"a\") \\$ '\r");
+    terminal.expect("$(ll \"a\") $ ");
+}
+
 const RIGHT: &str = "\x1b[C";
 const CTRL_R: &str = "\x12";
 const CTRL_X: &str = "\x18";
