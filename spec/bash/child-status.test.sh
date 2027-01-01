@@ -1,4 +1,5 @@
-# How the status of a child gets to the shell where the signal for children is ignored.
+# How the status of a child gets to the shell where the signal for children is ignored, and where
+# the shell waits for other children before.
 
 ## dialect: bash
 
@@ -114,4 +115,59 @@ c
 5
 1 0
 1
+## END
+
+#### the commands of a pipeline whose last one waits in the shell
+shopt -s lastpipe
+/bin/false | { /bin/sleep 0.05 & wait; }; echo ${PIPESTATUS[*]}
+(exit 3) | (exit 4) | { /bin/sleep 0.05 & wait $!; (exit 5); }; echo ${PIPESTATUS[*]} $?
+(/bin/sleep 0.1; exit 3) | { (exit 4) & wait $!; echo $?; }; echo ${PIPESTATUS[*]}
+(kill -TERM $BASHPID) | { /bin/sleep 0.05 & wait; }; echo ${PIPESTATUS[*]}
+(exit 3) | while :; do /bin/sleep 0.05 & wait; break; done; echo ${PIPESTATUS[*]}
+(exit 3) | { /bin/cat <(/bin/sleep 0.05; echo a); :; /bin/cat <(echo b); }; echo ${PIPESTATUS[*]}
+## STDOUT:
+1 0
+3 4 5 5
+4
+3 0
+143 0
+3 0
+a
+b
+3 0
+## END
+
+#### the same with pipefail, in a function and within another such pipeline
+shopt -s lastpipe; set -o pipefail
+(exit 3) | (exit 5) | { /bin/sleep 0.05 & wait; /bin/true; }; echo $?
+f() { (exit 4) | { /bin/sleep 0.05 & wait; }; echo ${PIPESTATUS[*]}; }
+(exit 3) | f; echo ${PIPESTATUS[*]}
+(exit 3) | { (exit 4) | { /bin/sleep 0.05 & wait; }; echo ${PIPESTATUS[*]}; /bin/sleep 0.02 & wait; }
+echo ${PIPESTATUS[*]}
+(exit 3) | { (/bin/sleep 0.05 & wait; (exit 4) | { /bin/sleep 0.05 & wait; }; echo ${PIPESTATUS[*]}); }
+echo ${PIPESTATUS[*]}
+! (exit 3) | { /bin/sleep 0.05 & wait; }; echo $? ${PIPESTATUS[*]}
+## STDOUT:
+5
+4 0
+3 0
+4 0
+3 0
+4 0
+3 0
+0 3 0
+## END
+
+#### what runs in the background is not lost to the commands of such a pipeline
+shopt -s lastpipe
+(exit 7) & before=$!
+(exit 3) | (exit 4) | { /bin/sleep 0.2 & /bin/sleep 0.05; :; :; }; echo ${PIPESTATUS[*]}
+jobs -r | wc -l
+wait $before; echo $?
+wait; jobs; echo $?
+## STDOUT:
+3 4 0
+1
+7
+0
 ## END

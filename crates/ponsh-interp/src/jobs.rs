@@ -39,6 +39,13 @@ pub(crate) struct Process {
     pub(crate) status: Option<WaitStatus>,
 }
 
+impl Process {
+    /// One that runs.
+    pub(crate) fn new(pid: Pid) -> Self {
+        Process { pid, status: None }
+    }
+}
+
 /// What a job is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
@@ -72,10 +79,7 @@ impl Job {
         Job {
             id: 0,
             group,
-            processes: pids
-                .iter()
-                .map(|&pid| Process { pid, status: None })
-                .collect(),
+            processes: pids.iter().copied().map(Process::new).collect(),
             command,
             reported: true,
             modes: None,
@@ -732,19 +736,24 @@ impl Shell {
         command: impl FnOnce() -> String,
     ) -> Exec<Vec<i32>> {
         if launch.group().is_none() {
-            return Ok(self.wait_foreground(launch.pids));
+            return Ok(self.wait_foreground(launch.pids.into_iter().map(Process::new)));
         }
         self.foreground(Job::new(launch.group(), &launch.pids, command()))
     }
 
-    /// Waits for `pids`, which run in the foreground in the group of the shell, and returns the
-    /// exit status of each.
-    pub(crate) fn wait_foreground(&mut self, pids: impl IntoIterator<Item = Pid>) -> Vec<i32> {
+    /// Waits for `processes`, which run in the foreground in the group of the shell, and returns
+    /// the exit status of each. It may be known already.
+    pub(crate) fn wait_foreground(
+        &mut self,
+        processes: impl IntoIterator<Item = Process>,
+    ) -> Vec<i32> {
         let mut interrupted = false;
-        let statuses = pids
+        let statuses = processes
             .into_iter()
-            .map(|pid| {
-                let status = self.wait_process(pid);
+            .map(|process| {
+                let status = process
+                    .status
+                    .unwrap_or_else(|| self.wait_process(process.pid));
                 interrupted |= status == WaitStatus::Signaled(ponsh_sys::SIGINT);
                 status.code()
             })
@@ -895,6 +904,19 @@ impl Shell {
     /// Notes the change of state `status` of the child `pid`, which nothing was waiting
     /// for.
     fn record(&mut self, pid: Pid, status: WaitStatus) {
+        // One that has ended already is not looked at: another process may have its number.
+        let ahead = self
+            .ahead
+            .iter()
+            .position(|process| process.pid == pid && process.status.is_none());
+        if let Some(at) = ahead {
+            // The pipeline waits for it to end, whatever else it does.
+            if matches!(status, WaitStatus::Exited(_) | WaitStatus::Signaled(_)) {
+                self.ahead[at].status = Some(status);
+                self.background_ended(pid);
+            }
+            return;
+        }
         if matches!(status, WaitStatus::Exited(_) | WaitStatus::Signaled(_)) {
             self.unreaped = self.unreaped.saturating_sub(1);
             self.unwatched.retain(|&unwatched| unwatched != pid);
@@ -966,6 +988,19 @@ impl Shell {
                 if let Some(id) = oldest {
                     self.forget(id);
                 }
+            }
+        }
+    }
+
+    /// Collects the commands of a pipeline that have ended while its last one still runs in the
+    /// shell, as their signals say that some have.
+    pub(crate) fn collect_ahead(&mut self) {
+        for at in 0..self.ahead.len() {
+            let Process { pid, status: None } = self.ahead[at] else {
+                continue;
+            };
+            if let Ok(Some((pid, status))) = ponsh_sys::wait_change(Some(pid), Wait::Poll) {
+                self.record(pid, status);
             }
         }
     }

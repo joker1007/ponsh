@@ -25,7 +25,7 @@ use ponsh_sys::{Fd, Fork, Strings, Who};
 use crate::builtins;
 use crate::capture::Started;
 use crate::child_trap::ChildEnds;
-use crate::jobs::{Ground, Launch};
+use crate::jobs::{Ground, Launch, Process};
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{
     Chunk, Commands, Exec, Flow, Function, Interrupted, Position, Shell, TrapStatus,
@@ -670,6 +670,7 @@ impl Shell {
         // The jobs can still be listed and signalled, though no longer waited for.
         self.finished.clear();
         self.unreaped = 0;
+        self.ahead.clear();
         self.unwatched.clear();
         self.child_ends = ChildEnds::default();
         // Traps are not inherited, except that ignored signals stay ignored, and those for
@@ -922,8 +923,11 @@ impl Shell {
         let mut input: Option<Fd> = None;
         for (index, command) in parts(pipeline).enumerate() {
             if in_shell && index == pipeline.rest.len() {
+                let outer = self.ahead.len();
+                self.ahead.extend(launch.pids.into_iter().map(Process::new));
                 let result = self.run_last_pipe(chunk, command, input);
-                let mut statuses = self.wait_launch(launch, || pipeline_text(chunk, pipeline))?;
+                let ahead = self.ahead.split_off(outer);
+                let mut statuses = self.wait_foreground(ahead);
                 statuses.push(self.status);
                 self.set_pipe_status(statuses);
                 return result;

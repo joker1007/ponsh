@@ -62,6 +62,18 @@ fn the_last_child_that_a_wait_is_for_may_end_while_the_trap_runs() {
 }
 
 #[test]
+fn it_runs_for_a_pipeline_whose_last_command_waits_in_the_shell() {
+    // Bash loses count now and then, where several end at once.
+    for waits in ["/bin/sleep 0.1", "/bin/sleep 0.1 & wait"] {
+        let script = format!(
+            "shopt -s lastpipe; trap t CHLD
+            (exit 3) | (exit 4) | {{ {waits}; echo $n; }}; echo ${{PIPESTATUS[*]}} $n"
+        );
+        assert_eq!(output(&script), "3\n3 4 0 3\n", "{waits}");
+    }
+}
+
+#[test]
 fn a_shell_that_outlives_an_exec_learns_how_its_children_end() {
     // The signal is ignored for the program that was to take its place, and not for the shell.
     let script = "shopt -s execfail; trap '' CHLD; cd \"$(mktemp -d)\"

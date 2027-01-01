@@ -19,7 +19,7 @@ use ponsh_sys::Pid;
 use crate::child_trap::ChildEnds;
 use crate::computed::Computed;
 use crate::expand::{CaseScope, change_case};
-use crate::jobs::Jobs;
+use crate::jobs::{Jobs, Process};
 use crate::targets::{Assigned, Referent, Route};
 use crate::util::{Bytes, FastMap, int_bytes, is_name, lossy, parse_int};
 use crate::vars::{Temporary, Value, Var, Vars};
@@ -626,6 +626,9 @@ pub struct Shell {
     pub(crate) finished: Vec<(Pid, i32)>,
     /// How many children run with nothing waiting for them; see `reap`.
     pub(crate) unreaped: usize,
+    /// The commands of pipelines whose last command runs in the shell right now, those of the
+    /// outermost pipeline first. What the shell collects of them meanwhile is noted here.
+    pub(crate) ahead: Vec<Process>,
     /// The children that the `CHLD` trap is still to run for.
     pub(crate) child_ends: ChildEnds,
     /// Which children those are, in an interactive shell; see `collect_children`.
@@ -765,6 +768,7 @@ impl Shell {
             environment: RefCell::new(None),
             finished: Vec::new(),
             unreaped: 0,
+            ahead: Vec::new(),
             child_ends: ChildEnds::default(),
             unwatched: Vec::new(),
             command_paths: FastMap::default(),
