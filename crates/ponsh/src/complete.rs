@@ -2,13 +2,13 @@
 //! itself for what it knows best, from the program carapace unless it is turned off, from
 //! what `complete` has set up as in bash, and at last from the names of files.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ponsh_complete::colors::{FileKind, LsColors};
 use ponsh_complete::parse::{self, Role};
@@ -85,8 +85,11 @@ enum From {
 /// Makes completions, and keeps what it has found out between them.
 #[derive(Debug, Default)]
 pub(crate) struct Completer {
-    /// The commands carapace has words for, once it was asked.
-    known: Option<HashSet<String>>,
+    /// The commands carapace has words for, once it was asked, each with the arguments
+    /// that it is asked about the command with.
+    known: Option<HashMap<String, Vec<String>>>,
+    /// What carapace listed them from.
+    listed_from: ListedFrom,
     /// The value of `LS_COLORS` that was read last, with what it says.
     colors: Option<(Vec<u8>, LsColors)>,
     /// The run of carapace whose answer is waited for.
@@ -97,6 +100,33 @@ pub(crate) struct Completer {
     /// Whether what carapace lists was given up for the completion that is being made.
     /// It is asked for again for the next one.
     unlisted: bool,
+}
+
+/// What the list of carapace depends on, to find out when it has to be made again.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ListedFrom {
+    /// When something was last added to or taken from the directories that the user
+    /// configures carapace with.
+    modified: [Option<SystemTime>; 3],
+    variables: [Option<String>; 2],
+}
+
+impl ListedFrom {
+    fn now(shell: &Shell) -> Self {
+        let configured = text_of(shell, "XDG_CONFIG_HOME").filter(|home| !home.is_empty());
+        let config = configured.map_or_else(
+            || Path::new(&text_of(shell, "HOME").unwrap_or_default()).join(".config"),
+            PathBuf::from,
+        );
+        let modified = |name: &str| {
+            let directory = config.join("carapace").join(name).metadata();
+            directory.and_then(|directory| directory.modified()).ok()
+        };
+        ListedFrom {
+            modified: ["specs", "overlays", "choices"].map(modified),
+            variables: ["CARAPACE_EXCLUDES", "CARAPACE_BRIDGES"].map(|name| text_of(shell, name)),
+        }
+    }
 }
 
 /// A run of carapace that has not ended. It is stopped when it is dropped.
@@ -217,8 +247,17 @@ impl Completer {
     }
 
     /// Whether carapace has words for the command `name`. What it lists is asked for
-    /// once; an answer that did not come in time is asked for again the next time.
+    /// once, and again when the user has changed what it is made from; an answer that did
+    /// not come in time is asked for again the next time.
     fn knows(&mut self, shell: &Shell, name: &str) -> bool {
+        // Not while an answer is waited for, which the same question is put again for.
+        if self.asking.is_none() {
+            let now = ListedFrom::now(shell);
+            if self.listed_from != now {
+                self.known = None;
+                self.listed_from = now;
+            }
+        }
         if self.known.is_none() {
             if self.unlisted {
                 return false;
@@ -236,7 +275,7 @@ impl Completer {
         }
         self.known
             .as_ref()
-            .is_some_and(|known| known.contains(name))
+            .is_some_and(|known| known.contains_key(name))
     }
 
     fn colors(&mut self, shell: &Shell) -> &LsColors {
@@ -464,14 +503,26 @@ impl Completer {
         if self.waiting || !(known || bridged) {
             return None;
         }
-        let mut args = vec![name, "export"];
-        args.push(name);
+        let asked_with = self.known.as_ref().and_then(|known| known.get(name));
+        let asked_with = asked_with.cloned().unwrap_or_else(|| vec![name.to_owned()]);
+        let mut args: Vec<&str> = asked_with.iter().map(String::as_str).collect();
+        args.extend(["export", name]);
         args.extend(words[1..].iter().map(String::as_str));
         args.push(current);
         let Said::Answered(answer) = self.carapace(shell, &args) else {
             return None;
         };
-        let mut candidates = carapace::candidates(&answer).ok()?;
+        let answered = carapace::candidates(&answer).ok();
+        if answered.is_none()
+            && let Some(known) = &mut self.known
+            && asked_with != [name]
+        {
+            // Its words are not where they were when carapace listed them, so it is left
+            // to carapace to find them, from now on.
+            known.insert(name.to_owned(), vec![name.to_owned()]);
+            return self.of_carapace(shell, words, current, start);
+        }
+        let mut candidates = answered?;
         if candidates.is_empty() && !known {
             return None;
         }

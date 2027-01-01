@@ -197,12 +197,48 @@ fn a_style_that_is_no_color_is_left_out() {
 
 #[test]
 fn the_commands_of_carapace_are_read_from_either_listing() {
+    let named = |name: &str| (name.to_owned(), vec![name.to_owned()]);
     let lines = "git  the stupid content tracker\ntar  an archiver\n";
-    assert_eq!(carapace::commands(lines), ["git", "tar"]);
-    let object = r#"{"git": [{"name": "git", "group": "common"}], "tar": []}"#;
-    assert_eq!(carapace::commands(object), ["git", "tar"]);
-    assert_eq!(carapace::commands("{ not json"), Vec::<String>::new());
-    assert_eq!(carapace::commands(""), Vec::<String>::new());
+    assert_eq!(carapace::commands(lines), [named("git"), named("tar")]);
+    let object = r#"{"git": [{"name": "git"}], "tar": []}"#;
+    assert_eq!(carapace::commands(object), [named("git"), named("tar")]);
+    assert_eq!(carapace::commands("{ not json"), []);
+    assert_eq!(carapace::commands(""), []);
+}
+
+#[test]
+fn carapace_is_asked_in_the_way_that_reads_the_fewest_specs() {
+    let asked_with = |entries: &str| {
+        let listing = format!(r#"{{"tool": {entries}}}"#);
+        let mut commands = carapace::commands(&listing);
+        assert_eq!(commands.len(), 1, "{listing}");
+        commands.remove(0).1
+    };
+    // A command that is built in is looked up in its group, which has no specs in it.
+    assert_eq!(asked_with(r#"[{"group": "unix"}]"#), ["tool@unix"]);
+    assert_eq!(
+        asked_with(r#"[{"group": "bridge", "variant": "cobra"}]"#),
+        ["tool/cobra@bridge"]
+    );
+    // One with a spec is completed from that file alone.
+    assert_eq!(
+        asked_with(r#"[{"group": "user", "spec": "/s/tool.yaml"}]"#),
+        ["--run", "/s/tool.yaml", "_carapace"]
+    );
+    // The first is the one that carapace would choose.
+    assert_eq!(
+        asked_with(r#"[{"group": "user", "spec": "/s/tool.yaml"}, {"group": "common"}]"#),
+        ["--run", "/s/tool.yaml", "_carapace"]
+    );
+    // What an overlay adds to a spec is lost when the file is run.
+    assert_eq!(
+        asked_with(r#"[{"group": "user", "spec": "/s/tool.yaml", "overlay": "/o/tool.yaml"}]"#),
+        ["tool"]
+    );
+    assert_eq!(
+        asked_with(r#"[{"group": "common", "overlay": "/o/tool.yaml"}]"#),
+        ["tool@common"]
+    );
 }
 
 #[test]

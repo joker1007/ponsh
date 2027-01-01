@@ -61,21 +61,50 @@ pub fn style(names: &str) -> String {
     codes.join(";")
 }
 
-/// The commands that `carapace --list` names in `listing`. Newer versions write an object
-/// with a member for each command, and older ones a line for each that starts with its
-/// name.
+/// The commands that `carapace --list` names in `listing`, each with the arguments that
+/// carapace is asked about it with, before `export`. Newer versions write an object with a
+/// member for each command, and older ones a line for each that starts with its name.
+///
+/// Asked about a command by its name alone, carapace reads every spec of the user to look
+/// for it, which takes longer than all else it does once there are many. So it is told
+/// where the words are, if the listing says so.
 #[must_use]
-pub fn commands(listing: &str) -> Vec<String> {
+pub fn commands(listing: &str) -> Vec<(String, Vec<String>)> {
+    let by_name = |name: &str| (name.to_owned(), vec![name.to_owned()]);
     if !listing.trim_start().starts_with('{') {
         let names = listing
             .lines()
             .filter_map(|line| line.split_whitespace().next());
-        return names.map(str::to_owned).collect();
+        return names.map(by_name).collect();
     }
-    match json::parse(listing) {
-        Ok(Value::Object(members)) => members.into_iter().map(|(name, _)| name).collect(),
-        _ => Vec::new(),
+    let Ok(Value::Object(members)) = json::parse(listing) else {
+        return Vec::new();
+    };
+    let commands = members.into_iter().map(|(name, entries)| {
+        // The first is the one that carapace chooses for the name.
+        let entry = entries.as_array().and_then(<[Value]>::first);
+        let asked_with = entry.and_then(|entry| placed(&name, entry));
+        let asked_with = asked_with.unwrap_or_else(|| vec![name.clone()]);
+        (name, asked_with)
+    });
+    commands.collect()
+}
+
+/// The arguments that ask about the command `name` by the place that `entry` of the
+/// listing gives for its words, unless only its name will do.
+fn placed(name: &str, entry: &Value) -> Option<Vec<String>> {
+    let text = |member: &str| entry.get(member).and_then(Value::as_str);
+    if let Some(spec) = text("spec") {
+        // An overlay is not looked at when a spec is run.
+        return text("overlay")
+            .is_none()
+            .then(|| ["--run", spec, "_carapace"].map(str::to_owned).to_vec());
     }
+    let group = text("group")?;
+    Some(vec![match text("variant") {
+        Some(variant) => format!("{name}/{variant}@{group}"),
+        None => format!("{name}@{group}"),
+    }])
 }
 
 /// The candidates in the answer `answer`.
