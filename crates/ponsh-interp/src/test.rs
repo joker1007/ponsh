@@ -4,11 +4,12 @@ use std::cmp::Ordering;
 use std::fs::{self, Metadata};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-use ponsh_pattern::Pattern;
+use ponsh_pattern::{Charset, Pattern};
 use ponsh_syntax::ast::CondExpr;
-use ponsh_sys::{Access, Case, Regex};
+use ponsh_sys::{Access, Case, Encoding};
 
 use crate::fields::Field;
+use crate::regex::compile_for;
 use crate::shell::{Chunk, Exec, Shell};
 use crate::util::{Bytes, c_string, lossy, os_str, parse_int};
 
@@ -283,7 +284,14 @@ impl Shell {
         } else {
             Case::Sensitive
         };
-        let Some(compiled) = Regex::new(&c_string(regex), case) else {
+        // In plain ASCII the characters are the bytes, and matching those is faster.
+        let is_ascii = text.is_ascii() && regex.is_ascii();
+        let encoding = if is_ascii || self.vars.charset() == Charset::Bytes {
+            Encoding::Bytes
+        } else {
+            Encoding::Utf8
+        };
+        let Some(compiled) = compile_for(text, regex, case, encoding) else {
             self.report(format_args!("{}: invalid regular expression", lossy(regex)));
             return Ok(Verdict::Invalid);
         };

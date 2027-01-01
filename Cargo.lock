@@ -375,6 +375,7 @@ dependencies = [
  "ponsh-pattern",
  "ponsh-syntax",
  "ponsh-sys",
+ "proptest",
 ]
 
 [[package]]

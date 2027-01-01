@@ -25,3 +25,6 @@ ponsh-line = { path = "../ponsh-line" }
 ponsh-pattern = { path = "../ponsh-pattern" }
 ponsh-syntax = { path = "../ponsh-syntax" }
 ponsh-sys = { path = "../ponsh-sys" }
+
+[dev-dependencies]
+proptest = "1.12.0"

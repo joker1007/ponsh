@@ -196,10 +196,15 @@ The default is 100000, and a negative number means all.
 which the first that is not empty counts.
 In the locales \f[B]C\f[R] and \f[B]POSIX\f[R] each byte of a value is a
 character to the script: for the length and the parts of a value,
-patterns, the case of letters and \f[B]read \-n\f[R].
+patterns, the regular expressions of \f[B]=\(ti\f[R], the case of
+letters and \f[B]read \-n\f[R].
 In any other, and if none is set, the characters are those of UTF\-8.
-The line editor always takes them as UTF\-8, and the regular expressions
-of \f[B]=\(ti\f[R] always match bytes.
+The line editor always takes them as UTF\-8.
+The order of letters is that of Unicode in every locale, so
+\f[B][a\-z]\f[R] has no \f[B]é\f[R], and \f[B][ぁ\-ん]\f[R] can be
+written.
+Where the system has no locale for UTF\-8, \f[B]=\(ti\f[R] matches
+bytes.
 .IP \(bu 2
 \f[B]LS_COLORS\f[R]: The colors of files in the completion menu.
 .IP \(bu 2

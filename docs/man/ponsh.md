@@ -139,9 +139,11 @@ change what the interactive shell does. They need not be exported.
   number means all.
 - `LC_ALL`, `LC_CTYPE`, `LANG`: The locale, of which the first that is not empty counts.
   In the locales `C` and `POSIX` each byte of a value is a character to the script: for
-  the length and the parts of a value, patterns, the case of letters and `read -n`. In any
-  other, and if none is set, the characters are those of UTF-8. The line editor always
-  takes them as UTF-8, and the regular expressions of `=~` always match bytes.
+  the length and the parts of a value, patterns, the regular expressions of `=~`, the case
+  of letters and `read -n`. In any other, and if none is set, the characters are those of
+  UTF-8. The line editor always takes them as UTF-8. The order of letters is that of
+  Unicode in every locale, so `[a-z]` has no `é`, and `[ぁ-ん]` can be written. Where the
+  system has no locale for UTF-8, `=~` matches bytes.
 - `LS_COLORS`: The colors of files in the completion menu.
 - `PONSH_COLORS`: The colors of the line editor. See [ponshline(1)](ponshline.md).
 - `PONSH_COMPLETE_WAIT`: How many milliseconds completion waits for carapace. The
