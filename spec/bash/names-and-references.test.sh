@@ -824,3 +824,234 @@ ran
 1
 0
 ## END
+
+#### a reference of a function with the name of its target stands for the global variable
+f() { local -n v=$1; echo "[$v]"; v=new; echo "[$v]"; }; v=old; f v 2> /dev/null; echo "$v"
+unset v; f v 2> /dev/null; echo "$v"
+f() { declare -n v=$1; v+=x; ((v2 = 1)); read w <<< "$v"; printf -v v '%s-%s' "$v" "$w"; }; v=a; f v 2> /dev/null; echo "$v"
+f() { local -n v=$1; ((v++)); ((v += 3)); : "${w:=$v}"; echo "$((v * 2)) $w"; }; v=1; unset w; f v 2> /dev/null; echo "$v"
+f() { local -n v=$1; for v in a b; do echo "$v"; done; }; f v 2> /dev/null; echo "$v"
+f() { local -n v=$1; echo "${v+set} ${v:-none} ${#v} ${v#b}"; [[ -v v ]]; echo $?; }; f v 2> /dev/null; unset v; f v 2> /dev/null
+f() { local -n v=$1; set -u; echo "$v"; }; v=set; f v 2> /dev/null
+## STDOUT:
+[old]
+[new]
+new
+[]
+[new]
+new
+ax-ax
+10 5
+5
+a
+b
+b
+set b 1 
+0
+ none 0 
+1
+set
+## END
+
+#### a reference to an array of its own name
+f() { local -n v=$1; echo "${v[@]} ${#v[@]} ${!v[@]} ${v[1]}"; v[1]=x; v+=(q); }; v=(a b c); f v 2> /dev/null; declare -p v
+f() { local -n v=$1; v=(x y); }; f v 2> /dev/null; declare -p v; unset v; f v 2> /dev/null; declare -p v
+f() { local -n v=$1; v[2]=x; }; unset v; f v 2> /dev/null; declare -p v
+f() { local -n v=$1; mapfile -t v <<< line; }; f v 2> /dev/null; declare -p v
+f() { local -n v=$1; echo "${v[k]} ${!v[@]}"; v[k]+=z; }; unset v; declare -A v=([k]=1); f v 2> /dev/null; declare -p v
+f() { local -n v=$1; unset 'v[1]'; }; unset v; v=(a b c); f v 2> /dev/null; declare -p v
+## STDOUT:
+a b c 3 0 1 2 b
+declare -a v=([0]="a" [1]="x" [2]="c" [3]="q")
+declare -a v=([0]="x" [1]="y")
+declare -a v=([0]="x" [1]="y")
+declare -a v=([2]="x")
+declare -a v=([0]="line")
+1 k
+declare -A v=([k]="1z" )
+declare -a v=([0]="a" [2]="c")
+## END
+
+#### a reference to its own name skips the variables of the functions around it
+f() { local -n v=$1; echo "f $v"; v=new; }; g() { local v=mid; f v; echo "g $v"; }; v=old; g 2> /dev/null; echo "$v"
+f() { local -n v=$1; v[1]=x; }; g() { local -a v=(l); f v; declare -p v; }; v=(old); g 2> /dev/null; declare -p v
+g() { local -n v=$1; echo "g $v"; v+=g; }; f() { local -n v=$1; echo "f $v"; g v; v+=f; }; unset v; v=old; f v 2> /dev/null; echo "$v"
+f() { local -n v=$1; v+=x; if ((n++ < 3)); then f v; fi; v+=y; }; f v 2> /dev/null; echo "$v"
+g() { echo "g $v"; v=new; }; f() { local -n v=$1; g; }; v=old; f v 2> /dev/null; echo "$v"
+g() { local v=5; echo "g $v"; v=6; declare -g v=7; }; f() { local -n v=$1; g; echo "f $v"; }; v=old; f v 2> /dev/null; echo "$v"
+g() { echo "g $v"; v=8; }; f() { local -n v=$1; v=7 g; echo "f $v"; v=9 eval 'echo "eval $v"'; echo "f $v"; }; v=old; f v 2> /dev/null; echo "$v"
+f() { local -n v=$1; (v=sub; echo "$v"); echo "$v $(echo "$v"; v=sub)"; }; f v 2> /dev/null
+h() { unset v; echo "h $v"; v=h; }; f() { local -n v=$1; h; echo "f $v"; declare -p v; }; g() { local v=mid; f v; declare -p v; }; v=old; g 2> /dev/null; echo "$v"
+## STDOUT:
+f old
+g mid
+new
+declare -a v=([0]="l")
+declare -a v=([0]="old" [1]="x")
+f old
+g old
+oldgf
+oldgfxxxxyyyy
+g old
+new
+g 5
+f 7
+7
+g 7
+f old
+eval 9
+f old
+old
+sub
+old old
+h mid
+f h
+declare -- v="h"
+declare -- v="h"
+old
+## END
+
+#### what is about the reference itself leaves the variable of its name alone
+f() { local -n v=$1; declare -p v; [[ -R v ]]; echo $?; local; }; v=old; f v 2> /dev/null; declare -p v
+f() { local -n v=$1; unset v; declare -p v; v=5; }; f v 2> /dev/null; declare -p v
+f() { local -n v=$1; unset -n v; echo "[$v]"; v=5; }; f v 2> /dev/null; declare -p v
+f() { local -n v=$1; declare -n v=w; v=5; }; f v 2> /dev/null; declare -p v w
+f() { local -n v=w; local -n v=v; v=6; }; f 2> /dev/null; declare -p v w
+f() { local -n v=$1; local v=9; declare -p v; }; f v 2> /dev/null; declare -p v
+f() { local -n v=$1; declare +n v; declare -p v; v=7; }; f v 2> /dev/null; declare -p v
+f() { local -n v=$1; declare -i v; v=1+1; }; f v 2> /dev/null; declare -p v
+f() { local -n v=$1; declare -r v; v=3; echo in; }; f v 2> /dev/null; declare -p v
+f() { local -n v=$1; v=3 declare -p v; v=4 local v; echo "$v"; }; f v 2> /dev/null; declare -p v
+f() { local -n v=$1; export v; readonly v; unset v; echo $?; }; f v 2> /dev/null; declare -p v
+## STDOUT:
+declare -n v="v"
+0
+declare -n v="v"
+declare -- v="old"
+declare -- v
+declare -- v="old"
+[]
+declare -- v="old"
+declare -- v="old"
+declare -- w="5"
+declare -- v="6"
+declare -- w="5"
+declare -n v="v"
+declare -- v="6"
+declare -- v="v"
+declare -- v="6"
+declare -- v="1+1"
+in
+declare -- v="3"
+declare -x v="3"
+4
+declare -- v="3"
+1
+declare -rx v="3"
+## END
+
+#### a reference that an assignment in front of a command hid leaves no trace
+h() { :; }
+try() {
+  w=W v=V; export w; f v; echo "$1: ${w@A} ${v@A}"
+}
+f() { local -n v=$1; g w; }
+g() { local -n w=$1; v=1 true; w=G; }; try true
+g() { local -n w=$1; v=1 h; w=G; }; try function
+g() { local -n w=$1; v=1 eval 'v=2'; w=G; }; try eval
+g() { local -n w=$1; v=3 w=4 true; w=G; }; try both
+g() { local -n w=$1; w=4 v=3 h; w=G; v=F; }; try 'other order'
+file=$(mktemp); echo 'w=S' > "$file"
+g() { local -n w=$1; v=4 . "$file"; }; try file; rm "$file"
+g() { local -n w=$1; IFS=, a=1 v=2 read x w <<< 1,2; }; try read
+g() { local -n w=$1; v=1 true; w=G; return 3; }; try return
+g() { local -n w=$1; v=1 h; w=G; unset v; }; try unset
+## STDOUT:
+true: declare -x w='G' v='V'
+function: declare -x w='G' v='V'
+eval: declare -x w='G' v='V'
+both: declare -x w='G' v='V'
+other order: declare -x w='G' v='F'
+file: declare -x w='S' v='V'
+read: declare -x w='2' v='V'
+return: declare -x w='G' v='V'
+unset: declare -x w='G' v='V'
+## END
+
+#### the globals are there again after functions that end early
+f() { local -n v=$1; g w; }
+g() { local -n w=$1; v=1 true; w=G; : ${none?}; }
+(w=W v=V; trap 'echo "${w@A} ${v@A}"' EXIT; f v) 2> /dev/null; echo $?
+g() { local -n w=$1; v=1 true; w=G; : $((1 / 0)); }
+w=W v=V; f v 2> /dev/null
+echo "${w@A} ${v@A}"
+g() { local -n w=$1; v=1 true; w=G; exit 4; }
+(w=W v=V; trap 'w=T; echo "$w $v"' EXIT; f v); echo $?
+## STDOUT:
+w='G' v='V'
+1
+w='G' v='V'
+T V
+4
+## END
+
+#### references to their own names over many calls with assignments in front
+a=A b=B c=C
+f1() { local -n a=$1; f2 b; a+=1; b+=1; c+=1; }
+f2() { local -n b=$1; f3 c; a=x true; b+=2; }
+f3() { local -n c=$1; a=x b=y true; b=z f4; c+=3; a+=3; }
+f4() { a=q c=q eval 'a+=4'; b+=4; }
+f1 a; echo "$a $b $c"; f1 a; echo "$a $b $c"; declare -p a b c
+r() { local -n a=$1; if (($2)); then b=x r a $(($2 - 1)); a=y true; fi; a+=$2; }
+a=A b=B; r a 3; echo "$a $b"; declare -p a b
+r() { local -n "$1=$1"; local k=$2; if ((k)); then a=x b=y true; r "$3" $((k - 1)) "$1"; a=z true; fi; a+=$k; b+=$k; }
+a=A b=B; r a 4 b; echo "$a $b"; declare -p a b
+## STDOUT:
+A31 B21 C31
+A3131 B2121 C3131
+declare -- a="A3131"
+declare -- b="B2121"
+declare -- c="C3131"
+A0123 B
+declare -- a="A0123"
+declare -- b="B"
+A01234 B01234
+declare -- a="A01234"
+declare -- b="B01234"
+## END
+
+#### a reference that unset in another function brings back stands for the global again
+f0() { local -n b=b; b=1 f1; b+=2; }
+f1() { unset b; }
+b=B; f0; f0; echo "$b"; declare -p b
+f0() { local -n a=a; f1; a+=3; }
+f1() { local a=4; f2; a+=5; }
+f2() { unset a; a+=6; }
+a=A; f0; echo "$a"; declare -p a
+## STDOUT:
+B22
+declare -- b="B22"
+A653
+declare -- a="A653"
+## END
+
+#### a reference gets its own name as the target later
+f() { local -n v; v=v; echo "$v"; v=new; }; v=old; f 2> /dev/null; echo "$v"
+g() { v=v; }; f() { local -n v; g; echo "$v"; v=3; }; f 2> /dev/null; echo "$v"
+f() { local v=v; local -n v; echo "$v"; v=4; }; f 2> /dev/null; echo "$v"
+f() { local -n v; read v <<< v; echo "$v"; v=5; }; f 2> /dev/null; echo "$v"
+declare -n r=r 2> /dev/null; echo $?
+f() { declare -gn q=q; echo "[$q]"; }; f 2> /dev/null; declare -p q
+## STDOUT:
+old
+new
+new
+3
+3
+4
+4
+5
+1
+[]
+declare -n q="q"
+## END

@@ -1701,6 +1701,8 @@ impl Shell {
             };
             let leads_nowhere = variable.is_none();
             let name = variable.unwrap_or_else(|| assign.name.to_owned());
+            // What the command gets hides the reference, not the global variable over it.
+            let leads_nowhere = self.vars.uncover_reference(&name) || leads_nowhere;
             // With two assignments to it, what is hidden is what was there before both.
             let again = hidden.iter().any(|(hidden, _)| *hidden == name);
             let outer = self.vars.get(&name).filter(|_| !again).cloned();
@@ -1756,8 +1758,12 @@ impl Shell {
         for (name, var) in hidden.into_iter().rev() {
             match var {
                 Some(var) => {
+                    let is_reference = var.nameref;
                     *self.vars.entry(&name) = var;
                     self.vars.exports_changed();
+                    if is_reference {
+                        self.vars.cover_reference(&name);
+                    }
                 }
                 None => {
                     self.vars.remove(&name);

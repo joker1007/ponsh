@@ -170,7 +170,7 @@ impl Shell {
                 .is_some_and(|option| *option),
             b'R' => self
                 .vars
-                .get(&lossy(operand))
+                .declared(&lossy(operand))
                 .is_some_and(|var| var.nameref),
             letter => file_test(letter, operand)?,
         })

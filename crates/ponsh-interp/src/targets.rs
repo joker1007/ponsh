@@ -333,14 +333,15 @@ impl Shell {
 
     /// Makes the reference `name` stand for what `text` names.
     pub(crate) fn bind(&mut self, name: &str, text: Bytes) -> Result<(), ArithError> {
-        match Target::parse(&text) {
+        let to_itself = match Target::parse(&text) {
             None => return Err(invalid_name(&text)),
-            Some(target) if target.name == name => {
-                return Err(ArithError::name(format!(
-                    "{name}: nameref variable self references not allowed"
-                )));
-            }
-            Some(_) => {}
+            Some(target) => target.name == name,
+        };
+        // That of a function stands for the global variable.
+        if to_itself && !(text == name.as_bytes() && self.vars.hides_global(name)) {
+            return Err(ArithError::name(format!(
+                "{name}: nameref variable self references not allowed"
+            )));
         }
         let var = self.vars.entry(name);
         if var.readonly {
@@ -348,6 +349,10 @@ impl Shell {
         }
         var.bare = false;
         var.value = Some(Value::Scalar(text));
+        if to_itself {
+            self.warn_of_circle(name);
+            self.vars.cover_reference(name);
+        }
         Ok(())
     }
 

@@ -972,8 +972,13 @@ impl Shell {
                 star: matches!(subscript, Subscript::Star),
             });
         }
-        if param.subscript.is_none() && self.vars.is_reference(name) {
-            return self.referred_name(name);
+        if param.subscript.is_none() {
+            if self.vars.is_covered(name) {
+                return self.fail_refused(format_args!("{name}: invalid indirect expansion"));
+            }
+            if self.vars.is_reference(name) {
+                return self.referred_name(name);
+            }
         }
         match self.base_value(cx, name, param.subscript.as_ref())? {
             Val::Scalar(Some(target)) => self.reference_value(cx, &target),

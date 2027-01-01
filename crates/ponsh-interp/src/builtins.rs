@@ -1124,6 +1124,10 @@ fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             status = 1;
             continue;
         }
+        // It is the reference that goes, unless the variable that covers it is to stay.
+        let uncovered = subscript.is_none()
+            && !shell.vars.is_readonly(variable)
+            && shell.vars.uncover_reference(variable);
         let var = shell.vars.get(variable);
         let (existed, reference) = (var.is_some(), var.is_some_and(|var| var.nameref));
         let removed = if references {
@@ -1138,6 +1142,9 @@ fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         } else {
             shell.unset(variable, subscript.map(str::as_bytes))
         };
+        if uncovered {
+            shell.vars.cover_reference(variable);
+        }
         if let Err(error) = removed {
             if error.is_fatal() {
                 return shell.fail_for(&error);
@@ -2733,7 +2740,7 @@ pub(crate) fn declare(
             lines.sort_unstable();
         } else {
             for operand in &operands {
-                if let Some(var) = shell.vars.get(&operand.name) {
+                if let Some(var) = shell.vars.declared(&operand.name) {
                     lines.push(declaration(&operand.name, var, charset));
                 } else if let Some(computed) = shell.computed(&operand.name) {
                     shell.settle_computed(&operand.name, computed);
@@ -2759,197 +2766,240 @@ pub(crate) fn declare(
         shell.report(format_args!("local: can only be used in a function"));
         return Ok(1);
     }
+    let declaration = Declaration {
+        command,
+        set,
+        clear,
+        unexport,
+        local,
+    };
     let mut status = 0;
-    for mut operand in operands {
-        let written = operand.name.clone();
-        let name = &*written;
-        if name == "-" && command == b"local" && operand.value.is_none() {
-            // The options are put back when the function returns.
-            let options = shell.options;
-            if let Some(saved) = shell.local_options.last_mut() {
-                saved.get_or_insert(options);
-            }
-            continue;
+    for operand in operands {
+        // What `declare` and `local` say is about the reference itself, also if the global variable
+        // of that name covers it. `-g`, `export` and `readonly` mean the variable.
+        let uncovered = local && shell.vars.uncover_reference(&operand.name);
+        let reference = (uncovered || set.nameref).then(|| operand.name.clone());
+        let declared = declare_operand(shell, declaration, operand, hidden);
+        if let Some(name) = reference {
+            shell.vars.cover_reference(&name);
         }
-        // An element has no attributes of its own.
-        if let Some(subscript) = &operand.subscript
-            && matches!(command, b"export" | b"readonly")
-        {
-            shell.report(format_args!(
-                "{}: {name}[{}]: not a valid identifier",
-                lossy(command),
-                lossy(subscript)
-            ));
-            status = 1;
-            continue;
-        }
-        if !is_name(name.as_bytes()) {
-            shell.report(format_args!(
-                "{}: {name}: not a valid identifier",
-                lossy(command)
-            ));
-            status = 1;
-            continue;
-        }
-        if set.nameref
-            && let Some(subscript) = &operand.subscript
-        {
-            shell.report(format_args!(
-                "{}: {name}[{}]: reference variable cannot be an array",
-                lossy(command),
-                lossy(subscript)
-            ));
-            status = 1;
-            continue;
-        }
-        if (set.indexed || set.associative) && !set.nameref {
-            operand.take_for_list();
-        }
-        // With `+n`, a value is for what the reference stands for until then.
-        let releases = clear.nameref && !local;
-        let follows = if releases {
-            operand.value.is_some() && !shell.vars.is_readonly(name)
-        } else {
-            !clear.nameref
-        };
-        if !set.nameref && follows {
-            let followed = if !local {
-                follow_operand(shell, command, &mut operand, set)?
-            } else if shell.vars.is_local(name) {
-                follow_local(shell, command, &mut operand)
-            } else {
-                // The function makes a variable of its own, whatever a reference from before it
-                // stands for.
-                Followed::Declare
-            };
-            if followed != Followed::Declare {
-                status = status.max(i32::from(followed == Followed::Refused));
-                continue;
-            }
-        }
-        if operand.form == Form::RawList {
-            // As in bash, the list is for the whole variable, and the subscript goes unread.
-            operand.subscript = None;
-            operand.raw_subscript = false;
-        }
-        if unexport && operand.value.is_none() && shell.vars.get(&operand.name).is_none() {
-            continue;
-        }
-        let name = operand.name.clone();
-        let name = &*name;
-        if matches!(name, "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO")
-            && (local || operand.subscript.is_some())
-        {
-            if local {
-                shell.report(format_args!(
-                    "{}: {name}: variable may not be assigned value",
-                    lossy(command)
-                ));
-                status = 1;
-            }
-            continue;
-        }
-        if let Some(computed) = shell.computed(name) {
-            if local && !computed.can_be_local() {
-                shell.report(format_args!(
-                    "{}: {name}: variable may not be assigned value",
-                    lossy(command)
-                ));
-                status = 1;
-                continue;
-            }
-            if !local && computed.is_constant() && (set.readonly || !computed.is_array()) {
-                shell.settle_computed(name, computed);
-            } else if !local {
-                if clear.indexed && computed.is_array() {
-                    shell.report(format_args!("{}: {name}: {CANNOT_DESTROY}", lossy(command)));
-                    status = 1;
-                    continue;
-                }
-                if let Some(Rhs::Scalar(value)) = operand.value {
-                    if computed.takes_elements() {
-                        expand_operand(shell, &mut operand.subscript, &mut operand.raw_subscript)?;
-                    }
-                    let subscript = operand.subscript.as_deref();
-                    if let Err(error) =
-                        shell.assign_computed(computed, subscript, value, operand.append)
-                    {
-                        return shell.fail_for(&error);
-                    }
-                }
-                continue;
-            }
-        }
-        let keeps = (set.exported || set.readonly) && !unexport;
-        let array = matches!(operand.value, Some(Rhs::Array(_)));
-        if !local
-            && !keeps
-            && (array || unexport && operand.value.is_some())
-            && let Some(outer) = take_hidden(hidden, name)
-        {
-            // This value is for the variable itself, not for the one of this command only.
-            shell.pop_temporary(vec![outer]);
-        }
-        if local && shell.vars.is_readonly_global(name) {
-            shell.report(format_args!(
-                "{}: {name}: readonly variable",
-                lossy(command)
-            ));
-            status = 1;
-            continue;
-        }
-        if local {
-            declare_local(shell, hidden, name, set);
-        } else if keeps && take_hidden(hidden, name).is_some() {
-            if operand.value.is_none() && operand.subscript.is_none() {
-                // It is assigned again below: the attributes may ask for another form.
-                let value = shell.vars.get(name).and_then(Var::scalar);
-                operand.value = value.map(|value| Rhs::Scalar(value.to_vec()));
-            } else if matches!(command, b"export" | b"readonly")
-                && matches!(operand.value, Some(Rhs::Scalar(_)))
-            {
-                // Only `declare` appends to it.
-                operand.append = false;
-            }
-        }
-        // What `-g` declares is not the variable of a function that has the same name.
-        let swapped = set.global && !local && shell.vars.swap_global(name);
-        if swapped {
-            // Its expressions are, though.
-            let var = shell.vars.get(name);
-            let integer = (set.integer || var.is_some_and(|var| var.integer)) && !clear.integer;
-            let associative = set.associative
-                || var.is_some_and(|var| matches!(var.value, Some(Value::Assoc(_))));
-            let takes = operand.value.is_some()
-                && var.is_none_or(|var| !var.readonly && wrong_kind(var, set).is_none())
-                && !destroys_array(shell, &operand, set, clear);
-            if takes {
-                shell.vars.swap_global(name);
-                let expanded =
-                    expand_operand(shell, &mut operand.subscript, &mut operand.raw_subscript)
-                        .and_then(|()| read_list(shell, &mut operand.value, &mut operand.form));
-                if expanded.is_ok() {
-                    evaluate_operand(shell, &mut operand, integer, associative);
-                }
-                expanded?;
-                shell.vars.swap_global(name);
-            }
-        }
-        let declared = declare_variable(shell, command, &mut operand, set, clear);
-        if swapped {
-            shell.vars.swap_global(name);
-        }
-        if !declared? {
-            status = 1;
-        } else if releases && name != written {
-            let swapped = set.global && shell.vars.swap_global(&written);
-            shell.vars.entry(&written).nameref = false;
-            if swapped {
-                shell.vars.swap_global(&written);
-            }
-        }
+        status = status.max(declared?);
     }
     Ok(status)
+}
+
+/// What a declaration says about all of its operands.
+#[derive(Debug, Clone, Copy)]
+struct Declaration<'a> {
+    command: &'a [u8],
+    set: Attributes,
+    clear: Attributes,
+    /// Whether it is `export -n`.
+    unexport: bool,
+    /// Whether the variables become local to the function that runs.
+    local: bool,
+}
+
+/// Declares the variable that `operand` names, and returns the status.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the steps of a declaration, in order"
+)]
+fn declare_operand(
+    shell: &mut Shell,
+    declaration: Declaration,
+    mut operand: Operand,
+    hidden: &mut Hidden,
+) -> Exec<i32> {
+    let Declaration {
+        command,
+        set,
+        clear,
+        unexport,
+        local,
+    } = declaration;
+    let written = operand.name.clone();
+    let name = &*written;
+    if name == "-" && command == b"local" && operand.value.is_none() {
+        // The options are put back when the function returns.
+        let options = shell.options;
+        if let Some(saved) = shell.local_options.last_mut() {
+            saved.get_or_insert(options);
+        }
+        return Ok(0);
+    }
+    // An element has no attributes of its own.
+    if let Some(subscript) = &operand.subscript
+        && matches!(command, b"export" | b"readonly")
+    {
+        shell.report(format_args!(
+            "{}: {name}[{}]: not a valid identifier",
+            lossy(command),
+            lossy(subscript)
+        ));
+        return Ok(1);
+    }
+    if !is_name(name.as_bytes()) {
+        shell.report(format_args!(
+            "{}: {name}: not a valid identifier",
+            lossy(command)
+        ));
+        return Ok(1);
+    }
+    if set.nameref
+        && let Some(subscript) = &operand.subscript
+    {
+        shell.report(format_args!(
+            "{}: {name}[{}]: reference variable cannot be an array",
+            lossy(command),
+            lossy(subscript)
+        ));
+        return Ok(1);
+    }
+    if (set.indexed || set.associative) && !set.nameref {
+        operand.take_for_list();
+    }
+    // With `+n`, a value is for what the reference stands for until then.
+    let releases = clear.nameref && !local;
+    let follows = if releases {
+        operand.value.is_some() && !shell.vars.is_readonly(name)
+    } else {
+        !clear.nameref
+    };
+    if !set.nameref && follows {
+        let followed = if !local {
+            follow_operand(shell, command, &mut operand, set)?
+        } else if shell.vars.is_local(name) {
+            follow_local(shell, command, &mut operand)
+        } else {
+            // The function makes a variable of its own, whatever a reference from before it
+            // stands for.
+            Followed::Declare
+        };
+        if followed != Followed::Declare {
+            return Ok(i32::from(followed == Followed::Refused));
+        }
+    }
+    if operand.form == Form::RawList {
+        // As in bash, the list is for the whole variable, and the subscript goes unread.
+        operand.subscript = None;
+        operand.raw_subscript = false;
+    }
+    if unexport && operand.value.is_none() && shell.vars.get(&operand.name).is_none() {
+        return Ok(0);
+    }
+    let name = operand.name.clone();
+    let name = &*name;
+    if matches!(name, "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO")
+        && (local || operand.subscript.is_some())
+    {
+        if local {
+            shell.report(format_args!(
+                "{}: {name}: variable may not be assigned value",
+                lossy(command)
+            ));
+            return Ok(1);
+        }
+        return Ok(0);
+    }
+    if let Some(computed) = shell.computed(name) {
+        if local && !computed.can_be_local() {
+            shell.report(format_args!(
+                "{}: {name}: variable may not be assigned value",
+                lossy(command)
+            ));
+            return Ok(1);
+        }
+        if !local && computed.is_constant() && (set.readonly || !computed.is_array()) {
+            shell.settle_computed(name, computed);
+        } else if !local {
+            if clear.indexed && computed.is_array() {
+                shell.report(format_args!("{}: {name}: {CANNOT_DESTROY}", lossy(command)));
+                return Ok(1);
+            }
+            if let Some(Rhs::Scalar(value)) = operand.value {
+                if computed.takes_elements() {
+                    expand_operand(shell, &mut operand.subscript, &mut operand.raw_subscript)?;
+                }
+                let subscript = operand.subscript.as_deref();
+                if let Err(error) =
+                    shell.assign_computed(computed, subscript, value, operand.append)
+                {
+                    return shell.fail_for(&error);
+                }
+            }
+            return Ok(0);
+        }
+    }
+    let keeps = (set.exported || set.readonly) && !unexport;
+    let array = matches!(operand.value, Some(Rhs::Array(_)));
+    if !local
+        && !keeps
+        && (array || unexport && operand.value.is_some())
+        && let Some(outer) = take_hidden(hidden, name)
+    {
+        // This value is for the variable itself, not for the one of this command only.
+        shell.pop_temporary(vec![outer]);
+    }
+    if local && shell.vars.is_readonly_global(name) {
+        shell.report(format_args!(
+            "{}: {name}: readonly variable",
+            lossy(command)
+        ));
+        return Ok(1);
+    }
+    if local {
+        declare_local(shell, hidden, name, set);
+    } else if keeps && take_hidden(hidden, name).is_some() {
+        if operand.value.is_none() && operand.subscript.is_none() {
+            // It is assigned again below: the attributes may ask for another form.
+            let value = shell.vars.get(name).and_then(Var::scalar);
+            operand.value = value.map(|value| Rhs::Scalar(value.to_vec()));
+        } else if matches!(command, b"export" | b"readonly")
+            && matches!(operand.value, Some(Rhs::Scalar(_)))
+        {
+            // Only `declare` appends to it.
+            operand.append = false;
+        }
+    }
+    // What `-g` declares is not the variable of a function that has the same name.
+    let swapped = set.global && !local && shell.vars.swap_global(name);
+    if swapped {
+        // Its expressions are, though.
+        let var = shell.vars.get(name);
+        let integer = (set.integer || var.is_some_and(|var| var.integer)) && !clear.integer;
+        let associative =
+            set.associative || var.is_some_and(|var| matches!(var.value, Some(Value::Assoc(_))));
+        let takes = operand.value.is_some()
+            && var.is_none_or(|var| !var.readonly && wrong_kind(var, set).is_none())
+            && !destroys_array(shell, &operand, set, clear);
+        if takes {
+            shell.vars.swap_global(name);
+            let expanded =
+                expand_operand(shell, &mut operand.subscript, &mut operand.raw_subscript)
+                    .and_then(|()| read_list(shell, &mut operand.value, &mut operand.form));
+            if expanded.is_ok() {
+                evaluate_operand(shell, &mut operand, integer, associative);
+            }
+            expanded?;
+            shell.vars.swap_global(name);
+        }
+    }
+    let declared = declare_variable(shell, command, &mut operand, set, clear);
+    if swapped {
+        shell.vars.swap_global(name);
+    }
+    if !declared? {
+        return Ok(1);
+    }
+    if releases && name != written {
+        let swapped = set.global && shell.vars.swap_global(&written);
+        shell.vars.entry(&written).nameref = false;
+        if swapped {
+            shell.vars.swap_global(&written);
+        }
+    }
+    Ok(0)
 }
 
 /// Whether there is something left to declare.

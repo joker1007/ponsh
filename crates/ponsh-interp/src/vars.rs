@@ -135,6 +135,21 @@ impl Var {
 /// that did not exist.
 pub(crate) type Hidden = Vec<(String, Option<Var>)>;
 
+/// A reference of a function that has its own name for a target, as `local -n v=v` makes it.
+///
+/// It stands for the global variable of that name. So that whatever reads or assigns `v` finds
+/// that one, it takes the place of the reference in the table, and the reference is kept here. We
+/// say that the global variable covers the reference.
+#[derive(Debug)]
+struct Covered {
+    name: String,
+    /// The scope that the reference is local to.
+    scope: usize,
+    /// The scope that has hidden the global variable.
+    place: usize,
+    reference: Var,
+}
+
 /// The variables of a shell.
 ///
 /// There is one table. A function call opens a scope, and making a variable local saves the
@@ -145,6 +160,9 @@ pub(crate) struct Vars {
     table: FastMap<String, Var>,
     /// For each open scope, the variables it hides, oldest first.
     scopes: Vec<Hidden>,
+    /// The references that the global variable of the same name covers, those of the outermost
+    /// scope first. A reference comes back into the middle when what hid it for a command goes.
+    covered: Vec<Covered>,
     /// Bumped whenever a variable changes that the shell caches something about.
     watched_changes: u64,
     /// Bumped whenever the environment of a program started now may have changed.
@@ -241,8 +259,10 @@ impl Vars {
 
     /// Unsets `name` the way the builtin does. A variable that a calling function made
     /// local stops being local to it: the variable it hid is there again, and stays when
-    /// that function returns. One that the running function made local stays local.
+    /// that function returns. One that the running function made local stays local. A covered
+    /// reference goes, and not what it stands for.
     pub(crate) fn unset(&mut self, name: &str) -> bool {
+        self.uncover_reference(name);
         let is_local = self.is_local(name);
         let front = self.front(name);
         let existed = self.remove(name);
@@ -265,7 +285,11 @@ impl Vars {
             });
             if let Some(Some(var)) = hidden {
                 self.export_changes += u64::from(var.exported);
+                let is_reference = var.nameref;
                 self.table.insert(name.to_owned(), var);
+                if is_reference {
+                    self.cover_reference(name);
+                }
             }
         }
         existed
@@ -323,11 +347,27 @@ impl Vars {
 
     /// Leaves the innermost scope and puts back the variables it hid.
     pub(crate) fn pop_scope(&mut self) {
+        while let Some(covered) = self
+            .covered
+            .pop_if(|covered| covered.scope + 1 == self.scopes.len())
+        {
+            self.uncover(covered);
+        }
         let Some(hidden) = self.scopes.pop() else {
             return;
         };
+        debug_assert!(
+            self.covered
+                .iter()
+                .all(|covered| covered.scope < self.scopes.len())
+        );
         for (name, var) in hidden.into_iter().rev() {
             self.touch(&name);
+            // An assignment in front of the call may have hidden a reference that was covered.
+            let reference = var
+                .as_ref()
+                .is_some_and(|var| var.nameref)
+                .then(|| name.clone());
             let local = match var {
                 Some(var) => {
                     self.export_changes += u64::from(var.exported);
@@ -338,7 +378,132 @@ impl Vars {
             if local.is_some_and(|local| local.exported) {
                 self.export_changes += 1;
             }
+            if let Some(name) = reference {
+                self.cover_reference(&name);
+            }
         }
+    }
+
+    /// Puts the global variable `name` in the place of the variable `name` if that is a
+    /// reference of a function to this very name. See [`Covered`].
+    pub(crate) fn cover_reference(&mut self, name: &str) {
+        let refers_to_itself = self
+            .get(name)
+            .is_some_and(|var| var.nameref && var.scalar() == Some(name.as_bytes()));
+        if !refers_to_itself {
+            return;
+        }
+        let (Some(scope), Some(place)) = (self.scope_of(name), self.place_of_global(name)) else {
+            return;
+        };
+        let Some(reference) = self.table.remove(name) else {
+            return;
+        };
+        let covered = Covered {
+            name: name.to_owned(),
+            scope,
+            place,
+            reference,
+        };
+        let at = self.covered.partition_point(|other| other.scope <= scope);
+        self.covered.insert(at, covered);
+        debug_assert!(self.covered.is_sorted_by_key(|covered| covered.scope));
+        if let Some(global) = self.hidden_mut(place, name).and_then(Option::take) {
+            self.table.insert(name.to_owned(), global);
+        }
+        self.touch(name);
+        self.export_changes += 1;
+    }
+
+    /// Puts the reference `name` back into the table if the global variable covers it, for what is
+    /// about the reference itself. Returns whether it was so.
+    pub(crate) fn uncover_reference(&mut self, name: &str) -> bool {
+        let Some(at) = self.covered_at(name) else {
+            return false;
+        };
+        let covered = self.covered.remove(at);
+        self.uncover(covered);
+        true
+    }
+
+    fn uncover(&mut self, covered: Covered) {
+        let Covered {
+            name,
+            place,
+            reference,
+            ..
+        } = covered;
+        let global = self.table.remove(&name);
+        if let Some(hidden) = self.hidden_mut(place, &name) {
+            *hidden = global;
+        }
+        self.touch(&name);
+        self.table.insert(name, reference);
+        self.export_changes += 1;
+    }
+
+    /// The variable `name` as it was declared: the reference, if the global variable covers it.
+    pub(crate) fn declared(&self, name: &str) -> Option<&Var> {
+        match self.covered_at(name) {
+            Some(at) => Some(&self.covered[at].reference),
+            None => self.get(name),
+        }
+    }
+
+    /// Whether the global variable `name` covers a reference now.
+    #[inline]
+    pub(crate) fn is_covered(&self, name: &str) -> bool {
+        self.covered_at(name).is_some()
+    }
+
+    /// Which of the covered references is the one of `name`, unless a variable of a function that
+    /// was called since hides the two.
+    #[inline]
+    fn covered_at(&self, name: &str) -> Option<usize> {
+        if self.covered.is_empty() {
+            return None;
+        }
+        let at = self.last_covered(name)?;
+        self.scope_of(name).is_none().then_some(at)
+    }
+
+    fn last_covered(&self, name: &str) -> Option<usize> {
+        self.covered
+            .iter()
+            .rposition(|covered| covered.name == name)
+    }
+
+    /// The scopes that hide the variable `name`, outermost first. Those up to the one of a covered
+    /// reference do not count: what the table had after them was the global variable.
+    fn scopes_that_hide(&self, name: &str) -> impl DoubleEndedIterator<Item = usize> {
+        let first = self
+            .last_covered(name)
+            .map_or(0, |at| self.covered[at].scope + 1);
+        (first..self.scopes.len())
+            .filter(move |&scope| self.scopes[scope].iter().any(|(hidden, _)| hidden == name))
+    }
+
+    /// The scope that the variable `name` of the table is local to, or `None` if it is global.
+    fn scope_of(&self, name: &str) -> Option<usize> {
+        self.scopes_that_hide(name).next_back()
+    }
+
+    /// The scope that has hidden the global variable `name`, or `None` if it is in the table.
+    fn place_of_global(&self, name: &str) -> Option<usize> {
+        self.scopes_that_hide(name).next()
+    }
+
+    /// The variable `name` that `scope` hides.
+    fn hidden_mut(&mut self, scope: usize, name: &str) -> Option<&mut Option<Var>> {
+        let hidden = self.scopes.get_mut(scope)?.iter_mut();
+        hidden
+            .map(|(hidden, var)| (&*hidden, var))
+            .find_map(|(hidden, var)| (hidden == name).then_some(var))
+    }
+
+    /// Whether `name` is a variable that functions have made local.
+    pub(crate) fn hides_global(&self, name: &str) -> bool {
+        self.scope_of(name).is_some()
     }
 
     /// Returns whether a scope is open, which is to say a function is running.
@@ -372,12 +537,7 @@ impl Vars {
     /// Returns whether `name` is a global variable that cannot be assigned. As in bash, no
     /// function can have a variable of its own of that name.
     pub(crate) fn is_readonly_global(&self, name: &str) -> bool {
-        self.is_readonly(name)
-            && !self
-                .scopes
-                .iter()
-                .flatten()
-                .any(|(hidden, _)| hidden == name)
+        self.is_readonly(name) && !self.hides_global(name)
     }
 
     /// Makes `name` local to the innermost scope: the variable it hides comes back when the
@@ -455,17 +615,14 @@ impl Vars {
     /// Puts the global variable `name` in the place of the one that functions have made
     /// local, and returns whether there is a local one. A second call puts that back.
     pub(crate) fn swap_global(&mut self, name: &str) -> bool {
-        // The first scope that hides the name has the global variable.
-        let Some((_, hidden)) = self
-            .scopes
-            .iter_mut()
-            .flatten()
-            .find(|(hidden, _)| hidden == name)
-        else {
+        let Some(place) = self.place_of_global(name) else {
             return false;
         };
         let shown = self.table.remove(name);
-        if let Some(var) = std::mem::replace(hidden, shown) {
+        if let Some(var) = self
+            .hidden_mut(place, name)
+            .and_then(|hidden| std::mem::replace(hidden, shown))
+        {
             self.table.insert(name.to_owned(), var);
         }
         self.touch(name);
@@ -475,12 +632,14 @@ impl Vars {
 
     /// Puts `other` in the place of the variable `name`, and that into `other`.
     pub(crate) fn exchange(&mut self, name: &str, other: &mut Option<Var>) {
+        self.uncover_reference(name);
         let shown = self.table.remove(name);
         if let Some(var) = std::mem::replace(other, shown) {
             self.table.insert(name.to_owned(), var);
         }
         self.touch(name);
         self.export_changes += 1;
+        self.cover_reference(name);
     }
 
     /// The variables that a program started now gets, with their values. As in bash, a local
@@ -490,7 +649,11 @@ impl Vars {
         let mut given: Vec<(&str, &Value)> = self
             .table
             .iter()
-            .filter_map(|(name, var)| Some((name.as_str(), var.for_programs()?)))
+            .filter_map(|(name, var)| {
+                let covered = self.covered_at(name).map(|at| &self.covered[at].reference);
+                let value = covered.and_then(Var::for_programs);
+                Some((name.as_str(), value.or_else(|| var.for_programs())?))
+            })
             .collect();
         let shown = given.len();
         for (name, hidden) in self.scopes.iter().rev().flatten() {
@@ -506,18 +669,23 @@ impl Vars {
         given
     }
 
-    /// Every variable, in no particular order.
+    /// Every variable as it was declared, in no particular order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Var)> {
-        self.table.iter().map(|(name, var)| (name.as_str(), var))
+        let shown = self.table.iter().filter(|(name, _)| !self.is_covered(name));
+        let covered = self.covered.iter().enumerate();
+        shown.map(|(name, var)| (name.as_str(), var)).chain(
+            covered
+                .filter(|&(at, covered)| self.covered_at(&covered.name) == Some(at))
+                .map(|(_, covered)| (covered.name.as_str(), &covered.reference)),
+        )
     }
 
     /// The names of the set variables that start with `prefix`, sorted.
     pub(crate) fn names_with_prefix(&self, prefix: &str) -> Vec<&str> {
         let mut names: Vec<&str> = self
-            .table
             .iter()
             .filter(|(name, var)| name.starts_with(prefix) && var.value.is_some())
-            .map(|(name, _)| name.as_str())
+            .map(|(name, _)| name)
             .collect();
         names.sort_unstable();
         names
