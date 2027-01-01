@@ -132,9 +132,15 @@ fn time_format(escape: char, rest: &mut Peekable<Chars<'_>>) -> Option<String> {
 
 impl Shell {
     /// Runs the traps of the signals that arrived while no command line ran, and forgets
-    /// the others: they are not about what runs next.
-    pub fn settle_signals(&mut self) {
-        let _ = self.run_pending_traps();
+    /// the others: they are not about what runs next. Returns whether the shell goes on, which it
+    /// does not after an `exit` in a trap.
+    pub fn settle_signals(&mut self) -> ControlFlow<()> {
+        // A completion that a trap ended is given up, and the shell goes on.
+        self.child_ends.leave_trap();
+        match self.run_pending_traps() {
+            Err(Flow::Exit | Flow::Refused) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
     }
 
     /// Has `run` run commands. In an interactive shell the interrupt key ends them, and until
@@ -182,7 +188,7 @@ impl Shell {
     /// nothing of the stopped jobs, and does not count as one that came after they were told
     /// of.
     pub fn run_untyped(&mut self, source: &[u8]) -> ControlFlow<()> {
-        self.settle_signals();
+        self.settle_signals()?;
         // Nor is what `fc` ran for a line that was kept out of the history.
         self.line.reran.clear();
         match self.run_lines(source, Extent::TopLevel) {
@@ -195,7 +201,7 @@ impl Shell {
     /// goes wrong is reported with the name of the file, and `return` ends the file.
     /// Returns whether the shell goes on.
     pub fn run_startup_file(&mut self, path: Vec<u8>, source: &[u8]) -> ControlFlow<()> {
-        let _ = self.run_pending_traps();
+        self.settle_signals()?;
         self.source_depth += 1;
         self.enter_source(path.clone());
         let outer = self.startup_file.replace(path);

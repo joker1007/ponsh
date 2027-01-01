@@ -624,16 +624,18 @@ impl Shell {
         self.run_child_trap()
     }
 
-    /// Runs `command`, that of the trap of a signal. The status is afterwards what it was
-    /// before.
+    /// Runs `command`, that of the trap of a signal. The status and `PIPESTATUS` are afterwards
+    /// what they were before.
     pub(crate) fn run_signal_trap(&mut self, command: &[u8]) -> Exec {
         let status = self.status;
+        let pipestatus = self.pipestatus.clone();
         let around = std::mem::replace(&mut self.trap_status, TrapStatus::Passing(status));
         let outer = self.trap_command.clone();
         self.trap_command = Some(self.interrupted(None));
         let result = self.run_text(command);
         self.trap_command = outer;
         self.trap_status = around;
+        self.pipestatus = pipestatus;
         result?;
         self.status = status;
         Ok(())

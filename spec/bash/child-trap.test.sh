@@ -280,8 +280,53 @@ trap 't; echo "<$n>"' CHLD
 /bin/sleep 5 & p=$!
 kill -STOP $p; wait $p
 echo $?
+trap - CHLD
 kill -KILL $p
 ## STDOUT:
 <1>
 147
+## END
+
+#### the trap of a signal leaves the statuses of a pipeline as they are
+for action in 'true | true | true' :; do
+  trap "$action" USR1
+  (exit 3) | (kill -USR1 $$; exit 4); echo "${PIPESTATUS[*]}"
+  (exit 3) | (kill -USR1 $$; exit 4) || echo "${PIPESTATUS[*]}"
+  (exit 3) | (kill -USR1 $$) && echo "${PIPESTATUS[*]}"
+done
+trap 'true | true | true' CHLD
+(exit 3) | (exit 4); echo "${PIPESTATUS[*]}"
+(exit 3) | (exit 4) || echo "${PIPESTATUS[*]}"
+(exit 3) | true && echo "${PIPESTATUS[*]}"
+## STDOUT:
+3 4
+3 4
+3 0
+3 4
+3 4
+3 0
+3 4
+3 4
+3 0
+## END
+
+#### so it does with a pipeline that ends in the shell
+shopt -s lastpipe
+trap 'true | true | true' CHLD
+(exit 3) | { :; (exit 5); }; echo "${PIPESTATUS[*]}"
+(exit 3) | { :; (exit 5); } || echo "${PIPESTATUS[*]}"
+## STDOUT:
+3 5
+3 5
+## END
+
+#### the trap of a signal sees the statuses, and the last argument and the status stay too
+trap 'echo "${PIPESTATUS[*]}"; (exit 9)' USR1
+(exit 3) | (kill -USR1 $$; exit 4); echo $?
+trap 'false' USR1
+: a; kill -USR1 $$; echo "$?"
+## STDOUT:
+3 4
+4
+0
 ## END

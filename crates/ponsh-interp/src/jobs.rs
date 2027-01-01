@@ -943,6 +943,7 @@ impl Shell {
                 Err(_) => {
                     self.unreaped = 0;
                     self.unwatched.clear();
+                    self.child_ends.forget_helpers();
                 }
             }
         }
@@ -980,6 +981,7 @@ impl Shell {
                     // Something else has collected it.
                     Err(_) => {
                         self.unwatched.retain(|&unwatched| unwatched != pid);
+                        self.child_ends.forget_helper(pid);
                         break;
                     }
                 }
@@ -1017,6 +1019,7 @@ impl Shell {
                     // No child is left: whatever the table says runs has gone unseen.
                     self.unreaped = 0;
                     self.unwatched.clear();
+                    self.child_ends.forget_helpers();
                     for id in self.jobs.ids() {
                         let Some(job) = self.jobs.get_mut(id) else {
                             continue;

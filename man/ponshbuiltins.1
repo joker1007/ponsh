@@ -771,6 +771,9 @@ ends a script.
 The action for \f[B]CHLD\f[R] runs once for each child that ends.
 For children that end while it runs, it runs when the next one ends
 after it, or in the next \f[B]wait\f[R].
+An action that starts two or more programs runs about twice as often
+each time, and one that always starts another in the background keeps
+\f[B]wait\f[R] from ending.
 \f[B]\-p\f[R] prints the traps and \f[B]\-l\f[R] the signals.
 .SS \f[B]true\f[R]
 .IP

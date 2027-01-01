@@ -710,6 +710,8 @@ restores what it did. Besides signals there are `EXIT`, `ERR`, `DEBUG` and `RETU
 The action for `EXIT` also runs when a signal without an action ends a script.
 The action for `CHLD` runs once for each child that ends. For children that end while it runs,
 it runs when the next one ends after it, or in the next `wait`.
+An action that starts two or more programs runs about twice as often each time, and one that
+always starts another in the background keeps `wait` from ending.
 `-p` prints the traps and `-l` the signals.
 
 ## `true`

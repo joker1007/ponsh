@@ -16,7 +16,7 @@ use ponsh_interp::{CommandSearch, Shell};
 use ponsh_line::buffer::Buffer;
 use ponsh_line::keymap::Keymap;
 use ponsh_line::layout::Prompts;
-use ponsh_line::{Asked, Context, Custom, Editor, Outcome, Plain, Span, Styles};
+use ponsh_line::{Asked, Context, Custom, Editor, Outcome, Plain, Request, Span, Styles};
 
 use crate::complete::Completer;
 use crate::files::Files;
@@ -51,8 +51,9 @@ fn with_home(shell: &Shell, word: &str) -> String {
 }
 
 impl Typing<'_> {
-    /// Hands the text to the editor the user has chosen and takes what it leaves.
-    fn edit_elsewhere(&mut self, buffer: &mut Buffer) {
+    /// Hands the text to the editor the user has chosen and takes what it leaves. Returns
+    /// whether the shell goes on, which it does not after an `exit` in a trap.
+    fn edit_elsewhere(&mut self, buffer: &mut Buffer) -> ControlFlow<()> {
         let name = format!("ponsh-edit-{}.sh", std::process::id());
         let path = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&path);
@@ -64,18 +65,21 @@ impl Typing<'_> {
             .and_then(|mut file| file.write_all(buffer.text().as_bytes()));
         if let Err(error) = created {
             warn(&path.display().to_string(), &error);
-            return;
+            return ControlFlow::Continue(());
         }
         let quoted = path.display().to_string().replace('\'', "'\\''");
         let outcome = self.shell.outcome();
-        let _ = self
+        let next = self
             .shell
             .run_untyped(format!("${{VISUAL:-${{EDITOR:-vi}}}} '{quoted}'").as_bytes());
-        self.shell.restore_outcome(outcome);
+        if next.is_continue() {
+            self.shell.restore_outcome(outcome);
+        }
         if let Ok(text) = std::fs::read_to_string(&path) {
             buffer.set(text.trim_end_matches('\n'));
         }
         let _ = std::fs::remove_file(&path);
+        next
     }
 }
 
@@ -178,8 +182,8 @@ impl Context for Typing<'_> {
     fn widget(&mut self, name: &str, keys: &[u8], buffer: &mut Buffer) -> Custom {
         let custom = self.shell.run_widget(name, keys, buffer);
         if custom == Custom::Unknown && name == "edit-command-line" {
-            self.edit_elsewhere(buffer);
-            return Custom::Done(Vec::new());
+            let ended = self.edit_elsewhere(buffer).is_break();
+            return Custom::Done(ended.then_some(Request::Exit).into_iter().collect());
         }
         custom
     }
@@ -462,7 +466,9 @@ fn read_commands(shell: &mut Shell, startup: &Startup, editing: Editing) {
         let unfinished = typing.pending.take();
         prompter.keep(unfinished);
         // Before anything runs a program, which would take such a signal for its own.
-        shell.settle_signals();
+        if shell.settle_signals().is_break() {
+            return;
+        }
         let line = match read {
             Ok(Outcome::Line(line)) => line,
             Ok(Outcome::Interrupted) => {

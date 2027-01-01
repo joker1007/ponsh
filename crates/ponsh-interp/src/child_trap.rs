@@ -36,6 +36,22 @@ impl ChildEnds {
     pub(crate) fn note_helper(&mut self, pid: Pid) {
         self.helpers.push(pid);
     }
+
+    /// Forgets the helper `pid`, which something else has collected. Another process may get its
+    /// number.
+    pub(crate) fn forget_helper(&mut self, pid: Pid) {
+        self.helpers.retain(|&helper| helper != pid);
+    }
+
+    /// Forgets all the helpers, when there is no child left.
+    pub(crate) fn forget_helpers(&mut self) {
+        self.helpers.clear();
+    }
+
+    /// Notes that no trap runs, where the shell goes on after an `exit` in one.
+    pub(crate) fn leave_trap(&mut self) {
+        self.started = None;
+    }
 }
 
 impl Shell {
