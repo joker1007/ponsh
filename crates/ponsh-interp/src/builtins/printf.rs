@@ -132,19 +132,22 @@ fn integer(text: &[u8], charset: Charset) -> Result<i64, i64> {
 }
 
 fn float(text: &[u8], charset: Charset) -> Result<f64, f64> {
-    let text = lossy(text);
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(0.0);
-    }
-    if let Ok(value) = text.parse::<f64>() {
-        return Ok(value);
+    // After a quote each byte counts, also one that is not text.
+    if !matches!(text, [b'\'' | b'"', ..]) {
+        let text = lossy(text);
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(0.0);
+        }
+        if let Ok(value) = text.parse::<f64>() {
+            return Ok(value);
+        }
     }
     #[expect(
         clippy::cast_precision_loss,
         reason = "printf converts integers to floating point this way"
     )]
-    integer(text.as_bytes(), charset)
+    integer(text, charset)
         .map(|value| value as f64)
         .map_err(|value| value as f64)
 }

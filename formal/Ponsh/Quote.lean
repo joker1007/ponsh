@@ -269,7 +269,8 @@ theorem readRest_singles (n : Nat) : ∀ (t : List Nat) (prev : Option Nat) (res
 
 /-- The three ways a byte is written between `$'` and `'`. -/
 theorem ansiByte_cases (c : Charset) (b : Nat) :
-    (ansiByte c b = [b] ∧ b ≠ 39 ∧ b ≠ 92) ∨ (∃ e, ansiByte c b = [92, e] ∧ escapes.lookup e = some b) ∨
+    (ansiByte c b = [b] ∧ b ≠ 39 ∧ b ≠ 92) ∨
+      (∃ e, ansiByte c b = [92, e] ∧ escapes.lookup e = some b) ∨
       (ansiByte c b = [92, 48 + b / 64, 48 + b / 8 % 8, 48 + b % 8] ∧ b < 256) := by
   by_cases h : b ∈ [7, 8, 11, 12, 10, 9, 13, 27, 39, 92]
   · simp only [List.mem_cons, List.not_mem_nil, or_false] at h

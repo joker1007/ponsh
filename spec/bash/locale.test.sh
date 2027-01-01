@@ -386,3 +386,13 @@ od -An -c trace | head -1; sed 's/^[^+]*//' trace; rm trace
 + eval :
 + :
 ## END
+
+#### a byte after a quote is the number that printf reads for it
+x=$'\xe3'
+for LC_ALL in C.UTF-8 C; do
+  printf '%d %.0f %.0f %.0f %.0f\n' "'$x" "'$x" "\"$x" "'あ" "'a"
+done
+## STDOUT:
+227 227 227 12354 97
+227 227 227 227 97
+## END

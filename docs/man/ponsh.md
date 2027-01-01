@@ -141,7 +141,7 @@ change what the interactive shell does. They need not be exported.
   In the locales `C` and `POSIX` each byte of a value is a character to the script: for
   the length and the parts of a value, patterns, the case of letters and `read -n`. In any
   other, and if none is set, the characters are those of UTF-8. The line editor always
-  takes them as UTF-8.
+  takes them as UTF-8, and the regular expressions of `=~` always match bytes.
 - `LS_COLORS`: The colors of files in the completion menu.
 - `PONSH_COLORS`: The colors of the line editor. See [ponshline(1)](ponshline.md).
 - `PONSH_COMPLETE_WAIT`: How many milliseconds completion waits for carapace. The

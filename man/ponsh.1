@@ -198,7 +198,8 @@ In the locales \f[B]C\f[R] and \f[B]POSIX\f[R] each byte of a value is a
 character to the script: for the length and the parts of a value,
 patterns, the case of letters and \f[B]read \-n\f[R].
 In any other, and if none is set, the characters are those of UTF\-8.
-The line editor always takes them as UTF\-8.
+The line editor always takes them as UTF\-8, and the regular expressions
+of \f[B]=\(ti\f[R] always match bytes.
 .IP \(bu 2
 \f[B]LS_COLORS\f[R]: The colors of files in the completion menu.
 .IP \(bu 2
