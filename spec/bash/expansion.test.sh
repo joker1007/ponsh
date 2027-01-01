@@ -569,3 +569,47 @@ __v
 a__b /_a//b
 a__b
 ## END
+
+#### a tilde at the start of a pattern or a replacement
+HOME=/h z='~/a' y=/h/a u='a~b~'
+echo "${z/#~/$HOME}" ${z/#~/$HOME} "${y/#~/X}" ${y/#~/X} "${z/#~}" "${u/%~/X}" "${z/#~\//X}"
+echo "${z/~/X}" "${z//~/X}" "${y/~/X}" ${y//~/X} "${y/"~"/X}" "${z/#"~"/X}" "${z/#\~/X}"
+echo "${y#~}" ${y##~/} "${z#~}" "${z#\~}" "${u%~}" "${u%"~"}"
+echo "${y/a/~}" ${y/a/~/b} "${y/#$HOME/~}" "${y/#$HOME/\~}" "${y/a/x~}"
+echo "${y/#${n:-~}/X}" "${z/#${n:-~}/X}" "${z/#"${n:-~}"/X}" "${z/#~$n/X}"
+v=${z/#~/X} w=${y/#~/X}; echo "$v" "$w"
+a=(/h/b '~/c'); echo "${a[@]/#~/X}" ${a[@]#~}
+[[ ${y/#~/X} == "$y" ]]; echo $?
+HOME=; echo ${z/#~/X}
+## STDOUT:
+/h/a /h/a /h/a /h/a /a a~bX Xa
+~/a ~/a X/a X/a /h/a X/a X/a
+/a a ~/a /a a~b~ a~b
+/h//h /h//h/b /h/a ~/a /h/x~
+X/a ~/a X/a X/a
+X/a /h/a
+/h/b X/c /b ~/c
+0
+X/a
+## END
+
+#### a tilde prefix ends at a colon
+HOME=/h PWD=/p y=/h/a w=/h:b
+echo "${w#~:}" "${w/~:b/X}" "${w/#~:/X}" "${y/a/~:b}" "${y/a/~+:b}" ${y/a/b:~}
+case $w in ~:b) echo prefix;; esac
+case a:/h in a:~) echo no;; a:"~") echo no;; *) echo behind a colon;; esac
+[[ $w == ~:b ]]; echo $?
+echo ~:b ~:~ ~/c:~ a:~ '~':b ~"":b ${n:-~:b} "${n:-~:b}"
+echo ~:"b" ~:b\c ~:b/"c" ~:/\c "${y/a/~:"b"}"; [[ /h:b == ~:"b" ]]; echo $?
+v=~:~; echo "$v"; v=~:"b"; echo "$v"
+## STDOUT:
+b X /h:b /h//h:b /h//p:b /h/b:~
+prefix
+behind a colon
+0
+/h:b /h:~ /h/c:~ a:~ ~:b ~:b /h:b ~:b
+~:b ~:bc /h:b/c /h:/c /h/~:b
+1
+/h:/h
+/h:b
+## END

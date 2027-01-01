@@ -34,8 +34,19 @@ struct Cx<'a> {
     /// Unquoted literal text is split at `IFS` as if an expansion had produced it: the
     /// case for the word of `${name:-word}`.
     split_literals: bool,
-    /// A tilde is also expanded after a colon, as in the value of an assignment.
-    assignment: bool,
+    tildes: Tildes,
+}
+
+/// Where unquoted text has tildes that stand for home directories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tildes {
+    /// At the start of a word.
+    AtStart,
+    /// Also after each colon, as in the value of an assignment.
+    AfterColons,
+    /// Nowhere, except in the words of the expansions in the text. The pattern behind `/#`
+    /// and `/%` is like this: for bash the mark is the start of it.
+    Nowhere,
 }
 
 /// The value of a parameter before it becomes fields.
@@ -355,7 +366,7 @@ impl Shell {
             ifs: &ifs,
             quoted: false,
             split_literals: false,
-            assignment: false,
+            tildes: Tildes::AtStart,
         };
         let mut fields = Fields::new(true);
         let has_brace =
@@ -449,15 +460,19 @@ impl Shell {
 
     /// The directory a tilde prefix at the start of `text` stands for, and the text after
     /// the prefix. `last` tells whether the word ends with `text`.
-    fn tilde<'t>(&self, text: &'t [u8], last: bool, assignment: bool) -> Option<(Bytes, &'t [u8])> {
-        let end = text
-            .iter()
-            .position(|&byte| byte == b'/' || assignment && byte == b':')
-            .unwrap_or(text.len());
-        if end == text.len() && !last {
+    fn tilde<'t>(&self, text: &'t [u8], last: bool, tildes: Tildes) -> Option<(Bytes, &'t [u8])> {
+        // A colon ends the prefix in every word, but as in bash only the value of an
+        // assignment can have quotes between the colon and the next slash.
+        let run = match tildes {
+            Tildes::AfterColons => memchr::memchr2(b'/', b':', text),
+            Tildes::AtStart | Tildes::Nowhere => memchr::memchr(b'/', text),
+        };
+        if run.is_none() && !last {
             // The prefix runs into a quoted part or an expansion.
             return None;
         }
+        let run = run.unwrap_or(text.len());
+        let end = memchr::memchr(b':', &text[..run]).unwrap_or(run);
         let home = match &text[1..end] {
             b"" => self.lookup("HOME")?.into_owned(),
             b"+" => self.lookup("PWD")?.into_owned(),
@@ -491,16 +506,16 @@ impl Shell {
             }
         };
         let mut rest = text;
-        let mut prefix_allowed = first;
+        let mut prefix_allowed = first && cx.tildes != Tildes::Nowhere;
         loop {
             if prefix_allowed
                 && rest.first() == Some(&b'~')
-                && let Some((home, after)) = self.tilde(rest, last, cx.assignment)
+                && let Some((home, after)) = self.tilde(rest, last, cx.tildes)
             {
                 out.quoted(&home);
                 rest = after;
             }
-            if !cx.assignment {
+            if cx.tildes != Tildes::AfterColons {
                 break;
             }
             let Some(colon) = rest.windows(2).position(|pair| pair == b":~") else {
@@ -597,7 +612,7 @@ impl Shell {
         chunk: &Chunk,
         word: &Word,
         quoted: bool,
-        assignment: bool,
+        tildes: Tildes,
     ) -> Exec<Field> {
         let ifs = self.ifs();
         let cx = Cx {
@@ -605,7 +620,7 @@ impl Shell {
             ifs: &ifs,
             quoted,
             split_literals: false,
-            assignment,
+            tildes,
         };
         let mut fields = Fields::new(false);
         self.parts_into(cx, &word.parts, &mut fields)?;
@@ -621,23 +636,25 @@ impl Shell {
         {
             return Ok(source[part.span.range()].to_vec());
         }
-        Ok(self.string_field(chunk, word, false, false)?.text)
+        Ok(self.string_field(chunk, word, false, Tildes::AtStart)?.text)
     }
 
     /// Expands the value of an assignment: one string, with a tilde also expanded after a
     /// colon.
     pub(crate) fn expand_assignment(&mut self, chunk: &Chunk, word: &Word) -> Exec<Bytes> {
-        Ok(self.string_field(chunk, word, false, true)?.text)
+        Ok(self
+            .string_field(chunk, word, false, Tildes::AfterColons)?
+            .text)
     }
 
     /// Expands `word` as inside double quotes.
     pub(crate) fn expand_quoted(&mut self, chunk: &Chunk, word: &Word) -> Exec<Bytes> {
-        Ok(self.string_field(chunk, word, true, false)?.text)
+        Ok(self.string_field(chunk, word, true, Tildes::AtStart)?.text)
     }
 
     /// Expands `word` to one string that keeps which of its characters were quoted.
     pub(crate) fn expand_field(&mut self, chunk: &Chunk, word: &Word) -> Exec<Field> {
-        self.string_field(chunk, word, false, false)
+        self.string_field(chunk, word, false, Tildes::AtStart)
     }
 
     /// Expands `word` to a pattern: what was quoted matches only itself.
@@ -669,7 +686,7 @@ impl Shell {
             ifs: &ifs,
             quoted: true,
             split_literals: false,
-            assignment: false,
+            tildes: Tildes::AtStart,
         };
         let mut fields = Fields::new(false);
         let mut stripped = Bytes::new();
@@ -1167,8 +1184,13 @@ impl Shell {
                 };
                 match (kind, missing) {
                     (TestKind::Default, true) | (TestKind::Alternative, false) => {
+                        let tildes = match cx.tildes {
+                            Tildes::Nowhere => Tildes::AtStart,
+                            tildes => tildes,
+                        };
                         let inner = Cx {
                             split_literals: !cx.quoted,
+                            tildes,
                             ..cx
                         };
                         let at_empty = std::mem::take(&mut out.at_empty);
@@ -1188,13 +1210,17 @@ impl Shell {
                         return Ok(None);
                     }
                     (TestKind::Assign, true) => {
-                        let text = self.string_field(cx.chunk, word, cx.quoted, false)?.text;
+                        let text = self
+                            .string_field(cx.chunk, word, cx.quoted, Tildes::AtStart)?
+                            .text;
                         let subscript = self.subscript_text(cx, param)?;
                         self.assign(name, subscript.as_deref(), text.clone(), false)?;
                         Val::Scalar(Some(text))
                     }
                     (TestKind::Error, true) => {
-                        let message = self.string_field(cx.chunk, word, cx.quoted, false)?.text;
+                        let message = self
+                            .string_field(cx.chunk, word, cx.quoted, Tildes::AtStart)?
+                            .text;
                         if message.is_empty() {
                             self.report(format_args!("{name}: parameter null or not set"));
                         } else {
@@ -1232,16 +1258,22 @@ impl Shell {
                 pattern,
                 replacement,
             } => {
-                let pattern = self.expand_pattern(cx.chunk, pattern)?;
+                let anchored = matches!(scope, ReplaceScope::Prefix | ReplaceScope::Suffix);
+                let tildes = if anchored {
+                    Tildes::Nowhere
+                } else {
+                    Tildes::AtStart
+                };
+                let pattern = self.string_field(cx.chunk, pattern, false, tildes)?;
+                let pattern = pattern.pattern();
                 let replacement = match replacement {
                     Some(word) => {
-                        let field = self.string_field(cx.chunk, word, false, false)?;
+                        let field = self.string_field(cx.chunk, word, false, Tildes::AtStart)?;
                         replacement_pieces(&field)
                     }
                     None => vec![Bytes::new()],
                 };
                 // An empty pattern matches where the text starts or ends, and nowhere else.
-                let anchored = matches!(scope, ReplaceScope::Prefix | ReplaceScope::Suffix);
                 if pattern.is_empty() && !anchored || matches!(value, Val::Scalar(None)) {
                     value
                 } else {
