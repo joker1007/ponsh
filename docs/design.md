@@ -13,17 +13,17 @@ ponsh は、作者が zsh で使っている機能を保ったまま、桁違い
 
 ### 1.1 性能目標
 
-数値はすべて同じマシン (Ryzen 9 5900X、zsh 5.9.2、bash 5.3) で取ったもの。「現状」は 2026-12-30 の通常のビルド。
+数値はすべて同じマシン (Ryzen 9 5900X、zsh 5.9.2、bash 5.3) で取ったもの。「現状」は 2027-01-01 の通常のビルド、zsh は 2026-12-30 の計測。
 
 | 指標 | zsh | 目標 | 現状 |
 |---|---|---|---|
 | 起動から最初のプロンプトまで | 85 ms | 5 ms 以下 | 38 ms (最初の出力は 6.9 ms) |
-| 起動から入力が効くまで | 87 ms | 10 ms 以下 | 56 ms |
-| キー入力から再描画まで | 2.0 ms (p95 11 ms) | p99 で 1 ms 以下 | 0.08 ms (p95 0.23 ms) |
-| コマンド終了から次の入力まで | 67 ms | 1 ms 以下 | 6.2 ms |
-| 補完 (`git checko`、carapace) | 43 ms | carapace の時間が下限。入力は止めない | 45 ms |
-| ループ 30 万回 | 762 ms | zsh の 5 倍以上 | 168 ms (4.5 倍。PGO で 7.6 倍) |
-| `$(echo a)` 2000 回 | 612 ms | zsh の 10 倍以上 | 2.9 ms (200 倍以上) |
+| 起動から入力が効くまで | 87 ms | 10 ms 以下 | 53 ms |
+| キー入力から再描画まで | 2.0 ms (p95 11 ms) | p99 で 1 ms 以下 | 0.07 ms (p95 0.23 ms) |
+| コマンド終了から次の入力まで | 67 ms | 1 ms 以下 | 6.1 ms |
+| 補完 (`git checko`、carapace) | 43 ms | carapace の時間が下限。入力は止めない | 70 ms |
+| ループ 30 万回 | 762 ms | zsh の 5 倍以上 | 174 ms (4.4 倍。PGO で 7.1 倍) |
+| `$(echo a)` 2000 回 | 612 ms | zsh の 10 倍以上 | 3.0 ms (200 倍以上) |
 
 設計の前提になった観察:
 
@@ -571,36 +571,37 @@ bats-core (約 480 件)、ble.sh (約 7,900 件)、modernish (約 360 件) の�
 - リリースビルドは `lto = "fat"`、`codegen-units = 1`、`panic = "abort"`。PGO (`make pgo`、中身は `bench/build-pgo.sh`) は、計測用のビルドで `bench/scripts/` と spec 全件を実行し、その結果を使う。インタプリタが回る処理で 2〜4 割速くなり、プロセスを作る処理と対話は変わらない。プロファイルを取り直すと 1〜2 割動くので、数値は幅を持って読む。
 - アロケータは標準のまま。jemalloc に替えても効果がなかった。
 
-### 12.1 2026-12-30 の計測
+### 12.1 2027-01-01 の計測
 
-`bench/results/main-2026-12-30` (`make bench BENCH_SHELLS=all`)。word-splitting の zsh だけは、`shwordsplit` を付けて翌日に同じマシンで測った。命令数は 1 回の実行あたりの平均 (百万)。
+ponsh は `bench/results/main-2027-01-01` (`make bench`)、ほかのシェルは同じマシンの `bench/results/main-2026-12-30` (`make bench BENCH_SHELLS=all`)。word-splitting の zsh だけは、`shwordsplit` を付けてその翌日に測った。命令数は 1 回の実行あたりの平均 (百万)。
 
 | 測るもの | zsh | bash | dash | ponsh | ponsh (PGO) | 命令数: ponsh | PGO |
 |---|---|---|---|---|---|---|---|
-| startup (`-c exit`) | 1.1 ms | 1.1 ms | 0.6 ms | 1.1 ms | 1.0 ms | 0.99 | 0.89 |
-| command-substitution (`$(echo a)` 2000 回) | 612 ms | 750 ms | 402 ms | 2.9 ms | 2.1 ms | 21.2 | 15.5 |
-| function-substitution (`$(f a b)` 2000 回) | 708 ms | 814 ms | 438 ms | 41 ms | 37 ms | 66.5 | 52.7 |
-| program-substitution (`$(/bin/true)` 2000 回) | 1234 ms | 1239 ms | 957 ms | 706 ms | 704 ms | 365 | 360 |
-| function-call | 1223 ms | 650 ms | 176 ms | 192 ms | 131 ms | 2045 | 1605 |
-| loop | 762 ms | 640 ms | 266 ms | 168 ms | 100 ms | 2093 | 1503 |
-| string-ops | 767 ms | 1015 ms | 507 ms | 268 ms | 168 ms | 3179 | 2272 |
-| glob | 460 ms | 379 ms | 299 ms | 79 ms | 67 ms | 699 | 545 |
-| word-splitting | 360 ms | 498 ms | 163 ms | 145 ms | 95 ms | 1943 | 1389 |
-| read-lines (`while read` で 20 万行) | 2966 ms | 1134 ms | 204 ms | 591 ms | 535 ms | 2626 | 2159 |
-| external-command | 1287 ms | 1092 ms | 690 ms | 696 ms | 695 ms | 359 | 355 |
-| path-lookup | 1447 ms | 1263 ms | 818 ms | 821 ms | 818 ms | 507 | 502 |
-| pipeline | 457 ms | 431 ms | 336 ms | 315 ms | 310 ms | 146 | 145 |
-| 起動のシステムコール | 153 | 155 | 48 | 121 | 111 | | |
+| startup (`-c exit`) | 1.1 ms | 1.1 ms | 0.6 ms | 1.1 ms | 1.0 ms | 1.06 | 0.89 |
+| command-substitution (`$(echo a)` 2000 回) | 612 ms | 750 ms | 402 ms | 3.0 ms | 2.2 ms | 21.1 | 15.3 |
+| function-substitution (`$(f a b)` 2000 回) | 708 ms | 814 ms | 438 ms | 7.5 ms | 5.2 ms | 69.8 | 52.7 |
+| program-substitution (`$(/bin/true)` 2000 回) | 1234 ms | 1239 ms | 957 ms | 677 ms | 673 ms | 381 | 375 |
+| function-call | 1223 ms | 650 ms | 176 ms | 192 ms | 138 ms | 2047 | 1567 |
+| loop | 762 ms | 640 ms | 266 ms | 174 ms | 108 ms | 2079 | 1467 |
+| string-ops | 767 ms | 1015 ms | 507 ms | 264 ms | 160 ms | 3123 | 2190 |
+| glob | 460 ms | 379 ms | 299 ms | 80 ms | 65 ms | 709 | 536 |
+| word-splitting | 360 ms | 498 ms | 163 ms | 154 ms | 88 ms | 1918 | 1306 |
+| read-lines (`while read` で 20 万行) | 2966 ms | 1134 ms | 204 ms | 596 ms | 534 ms | 2705 | 2191 |
+| external-command | 1287 ms | 1092 ms | 690 ms | 671 ms | 667 ms | 375 | 370 |
+| path-lookup | 1447 ms | 1263 ms | 818 ms | 787 ms | 796 ms | 519 | 514 |
+| pipeline | 457 ms | 431 ms | 336 ms | 307 ms | 303 ms | 151 | 149 |
+| 起動のシステムコール | 153 | 155 | 48 | 123 | 112 | | |
 
 | 対話 (中央値) | zsh | ponsh |
 |---|---|---|
 | 最初の出力 | 49.7 ms | 6.9 ms |
-| 最初のプロンプト / 入力可能 | 84.6 / 86.9 ms | 38.5 / 56.1 ms |
-| コマンド 1 回の往復 | 66.5 ms | 6.2 ms |
-| キー入力の反映 | 2.0 ms | 0.08 ms |
-| 補完 | 43.4 ms | 45.1 ms |
+| 最初のプロンプト / 入力可能 | 84.6 / 86.9 ms | 37.5 / 52.8 ms |
+| コマンド 1 回の往復 | 66.5 ms | 6.1 ms |
+| キー入力の反映 | 2.0 ms | 0.07 ms |
+| 補完 | 43.4 ms | 69.6 ms |
 
 - external-command、path-lookup、pipeline は dash と同じ水準で、残りは fork と exec のカーネルの仕事。
+- 補完の ponsh と zsh は、条件が違う。ponsh の計測の前に、作者の carapace の spec が増えた。セッションの最初の補完では、`carapace --list` がその全部を読む。
 - `bench/run-syscalls.sh` で ponsh の forks が 1 になるのは、実行用のスレッドを 1 つ作るため。プロセスは作っていない。
 
 ## 13. 決定事項
