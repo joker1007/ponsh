@@ -324,7 +324,13 @@ impl Shell {
                     if let Some(position) = &mut self.position {
                         position.enter(&chunk);
                     }
-                    match self.run_list(&chunk, &script.items) {
+                    let last = extent == Extent::TopLevel && reader.is_at_end();
+                    let ran = if last && self.command_string {
+                        self.run_last_line(&chunk, &script.items)
+                    } else {
+                        self.run_list(&chunk, &script.items)
+                    };
+                    match ran {
                         Ok(()) => {}
                         Err(Flow::Abort | Flow::AbortAll) if extent == Extent::TopLevel => {}
                         // The rest is still searched for errors, but the caller stops.
@@ -360,6 +366,25 @@ impl Shell {
             self.refusals_pass = refusals_passed;
         }
         result.map(|()| any)
+    }
+
+    /// Runs `items`, the last line of the argument of `-c`. As in bash, a program at its very end
+    /// takes the place of a shell with job control that has nothing left to do: in a group of
+    /// its own it would outlive a signal to the group of the shell, as `timeout` sends it.
+    fn run_last_line(&mut self, chunk: &Chunk, items: &[ListItem]) -> Exec {
+        let Some((last, before)) = items.split_last() else {
+            return Ok(());
+        };
+        self.run_list(chunk, before)?;
+        self.replace_next = self.options.monitor
+            && !self.interactive
+            && !self.subshell
+            && !last.background
+            && last.list.rest.is_empty()
+            && is_plain(&last.list.first)
+            && self.traps.values().all(Vec::is_empty)
+            && self.jobs.iter().all(|job| job.alive().is_empty());
+        self.run_list(chunk, std::slice::from_ref(last))
     }
 
     /// Writes the lines of `source` up to `read` to standard error under `set -v`, but for those
@@ -551,7 +576,7 @@ impl Shell {
 
     /// Runs the trap of the condition `name`, if one is set and it is not running, for
     /// `interrupted`.
-    fn run_trap(&mut self, name: &'static str, interrupted: Interrupted) -> Exec {
+    pub(crate) fn run_trap(&mut self, name: &'static str, interrupted: Interrupted) -> Exec {
         if self.running_traps.contains(&name) {
             return Ok(());
         }
@@ -939,8 +964,7 @@ impl Shell {
                     if let Some(input) = input {
                         ponsh_sys::close(input);
                     }
-                    launch.abandon();
-                    self.reclaim_terminal();
+                    self.abandon(launch);
                     return Err(flow);
                 }
                 None => None,
@@ -971,8 +995,7 @@ impl Shell {
                         ponsh_sys::close(read);
                         ponsh_sys::close(write);
                     }
-                    launch.abandon();
-                    self.reclaim_terminal();
+                    self.abandon(launch);
                     return Err(flow);
                 }
             };

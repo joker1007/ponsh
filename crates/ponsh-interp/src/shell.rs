@@ -602,9 +602,12 @@ pub struct Shell {
     pub(crate) interactive: bool,
     /// Whether this is such a shell or a copy of one.
     pub(crate) from_interactive: bool,
-    /// The terminal of an interactive shell.
+    /// The terminal of an interactive shell, or the one that a script with job control hands to
+    /// its jobs, if it has one.
     pub(crate) terminal: Option<ponsh_sys::Fd>,
-    /// The process group of an interactive shell, which has the terminal while no job does.
+    /// Whether a script has looked for its terminal; see [`Shell::terminal_for_job`].
+    pub(crate) terminal_sought: bool,
+    /// The process group of the shell where it has a terminal, which has that while no job does.
     pub(crate) group: Pid,
     /// The process group the shell was in before it made its own, to go back to.
     pub(crate) original_group: Option<Pid>,
@@ -753,6 +756,7 @@ impl Shell {
             interactive: false,
             from_interactive: false,
             terminal: None,
+            terminal_sought: false,
             group: 0,
             original_group: None,
             line: crate::line::Line::default(),

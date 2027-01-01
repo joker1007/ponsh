@@ -126,16 +126,17 @@ pub(super) fn fg(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let alive = job.alive();
     shell.unreaped = shell.unreaped.saturating_sub(alive.len());
     shell.unwatched.retain(|pid| !alive.contains(pid));
-    if let (Some(terminal), Some(modes)) = (shell.terminal, job.modes.take()) {
+    let terminal = shell.terminal_for_job();
+    if let (Some(terminal), Some(modes)) = (terminal, job.modes.take()) {
         let _ = ponsh_sys::set_terminal_modes(terminal, &modes);
     }
-    if let (Some(terminal), Some(group)) = (shell.terminal, job.group) {
-        let _ = ponsh_sys::set_foreground_group(terminal, group);
+    if let (Some(terminal), Some(group)) = (terminal, job.group) {
+        shell.hand_terminal(terminal, group, group);
     }
     if let Err(error) = job.resume() {
         shell.report(format_args!("fg: {}", describe(&error)));
     }
-    let statuses = shell.foreground(job)?;
+    let statuses = shell.foreground(job, terminal)?;
     Ok(statuses.last().copied().unwrap_or(0))
 }
 
@@ -164,9 +165,11 @@ pub(super) fn suspend(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     }
     // Whoever continued the shell may have left it in the background, and whoever had the
     // terminal meanwhile may have left it in other modes.
-    shell.await_foreground();
-    shell.reclaim_terminal();
-    shell.restore_terminal();
+    if shell.interactive {
+        shell.await_foreground();
+        shell.reclaim_terminal();
+        shell.restore_terminal();
+    }
     Ok(0)
 }
 

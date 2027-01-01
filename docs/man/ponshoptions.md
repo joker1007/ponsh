@@ -101,7 +101,9 @@ letter: `set -e` and `set +e`. `set -o` alone lists all of them.
   effect in another.
 - `history`: The lines that are typed go into the history. On in an interactive shell; it
   has no effect in another.
-- `monitor`: `-m`: job control. On in an interactive shell.
+- `monitor`: `-m`: job control. On in an interactive shell. In a script, too, each command gets a
+  process group of its own then, the script goes on when one is stopped, and ends when one is
+  ended by the interrupt key.
 - `noclobber`: `-C`: `>` does not overwrite a file. `>|` does.
 - `noexec`: `-n`: nothing more runs, but the rest of a script is still read, which finds
   the syntax errors in it. An interactive shell ignores it.
