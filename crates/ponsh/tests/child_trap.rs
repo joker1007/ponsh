@@ -64,7 +64,7 @@ fn the_last_child_that_a_wait_is_for_may_end_while_the_trap_runs() {
 #[test]
 fn it_runs_for_a_pipeline_whose_last_command_waits_in_the_shell() {
     // Bash loses count now and then, where several end at once.
-    for waits in ["/bin/sleep 0.1", "/bin/sleep 0.1 & wait"] {
+    for waits in ["/bin/sleep 0.3", "/bin/sleep 0.3 & wait"] {
         let script = format!(
             "shopt -s lastpipe; trap t CHLD
             (exit 3) | (exit 4) | {{ {waits}; echo $n; }}; echo ${{PIPESTATUS[*]}} $n"
@@ -84,8 +84,10 @@ fn a_shell_that_outlives_an_exec_learns_how_its_children_end() {
 
 #[test]
 fn a_wait_is_for_what_the_trap_starts_too() {
-    // Each child that ends makes room for the next.
-    let script = "left=5; next() { if [ $left -gt 0 ]; then left=$((left - 1)); /bin/true & fi; }
+    // Each child that ends makes room for the next, which outlives the trap that starts it: one
+    // that ends while the trap runs may count as one with others.
+    let script =
+        "left=5; next() { if [ $left -gt 0 ]; then left=$((left - 1)); /bin/sleep 0.2 & fi; }
         trap 't; next' CHLD; next; next; wait; echo $n $left";
     assert_eq!(output(script), "5 0\n");
 }
