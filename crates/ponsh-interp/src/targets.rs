@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use ponsh_expand::arith::ArithError;
 use ponsh_syntax::ParseOptions;
-use ponsh_syntax::ast::{AssignValue, Assignment, CommandKind, Word};
+use ponsh_syntax::ast::{Arg, AssignValue, Assignment, CommandKind, Word, WordPart, WordPartKind};
 
 use crate::exec::Rhs;
 use crate::shell::{Chunk, Exec, Flow, Shell};
@@ -43,9 +43,62 @@ impl<'t> Target<'t> {
     }
 }
 
+/// What a command got between the brackets of an element of an associative array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Key {
+    /// Text that is still to be expanded.
+    Raw,
+    /// The key itself: it was expanded with the word. To expand it again would run what a value
+    /// contains.
+    Expanded,
+}
+
+/// Returns whether `words`, those of a command, are seen to start with `unset`, which may be
+/// behind `command`. As in bash, only then are its operands known as elements before they are
+/// expanded, and neither options of `command` nor quotes may hide it.
+pub(crate) fn is_seen_to_unset(chunk: &Chunk, words: &[Arg]) -> bool {
+    for word in words {
+        let Arg::Word(word) = word else {
+            return false;
+        };
+        match word.span.bytes(&chunk.source) {
+            b"unset" => return true,
+            b"command" => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Returns whether `word` is seen to be an element, `name[subscript]`: neither the name nor the
+/// brackets are quoted or come from an expansion.
+pub(crate) fn is_seen_as_element(chunk: &Chunk, word: &Word) -> bool {
+    let literal = |part: Option<&WordPart>| {
+        part.filter(|part| part.kind == WordPartKind::Literal)
+            .map(|part| part.span.bytes(&chunk.source))
+    };
+    let (Some(first), Some(last)) = (literal(word.parts.first()), literal(word.parts.last()))
+    else {
+        return false;
+    };
+    let open = first.iter().position(|&byte| byte == b'[');
+    open.is_some_and(|open| is_name(&first[..open])) && last.ends_with(b"]")
+}
+
+/// Splits `name[subscript]` at its brackets. Any other text is a name alone. Unlike with
+/// [`Target::parse`], neither part needs to be a good one.
+pub(crate) fn split_subscript(text: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let open = text.iter().position(|&byte| byte == b'[');
+    let split = open.and_then(|open| Some((&text[..open], text[open + 1..].strip_suffix(b"]")?)));
+    match split {
+        Some((name, subscript)) => (name, Some(subscript)),
+        None => (text, None),
+    }
+}
+
 /// Whether `text` can stand between the brackets of an element: its quotes are closed, and the
 /// bracket after it is the one that closes the subscript.
-fn is_subscript(text: &[u8]) -> bool {
+pub(crate) fn is_subscript(text: &[u8]) -> bool {
     !text.is_empty() && (is_plain(text) || parse_subscript(text).is_some())
 }
 

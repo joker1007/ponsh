@@ -143,7 +143,8 @@ These options of bash are taken and listed, so that scripts go on, but change no
 alone lists all of them.
 
 - `array_expand_once`, `assoc_expand_once`: With either, the subscript of an element that is
-  named to `read`, `printf -v` or `wait -p` is not expanded, and neither is that of a
+  named to `read`, `printf -v` or `wait -p` is not expanded, and neither is the key of an
+  associative array that is named to `unset` or `test -v`, or the subscript of a
   reference that is read in an expression of `let`. Off by default.
 - `autocd`: A command that is the name of a directory changes to it. It works in an
   interactive shell. Off by default.

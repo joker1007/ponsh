@@ -1055,3 +1055,155 @@ new
 []
 declare -n q="q"
 ## END
+
+#### unset expands the key that it gets as text
+show() { for key in "${!h[@]}"; do printf '<%s>\n' "$key"; done | LC_ALL=C sort | paste -sd' '; }
+declare -A h=([a b]=1 [x]=2 ['$k']=3 ['a]b']=4 ['"q"']=5); k='a b'; HOME=/home/x; h[~]=6
+unset 'h[$k]'; echo $?; show
+k='a]b'; unset 'h["$k"]'; show
+unset 'h[$(echo x)]'; show
+unset 'h[\$k]' 'h[~]' "h['\"q\"']"; show
+unset 'h[~]'; echo $?; echo ${#h[@]}
+## STDOUT:
+0
+<"q"> <$k> </home/x> <a]b> <x>
+<"q"> <$k> </home/x> <x>
+<"q"> <$k> </home/x>
+
+0
+0
+## END
+
+#### unset expands a key only once
+show() { for key in "${!h[@]}"; do printf '<%s>\n' "$key"; done | LC_ALL=C sort | paste -sd' '; }
+declare -A h=([zz]=1 ['$k']=2 ['$(echo ran >&2)']=3); k=zz
+x='$k'; unset 'h[$x]'; show
+x='$(echo ran >&2)'; unset 'h[$x]' 2>&1; show
+x='$k'; h['$k']=2; unset "h[$x]"; show
+## STDOUT:
+<$(echo ran >&2)> <zz>
+<zz>
+<$k>
+## END
+
+#### a key that unset gets in an element written out is not expanded again
+show() { for key in "${!h[@]}"; do printf '<%s>\n' "$key"; done | LC_ALL=C sort | paste -sd' '; }
+k=zz; code='$(echo ran >&2; echo zz)'
+fill() { declare -gA h=([zz]=1 ['$k']=2 [$code]=3); }
+fill; unset h["$code"] 2>&1; show
+fill; command unset -v h["$code"] 2>&1; show
+fill; x=1 unset x h["$code"] 'h[$k]' 2>&1; show
+fill; declare -n r=h; unset r['$k'] 2>&1; show
+fill; builtin unset h["$code"] 2>&1; show
+fill; unset "h[$code]" 2>&1; show
+fill; name=unset; $name h["$code"] 2>&1; show
+## STDOUT:
+<$k> <zz>
+<$k> <zz>
+<$k>
+<$(echo ran >&2; echo zz)> <zz>
+ran
+<$(echo ran >&2; echo zz)> <$k>
+ran
+<$(echo ran >&2; echo zz)> <$k>
+ran
+<$(echo ran >&2; echo zz)> <$k>
+## END
+
+#### what unset does with keys that are special or no keys
+show() { for key in "${!h[@]}"; do printf '<%s>\n' "$key"; done | LC_ALL=C sort | paste -sd' '; }
+declare -A h=([@]=1 ['*']=2 [']']=3 [a]=4); close=']'
+unset 'h[$close]'; show
+unset "h[$close]"; echo $?
+unset 'h[$none]' 2> /dev/null; echo $?; show
+unset "h[']"; echo $?; show
+declare -A e; unset 'e[$(echo ran >&2; echo a)]' 2>&1; echo $?
+unset 'nothing[$(echo ran >&2; echo a)]' 2>&1; echo $?
+readonly h; unset 'h[$(echo ran >&2; echo a)]' 2>&1 | grep -c ran; show
+## STDOUT:
+<*> <@> <a>
+0
+1
+<*> <@> <a>
+0
+<*> <@> <a>
+ran
+0
+0
+0
+<*> <@> <a>
+## END
+
+#### with assoc_expand_once unset and test -v take the key as it is
+show() { for key in "${!h[@]}"; do printf '<%s>\n' "$key"; done | LC_ALL=C sort | paste -sd' '; }
+shopt -s assoc_expand_once
+declare -A h=([zz]=1 ['$k']=2 ['$(echo ran >&2)']=3); k=zz
+test -v 'h[$k]'; echo $?; unset 'h[$k]'; show; test -v 'h[$k]'; echo $?
+[ -v 'h[$(echo ran >&2)]' ]; echo $?; unset 'h[$(echo ran >&2)]'; show
+[[ -v 'h[$k]' ]]; echo $?
+## STDOUT:
+0
+<$(echo ran >&2)> <zz>
+1
+0
+<zz>
+0
+## END
+
+#### test -v expands the key that it gets as text
+declare -A h=([a b]=1 ['a]b']=2 ['"q"']=3 ['$k']=4); k='a b'
+test -v 'h[$k]'; echo $?; [ -v 'h["$k"]' ]; echo $?; test -v "h[$k]"; echo $?
+k='a]b'; test -v 'h[$k]'; echo $?; test -v "h[$k]"; echo $?
+k='"q"'; test -v 'h[$k]'; echo $?; test -v "h[$k]"; echo $?
+k=none; test -v 'h[$k]'; echo $?; test -v 'h[\$k]'; echo $?
+test -v 'h[$(echo ran >&2; echo "a b")]' 2>&1; echo $?
+declare -n r=h; k='a b'; test -v 'r[$k]'; echo $?
+test -v 'h[$none]' 2> /dev/null; echo $?
+[ ! -v 'h[$k]' -o -v 'h[$k]' ]; echo $?
+(test -v 'h[${none?}]'; echo no) 2> /dev/null; echo $?
+## STDOUT:
+0
+0
+0
+0
+1
+0
+1
+1
+0
+ran
+0
+0
+1
+0
+1
+## END
+
+#### [[ -v ]] expands a key that is seen in the word only once
+declare -A h=([zz]=1); k=zz; x='$k'; code='$(echo ran >&2; echo zz)'
+[[ -v 'h[$k]' ]]; echo $?; [[ -v h[$k] ]]; echo $?; [[ -v "h[$k]" ]]; echo $?
+t='h[$k]'; [[ -v $t ]]; echo $?; [[ -v "$t" ]]; echo $?
+[[ -v h[$x] ]]; echo $?; [[ -v "h[$x]" ]]; echo $?; [[ -v h["$x"] ]]; echo $?
+[[ -v h[$code] ]] 2>&1; echo $?; [[ -v "h[$code]" ]] 2>&1; echo $?
+[[ -v "h["$code"]" ]] 2>&1; echo $?; t="h[$code]"; [[ -v $t ]] 2>&1; echo $?
+h[$code]=1; [[ -v h[$code] ]] 2>&1; echo $?; [[ -v "h[$code]" ]] 2>&1; echo $?
+[[ -v 'h[$none]' ]] 2> /dev/null; echo $?
+## STDOUT:
+0
+0
+0
+0
+0
+1
+1
+1
+1
+1
+ran
+0
+ran
+0
+0
+0
+1
+## END

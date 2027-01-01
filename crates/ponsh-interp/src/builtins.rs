@@ -13,7 +13,9 @@ use crate::exec::{Assign, Extent, Rhs};
 use crate::interactive::CommandSearch;
 use crate::jobs::Ground;
 use crate::shell::{Exec, Flow, Shell, TrapStatus};
-use crate::targets::{Assigned, Referent, Target, invalid_name, no_variable};
+use crate::targets::{
+    Assigned, Key, Referent, Target, invalid_name, is_subscript, no_variable, split_subscript,
+};
 use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int};
 use crate::vars::{Hidden, Value, Var};
 use std::borrow::Cow;
@@ -1061,14 +1063,6 @@ fn shopt(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     heed_noexec(shell, status)
 }
 
-/// Splits `name[subscript]` into its parts. Any other text is a name alone.
-fn split_subscript(text: &str) -> (&str, Option<&str>) {
-    match text.split_once('[') {
-        Some((name, rest)) if rest.ends_with(']') => (name, Some(&rest[..rest.len() - 1])),
-        _ => (text, None),
-    }
-}
-
 /// Takes the function `name` away. Reports it and returns false if `readonly -f` keeps it.
 fn remove_function(shell: &mut Shell, name: &[u8]) -> bool {
     if shell.readonly_functions.contains(name) {
@@ -1109,21 +1103,32 @@ fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         ));
         return Ok(1);
     }
+    let expanded = std::mem::take(&mut shell.expanded_keys);
     let mut status = 0;
-    for name in names {
+    for (at, name) in names.iter().enumerate() {
         if functions {
             if !remove_function(shell, name) {
                 status = 1;
             }
             continue;
         }
-        let text = lossy(name);
-        let (variable, subscript) = split_subscript(&text);
-        if !is_name(variable.as_bytes()) {
-            shell.report(format_args!("unset: {text}: not a valid identifier"));
+        let (variable, subscript) = split_subscript(name);
+        let Some(variable) = std::str::from_utf8(variable)
+            .ok()
+            .filter(|name| is_name(name.as_bytes()))
+        else {
+            shell.report(format_args!(
+                "unset: {}: not a valid identifier",
+                lossy(name)
+            ));
             status = 1;
             continue;
-        }
+        };
+        let key = if expanded.contains(&(names.len() - at)) {
+            Key::Expanded
+        } else {
+            Key::Raw
+        };
         // It is the reference that goes, unless the variable that covers it is to stay.
         let uncovered = subscript.is_none()
             && !shell.vars.is_readonly(variable)
@@ -1138,9 +1143,9 @@ fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 Ok(())
             }
         } else if reference {
-            unset_referent(shell, variable, subscript)
+            unset_referent(shell, variable, subscript, key)
         } else {
-            shell.unset(variable, subscript.map(str::as_bytes))
+            unset_named(shell, variable, subscript, key)
         };
         if uncovered {
             shell.vars.cover_reference(variable);
@@ -1160,15 +1165,46 @@ fn unset(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     Ok(status)
 }
 
+/// Removes the variable `name`, which is no reference, or its element with the text `subscript`
+/// between the brackets.
+fn unset_named(
+    shell: &mut Shell,
+    name: &str,
+    subscript: Option<&[u8]>,
+    key: Key,
+) -> Result<(), ArithError> {
+    let Some(text) = subscript else {
+        return shell.unset(name, None);
+    };
+    // What is read-only is refused before the subscript runs any commands.
+    let is_final = key == Key::Expanded || shell.expands_once() || !shell.is_associative(name);
+    if is_final || shell.vars.is_readonly(name) {
+        return shell.unset(name, Some(text));
+    }
+    if !is_subscript(text) {
+        // As in bash, this names nothing.
+        return Ok(());
+    }
+    let key = shell.expand_subscript(text)?;
+    if key.is_empty() {
+        return Err(ArithError::refused(format!(
+            "[{}]: bad array subscript",
+            lossy(text)
+        )));
+    }
+    shell.unset(name, Some(&key))
+}
+
 /// Removes what the reference `name` stands for, or the element `subscript` of it. A
 /// reference to nothing is itself removed.
 fn unset_referent(
     shell: &mut Shell,
     name: &str,
-    subscript: Option<&str>,
+    subscript: Option<&[u8]>,
+    key: Key,
 ) -> Result<(), ArithError> {
     match shell.follow(name) {
-        Referent::Variable(target) => shell.unset(&target, subscript.map(str::as_bytes)),
+        Referent::Variable(target) => unset_named(shell, &target, subscript, key),
         // An element has none of its own, and neither has what is not there.
         _ if subscript.is_some() => Ok(()),
         Referent::Element { array, subscript } => {

@@ -564,6 +564,9 @@ pub struct Shell {
     /// Whether programs are looked for where the system keeps its own, for `command -p`,
     /// and not in `PATH`.
     pub(crate) standard_path: bool,
+    /// Which operands of the `unset` that is about to run have a subscript that was expanded as
+    /// one, and is not expanded again. Each is counted from the last argument, which is 1.
+    pub(crate) expanded_keys: Vec<usize>,
     /// The functions being run, innermost last.
     pub(crate) call_stack: Vec<Rc<Function>>,
     /// Whether a trap for a signal is set, so that arrived signals have to be looked for.
@@ -742,6 +745,7 @@ impl Shell {
             no_errexit: 0,
             refusals_pass: false,
             standard_path: false,
+            expanded_keys: Vec::new(),
             call_stack: Vec::new(),
             traps_armed: false,
             ending_armed: false,

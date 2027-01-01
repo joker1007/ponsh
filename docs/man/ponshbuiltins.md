@@ -695,7 +695,8 @@ test [expression]
 
 Tests a condition. There are tests for files, such as `-e`, `-f`, `-d`, `-r`, `-w`, `-x`
 and `-s`, for strings, `-n`, `-z`, `=` and `!=`, for numbers, `-eq`, `-ne`, `-lt`,
-`-le`, `-gt` and `-ge`, and `-v` for whether a variable is set.
+`-le`, `-gt` and `-ge`, and `-v` for whether a variable or an element of an array is
+set. The key of an element of an associative array is expanded, as by `unset`.
 
 ## `times`
 
@@ -773,6 +774,10 @@ unset [-f | -v | -n] name ...
 
 Removes variables, or functions with `-f`. For a reference, what it refers to is
 removed, or with `-n` the reference itself. An element of an array is `name[index]`.
+
+The key of an element of an associative array is expanded, so quote the whole operand:
+`unset 'map[$key]'` removes the element with the key that `$key` stands for, whatever is
+in it. With `shopt -s assoc_expand_once` the key is not expanded.
 
 ## `wait`
 

@@ -30,7 +30,7 @@ use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{
     Chunk, Commands, Exec, Flow, Function, Interrupted, Position, Shell, TrapStatus,
 };
-use crate::targets::{Assigned, Referent};
+use crate::targets::{Assigned, Referent, is_seen_as_element, is_seen_to_unset};
 use crate::util::{Bytes, c_string, describe, lossy, parse_int};
 use crate::vars::{Hidden, Temporary, Value};
 
@@ -2076,9 +2076,17 @@ impl Shell {
     ) -> Exec {
         let mut args = Vec::with_capacity(simple.args.len());
         let mut declared = Vec::new();
+        let mut elements = Vec::new();
+        let unsets = is_seen_to_unset(chunk, &simple.args);
         for arg in &simple.args {
             match arg {
-                Arg::Word(word) => self.expand_word_into(chunk, word, &mut args)?,
+                Arg::Word(word) => {
+                    let before = args.len();
+                    self.expand_word_into(chunk, word, &mut args)?;
+                    if unsets && is_seen_as_element(chunk, word) {
+                        elements.extend(before..args.len());
+                    }
+                }
                 Arg::Assignment(assignment)
                     if !self.functions.contains_key(&args[0])
                         && builtins::declares(self, &args[0]) =>
@@ -2103,7 +2111,8 @@ impl Shell {
             assignment_text(assign, &mut text);
             text
         });
-        let result = self.run_words(chunk, command, simple, &mut args, declared, spawn);
+        let seen = Seen { declared, elements };
+        let result = self.run_words(chunk, command, simple, &mut args, seen, spawn);
         if result == Err(Flow::Exit) {
             // The `EXIT` trap sees that of the command before.
             return result;
@@ -2116,18 +2125,22 @@ impl Shell {
         result
     }
 
-    /// Runs the simple command `command`, whose words are expanded to `args`. Those that are
-    /// assignments of a declaration builtin are in `declared` too, each with its place. A
-    /// function takes the words with it, and `$_` is then set here.
+    /// Runs the simple command `command`, whose words are expanded to `args`. What they were seen
+    /// to be before that is in `seen`. A function takes the words with it, and `$_` is then set
+    /// here.
     fn run_words(
         &mut self,
         chunk: &Chunk,
         command: &Command,
         simple: &SimpleCommand,
         args: &mut Vec<Bytes>,
-        mut declared: Vec<(usize, Assign)>,
+        seen: Seen,
         spawn: Spawn,
     ) -> Exec {
+        let Seen {
+            mut declared,
+            elements,
+        } = seen;
         // The assignments are the shell's to expand, also for a program: what that changes stays.
         let mut hidden = self.push_temporary(chunk, &simple.assignments)?;
         if self.options.xtrace {
@@ -2200,7 +2213,17 @@ impl Shell {
             // Those of exec without a command stay in effect, if all of them could be made.
             let stay = is_exec && redirected == Ok(true);
             let result = match redirected {
-                Ok(true) => builtin(self, args).map(|status| self.status = status),
+                Ok(true) => {
+                    if !elements.is_empty() {
+                        // `command` takes words from the front away.
+                        self.expanded_keys = elements.iter().map(|at| args.len() - at).collect();
+                    }
+                    let result = builtin(self, args).map(|status| self.status = status);
+                    if !elements.is_empty() {
+                        self.expanded_keys.clear();
+                    }
+                    result
+                }
                 Ok(false) => Ok(()),
                 Err(flow) => Err(flow),
             };
@@ -3047,6 +3070,15 @@ impl Shell {
         var.value = Some(Value::Indexed(elements));
         wrong
     }
+}
+
+/// What words of a command were seen to be in the script, which their expansions do not tell.
+/// Each has its place in the arguments.
+struct Seen<'a> {
+    /// The assignments of a declaration builtin.
+    declared: Vec<(usize, Assign<'a>)>,
+    /// The elements that `unset` gets; see [`Shell::expanded_keys`].
+    elements: Vec<usize>,
 }
 
 /// Reads `fd` to its end.

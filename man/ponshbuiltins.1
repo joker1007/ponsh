@@ -758,7 +758,9 @@ There are tests for files, such as \f[B]\-e\f[R], \f[B]\-f\f[R],
 \f[B]\-s\f[R], for strings, \f[B]\-n\f[R], \f[B]\-z\f[R], \f[B]=\f[R]
 and \f[B]!=\f[R], for numbers, \f[B]\-eq\f[R], \f[B]\-ne\f[R],
 \f[B]\-lt\f[R], \f[B]\-le\f[R], \f[B]\-gt\f[R] and \f[B]\-ge\f[R], and
-\f[B]\-v\f[R] for whether a variable is set.
+\f[B]\-v\f[R] for whether a variable or an element of an array is set.
+The key of an element of an associative array is expanded, as by
+\f[B]unset\f[R].
 .SS \f[B]times\f[R]
 .IP
 .EX
@@ -840,6 +842,11 @@ Removes variables, or functions with \f[B]\-f\f[R].
 For a reference, what it refers to is removed, or with \f[B]\-n\f[R] the
 reference itself.
 An element of an array is \f[B]name[index]\f[R].
+.PP
+The key of an element of an associative array is expanded, so quote the
+whole operand: \f[B]unset \(aqmap[$key]\(aq\f[R] removes the element
+with the key that \f[B]$key\f[R] stands for, whatever is in it.
+With \f[B]shopt \-s assoc_expand_once\f[R] the key is not expanded.
 .SS \f[B]wait\f[R]
 .IP
 .EX
