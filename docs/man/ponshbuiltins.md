@@ -357,8 +357,9 @@ typeset [option ...] [name[=value] ...]
 
 Declares variables. `-a` makes an indexed array, `-A` an associative one, `-i` an
 integer, `-l` and `-u` a value in lower or upper case, `-n` a reference to another
-variable, `-r` a read-only and `-x` an exported one. `+` in place of the dash takes the
-attribute away. In a function the variable is local, unless `-g` is given. `-p` prints
+variable or an element of an array, `-r` a read-only and `-x` an exported one. `+` in place of the dash takes the
+attribute away. In a function the variable is local, unless `-g` is given. An array of one
+kind does not become one of the other. `-p` prints
 declarations, `-f` functions and `-F` their names. `-c`, `-I` and `-t` are not there.
 
 ## `dirs`
@@ -588,7 +589,7 @@ printf [-v name] format [argument ...]
 Prints the arguments as *format* says, which is used again while arguments are left.
 Besides the formats of C there are `%b` for escapes, `%q` for quoting and `%(format)T`
 for times. The width and the precision of a text are in bytes, and with `%ls` in
-characters. `-v` puts the result into a variable.
+characters. `-v` puts the result into a variable or an element of an array.
 
 ## `pushd`
 
@@ -624,6 +625,11 @@ With `-s` a terminal does not show what is typed.
 and the variables get what has come so far. With 0 it reads nothing and only tells by
 its status whether there is something to read. The options `-e` and `-i` are taken and
 change nothing.
+
+Each *name* may be an element of an array, as in `read 'a[0]' 'h[key]'`. The subscript is
+expanded and evaluated when the element gets its value. This also holds for the names
+after `-v` of `printf` and `-p` of `wait`, but with
+`shopt -s assoc_expand_once` the subscript is not expanded.
 
 ## `readonly`
 

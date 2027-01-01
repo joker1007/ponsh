@@ -2,9 +2,11 @@
 
 use std::fmt::Write as _;
 
+use super::read::refuse_name;
 use super::{operands, print, usage};
 use crate::jobs::{Listing, State};
 use crate::shell::{Exec, JobsTold, Shell};
+use crate::targets::{Referent, Target};
 use crate::util::{Bytes, describe, lossy, parse_int};
 
 /// The number of the job that the operand `operand` names, by `%` or by a process ID.
@@ -259,7 +261,10 @@ pub(super) fn wait(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 let Some((name, rest)) = rest.split_first() else {
                     return usage(shell, args, "-p: option requires an argument");
                 };
-                variable = Some(lossy(name).into_owned());
+                let Some(target) = Target::parse(name) else {
+                    return Ok(refuse_name(shell, "wait", name));
+                };
+                variable = Some(target);
                 operands = rest;
                 continue;
             }
@@ -278,7 +283,7 @@ pub(super) fn wait(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         if among.is_empty() && !operands.is_empty() {
             return Ok(127);
         }
-        return wait_next(shell, variable.as_deref(), &among);
+        return wait_next(shell, variable, &among);
     }
     if operands.is_empty() {
         while shell.jobs.iter().any(|job| shell.awaits(job)) {
@@ -306,15 +311,28 @@ pub(super) fn wait(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 }
 
 /// `wait -n`: waits for the next job to end, of those in `among` if it names any, and
-/// returns its status.
-fn wait_next(shell: &mut Shell, variable: Option<&str>, among: &[usize]) -> Exec<i32> {
+/// returns its status. Its process id is left in `variable`.
+fn wait_next(shell: &mut Shell, variable: Option<Target>, among: &[usize]) -> Exec<i32> {
     let wanted = |job: &&crate::jobs::Job| among.is_empty() || among.contains(&job.id);
     let had_jobs = shell.jobs.iter().any(|job| wanted(&job));
-    if let Some(name) = variable
-        && let Err(error) = shell.unset(name, None)
+    // An element keeps its value until there is another: its subscript is evaluated only once.
+    if let Some(Target {
+        name,
+        subscript: None,
+    }) = variable
     {
-        shell.report(format_args!("wait: {error}"));
-        return Ok(1);
+        let emptied = match shell.follow(name) {
+            Referent::Variable(target) if shell.vars.get(&target).is_some() => Some(target),
+            // As in bash, a reference to no variable is itself the one that gets the value.
+            Referent::Variable(_) | Referent::Unbound(_) | Referent::Circle => Some(name.into()),
+            Referent::Element { .. } => None,
+        };
+        if let Some(name) = emptied
+            && let Err(error) = shell.unset(&name, None)
+        {
+            shell.report(format_args!("wait: {error}"));
+            return Ok(1);
+        }
     }
     loop {
         let done = shell
@@ -325,8 +343,9 @@ fn wait_next(shell: &mut Shell, variable: Option<&str>, among: &[usize]) -> Exec
             .map(|job| (job.id, job.last_pid(), job.status()));
         if let Some((id, pid, status)) = done {
             shell.jobs.take(id);
-            if let Some(name) = variable {
-                let _ = shell.assign(name, None, pid.to_string().into_bytes(), false);
+            if let Some(target) = variable {
+                // As in bash, the status is that of the job in any case.
+                let _ = shell.assign_target(target, pid.to_string().into_bytes())?;
             }
             return Ok(status);
         }

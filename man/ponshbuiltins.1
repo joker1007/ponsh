@@ -386,10 +386,12 @@ typeset [option ...] [name[=value] ...]
 Declares variables.
 \f[B]\-a\f[R] makes an indexed array, \f[B]\-A\f[R] an associative one,
 \f[B]\-i\f[R] an integer, \f[B]\-l\f[R] and \f[B]\-u\f[R] a value in
-lower or upper case, \f[B]\-n\f[R] a reference to another variable,
-\f[B]\-r\f[R] a read\-only and \f[B]\-x\f[R] an exported one.
+lower or upper case, \f[B]\-n\f[R] a reference to another variable or an
+element of an array, \f[B]\-r\f[R] a read\-only and \f[B]\-x\f[R] an
+exported one.
 \f[B]+\f[R] in place of the dash takes the attribute away.
 In a function the variable is local, unless \f[B]\-g\f[R] is given.
+An array of one kind does not become one of the other.
 \f[B]\-p\f[R] prints declarations, \f[B]\-f\f[R] functions and
 \f[B]\-F\f[R] their names.
 \f[B]\-c\f[R], \f[B]\-I\f[R] and \f[B]\-t\f[R] are not there.
@@ -639,7 +641,7 @@ Besides the formats of C there are \f[B]%b\f[R] for escapes,
 \f[B]%q\f[R] for quoting and \f[B]%(format)T\f[R] for times.
 The width and the precision of a text are in bytes, and with
 \f[B]%ls\f[R] in characters.
-\f[B]\-v\f[R] puts the result into a variable.
+\f[B]\-v\f[R] puts the result into a variable or an element of an array.
 .SS \f[B]pushd\f[R]
 .IP
 .EX
@@ -680,6 +682,13 @@ With 0 it reads nothing and only tells by its status whether there is
 something to read.
 The options \f[B]\-e\f[R] and \f[B]\-i\f[R] are taken and change
 nothing.
+.PP
+Each \f[I]name\f[R] may be an element of an array, as in
+\f[B]read \(aqa[0]\(aq \(aqh[key]\(aq\f[R].
+The subscript is expanded and evaluated when the element gets its value.
+This also holds for the names after \f[B]\-v\f[R] of \f[B]printf\f[R]
+and \f[B]\-p\f[R] of \f[B]wait\f[R], but with
+\f[B]shopt \-s assoc_expand_once\f[R] the subscript is not expanded.
 .SS \f[B]readonly\f[R]
 .IP
 .EX

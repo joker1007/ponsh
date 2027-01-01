@@ -140,6 +140,8 @@ These options of bash are taken and listed, so that scripts go on, but change no
 `shopt -s` *option* turns an option on and `shopt -u` *option* turns it off. `shopt`
 alone lists all of them.
 
+- `array_expand_once`, `assoc_expand_once`: With either, the subscript of an element that is
+  named to `read`, `printf -v` or `wait -p` is not expanded. Off by default.
 - `autocd`: A command that is the name of a directory changes to it. It works in an
   interactive shell. Off by default.
 - `cdable_vars`: Where `cd` finds no directory, its argument may be the name of a
@@ -164,7 +166,7 @@ alone lists all of them.
 These options of bash are taken and listed, so that scripts go on, but change nothing,
 whether they are on or off:
 
-- `array_expand_once`, `assoc_expand_once`, `bash_source_fullpath`,
+- `bash_source_fullpath`,
   `cdspell`, `checkhash`, `checkjobs`, `checkwinsize`, `cmdhist`, `compat31`,
   `compat32`, `compat40`, `compat41`, `compat42`, `compat43`, `compat44`,
   `complete_fullquote`, `direxpand`, `dirspell`, `extdebug`, `extquote`,

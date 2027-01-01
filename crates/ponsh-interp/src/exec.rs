@@ -30,6 +30,7 @@ use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{
     Chunk, Commands, Exec, Flow, Function, Interrupted, Position, Shell, TrapStatus,
 };
+use crate::targets::{Assigned, Referent};
 use crate::util::{Bytes, c_string, describe, lossy, parse_int};
 use crate::vars::{Hidden, Temporary, Value};
 
@@ -1117,7 +1118,7 @@ impl Shell {
             let choice = parse_int(&line).and_then(|number| usize::try_from(number).ok());
             let chosen = choice.and_then(|number| items.get(number.checked_sub(1)?));
             let chosen = chosen.cloned().unwrap_or_default();
-            if !shell.assign_or_report(variable, None, chosen)? {
+            if !shell.assign_or_report(variable, None, chosen)?.is_done() {
                 refused = true;
                 return Ok(false);
             }
@@ -1177,13 +1178,24 @@ impl Shell {
                     moved
                 };
                 let fds = [away(from_read), away(to_write)];
-                self.set_array(name, fds.map(|fd| fd.to_string().into_bytes()))?;
-                self.set(&format!("{name}_PID"), pid.to_string());
+                // With a reference, it is the variable behind it that goes when the coprocess
+                // ends, and not the reference.
+                let array = self.list_target(name).map(Cow::into_owned);
+                let named = array.as_deref().unwrap_or(name).to_owned();
                 self.coprocesses.push(crate::shell::Coprocess {
                     pid,
-                    name: name.to_owned(),
+                    name: named.clone(),
                     fds: fds.map(Some),
                 });
+                match array {
+                    Ok(array) => {
+                        self.set_array(&array, fds.map(|fd| fd.to_string().into_bytes()))?;
+                        self.set(&format!("{array}_PID"), pid.to_string());
+                    }
+                    Err(error) => {
+                        let _ = self.report_unassigned(&error)?;
+                    }
+                }
                 self.add_background(&launch, command_text(chunk, command));
                 self.status = 0;
                 Ok(())
@@ -1406,7 +1418,16 @@ impl Shell {
                     } else {
                         None
                     };
-                    if !shell.assign_or_report(variable, None, value)? {
+                    // A reference goes from one variable to the next.
+                    let assigned = if shell.vars.is_reference(variable) {
+                        match shell.bind_last(variable, value) {
+                            Ok(()) => Assigned::Done,
+                            Err(error) => shell.report_unassigned(&error)?,
+                        }
+                    } else {
+                        shell.assign_or_report(variable, None, value)?
+                    };
+                    if !assigned.is_done() {
                         refused = true;
                         return Ok(false);
                     }
@@ -1647,10 +1668,20 @@ impl Shell {
                 continue;
             }
             // Through a name reference, it is the variable that this stands for.
-            let name = self.resolve(assign.name).into_owned();
+            let variable = match self.follow(assign.name) {
+                Referent::Variable(name) => Some(name.into_owned()),
+                _ => None,
+            };
+            let leads_nowhere = variable.is_none();
+            let name = variable.unwrap_or_else(|| assign.name.to_owned());
             // With two assignments to it, what is hidden is what was there before both.
             let again = hidden.iter().any(|(hidden, _)| *hidden == name);
             let outer = self.vars.get(&name).filter(|_| !again).cloned();
+            if leads_nowhere {
+                // The command gets a variable of the name of the reference: an element cannot be
+                // there for a command only.
+                self.vars.remove(&name);
+            }
             if let Some(computed) = self.computed(&name).filter(|found| found.is_array()) {
                 if !computed.can_be_local() {
                     continue;
@@ -2878,7 +2909,7 @@ impl Shell {
         items: Vec<(Option<Bytes>, Bytes)>,
         append: bool,
     ) -> Result<(), ArithError> {
-        let name = self.resolve(name).into_owned();
+        let name = self.list_target(name)?.into_owned();
         if self.vars.get(&name).is_some_and(|var| var.readonly) {
             return Err(ArithError::refused(format!("{name}: readonly variable")));
         }

@@ -20,8 +20,21 @@ use crate::child_trap::ChildEnds;
 use crate::computed::Computed;
 use crate::expand::{CaseScope, change_case};
 use crate::jobs::Jobs;
+use crate::targets::{Assigned, Referent, Route};
 use crate::util::{Bytes, FastMap, int_bytes, is_name, lossy, parse_int};
 use crate::vars::{Temporary, Value, Var, Vars};
+
+/// How deep subscripts may depend on each other, as expressions may in bash.
+const MOST_SUBSCRIPTS: u32 = 1024;
+
+/// What is going on while subscripts are worked out.
+#[derive(Debug, Default)]
+pub(crate) struct Subscripts {
+    /// How many there are, each for the one before it.
+    depth: u32,
+    /// Why the last [`ArithError::stopped`] came about.
+    pub(crate) stopped: Option<Flow>,
+}
 
 /// Why execution left the normal path. The exit status is in [`Shell::status`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -614,6 +627,7 @@ pub struct Shell {
     pub(crate) forgotten: Vec<Computed>,
     /// The status of the last command substitution of the command being expanded.
     pub(crate) substitution_status: Option<i32>,
+    pub(crate) subscripts: Subscripts,
     /// Whether this process is a subshell of the shell that was started.
     pub(crate) subshell: bool,
     /// Whether the shell was started as a login shell.
@@ -655,6 +669,7 @@ impl Shell {
     /// Creates a shell named `name` with the positional parameters `args`. Its variables
     /// start as the environment of the process.
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "one line for each field")]
     pub fn new(name: Vec<u8>, args: Vec<Vec<u8>>) -> Self {
         let (vars, functions) = Self::read_environment();
         let pid = ponsh_sys::pid();
@@ -740,6 +755,7 @@ impl Shell {
             first_arguments: OnceCell::new(),
             forgotten: Vec::new(),
             substitution_status: None,
+            subscripts: Subscripts::default(),
             subshell: false,
             login: false,
             startup_file: None,
@@ -906,6 +922,9 @@ impl Shell {
     /// Reports `error`, and abandons what runs because of it: the command line, or the shell if
     /// it is for want of a value under `set -u`.
     pub(crate) fn fail_for<T>(&mut self, error: &ArithError) -> Exec<T> {
+        if error.is_stopped() {
+            return Err(self.subscripts.stopped.take().unwrap_or(Flow::Abort));
+        }
         if error.is_unset() {
             self.report(format_args!("{error}"));
             return Err(self.end_for_unset());
@@ -960,24 +979,6 @@ impl Shell {
         }
     }
 
-    /// Follows name references from `name` to the variable they stand for.
-    pub(crate) fn resolve<'n>(&self, name: &'n str) -> Cow<'n, str> {
-        let mut current = Cow::Borrowed(name);
-        for _ in 0..8 {
-            let target = match self.vars.get(&current) {
-                Some(var) if var.nameref => var.scalar(),
-                _ => None,
-            };
-            match target.and_then(|target| std::str::from_utf8(target).ok()) {
-                Some(target) if is_name(target.as_bytes()) => {
-                    current = Cow::Owned(target.to_owned());
-                }
-                _ => break,
-            }
-        }
-        current
-    }
-
     fn next_random(&self) -> u32 {
         // xorshift32; bash documents only that the values are between 0 and 32767.
         let mut state = self.random.get();
@@ -988,7 +989,8 @@ impl Shell {
         state & 0x7fff
     }
 
-    /// The value of the variable `name` as a string, if it is set.
+    /// The value of the variable `name` as a string, if it is set. A reference to an element
+    /// has none here: see [`Shell::scalar_value`].
     pub(crate) fn lookup(&self, name: &str) -> Option<Cow<'_, [u8]>> {
         let dynamic = match name {
             "RANDOM" => i64::from(self.next_random()),
@@ -1031,14 +1033,36 @@ impl Shell {
             "BASH_LINENO" => self.innermost_frame()?.line,
             "_" => return Some(Cow::Borrowed(&self.last_argument)),
             _ => {
-                let name = self.resolve(name);
-                let Some(var) = self.vars.get(&name) else {
-                    return self.computed_scalar(self.computed(&name)?).map(Cow::Owned);
+                let Some(var) = self.vars.get(name) else {
+                    return self.computed_scalar(self.computed(name)?).map(Cow::Owned);
                 };
+                if var.nameref {
+                    return self.lookup(&self.referred(name)?);
+                }
                 return var.scalar().map(Cow::Borrowed);
             }
         };
         Some(Cow::Owned(int_bytes(dynamic)))
+    }
+
+    /// The value of the variable `name`, or of its element `subscript`, if it is set.
+    pub(crate) fn scalar_value(
+        &mut self,
+        name: &str,
+        subscript: Option<&[u8]>,
+    ) -> Result<Option<Bytes>, ArithError> {
+        if let Some(subscript) = subscript {
+            return self.element(name, subscript);
+        }
+        if let Some(value) = self.lookup(name) {
+            return Ok(Some(value.into_owned()));
+        }
+        if self.vars.is_reference(name)
+            && let Some((array, key)) = self.referred_element(name)?
+        {
+            return self.element(&array, &key);
+        }
+        Ok(None)
     }
 
     /// How many seconds ago the shell started.
@@ -1079,8 +1103,11 @@ impl Shell {
         if let Some(items) = self.dynamic_array(name) {
             return items;
         }
-        let name = self.resolve(name);
-        match self.vars.get(&name).and_then(|var| var.value.as_ref()) {
+        if self.vars.is_reference(name) {
+            let target = self.referred(name);
+            return target.map_or_else(Vec::new, |target| self.elements(&target));
+        }
+        match self.vars.get(name).and_then(|var| var.value.as_ref()) {
             None => Vec::new(),
             Some(Value::Scalar(text)) => vec![text.clone()],
             Some(Value::Indexed(elements)) => elements.values().cloned().collect(),
@@ -1174,8 +1201,18 @@ impl Shell {
     /// Whether the variable `name` has a value, be it an array without elements. One that was
     /// only declared as an array has none.
     pub(crate) fn has_value(&self, name: &str) -> bool {
+        if self.vars.is_reference(name) {
+            return match self.follow(name) {
+                Referent::Variable(target) => self.has_value(&target),
+                // The array has one, whether the element is there or not.
+                Referent::Element { array, .. } => self
+                    .referred(&array)
+                    .is_some_and(|array| self.has_value(&array)),
+                Referent::Unbound(_) | Referent::Circle => false,
+            };
+        }
         self.vars
-            .get(&self.resolve(name))
+            .get(name)
             .is_some_and(|var| var.value.is_some() && !var.bare)
             || self.dynamic_array(name).is_some()
             || self.lookup(name).is_some()
@@ -1183,8 +1220,11 @@ impl Shell {
 
     /// The indices of the indexed array `name`, in order; `None` if it is not one.
     pub(crate) fn indexed_keys(&self, name: &str) -> Option<Vec<i64>> {
-        let name = self.resolve(name);
-        match self.vars.get(&name)?.value.as_ref()? {
+        let var = self.vars.get(name)?;
+        if var.nameref {
+            return self.indexed_keys(&self.referred(name)?);
+        }
+        match var.value.as_ref()? {
             Value::Indexed(elements) => Some(elements.keys().copied().collect()),
             _ => None,
         }
@@ -1197,8 +1237,11 @@ impl Shell {
                 .map(|index| int_bytes(i64::try_from(index).unwrap_or(i64::MAX)))
                 .collect();
         }
-        let name = self.resolve(name);
-        match self.vars.get(&name).and_then(|var| var.value.as_ref()) {
+        if self.vars.is_reference(name) {
+            let target = self.referred(name);
+            return target.map_or_else(Vec::new, |target| self.keys(&target));
+        }
+        match self.vars.get(name).and_then(|var| var.value.as_ref()) {
             None => Vec::new(),
             Some(Value::Scalar(_)) => vec![b"0".to_vec()],
             Some(Value::Indexed(elements)) => {
@@ -1208,17 +1251,57 @@ impl Shell {
         }
     }
 
+    /// Evaluates the subscript of an indexed array.
+    pub(crate) fn index(&mut self, subscript: &[u8]) -> Result<i64, ArithError> {
+        self.within_subscript(|shell| arith::eval_text(subscript, shell))
+    }
+
+    /// Runs `find`, which works out a subscript. What it reads may be an element too, whose
+    /// subscript leads back to the first one, so there is a limit.
+    pub(crate) fn within_subscript<T>(
+        &mut self,
+        find: impl FnOnce(&mut Self) -> Result<T, ArithError>,
+    ) -> Result<T, ArithError> {
+        if self.subscripts.depth >= MOST_SUBSCRIPTS {
+            return Err(ArithError::new("expression recursion level exceeded"));
+        }
+        self.subscripts.depth += 1;
+        let found = find(self);
+        self.subscripts.depth -= 1;
+        found
+    }
+
     /// Turns the text of a subscript into the key it names in `name`.
     fn key(&mut self, name: &str, subscript: &[u8]) -> Result<Key, ArithError> {
-        let (associative, top) = match self.vars.get(name).and_then(|var| var.value.as_ref()) {
-            Some(Value::Assoc(_)) => (true, None),
-            Some(Value::Indexed(elements)) => (false, elements.keys().next_back().copied()),
-            _ => (false, None),
+        self.key_in(name, subscript, None)
+    }
+
+    /// Does what [`Shell::key`] does. The last index of a string is `top`.
+    fn key_in(
+        &mut self,
+        name: &str,
+        subscript: &[u8],
+        top: Option<i64>,
+    ) -> Result<Key, ArithError> {
+        let (associative, top) = match self.vars.get(name) {
+            Some(var) => match &var.value {
+                Some(Value::Assoc(_)) => (true, None),
+                Some(Value::Indexed(elements)) => (false, elements.keys().next_back().copied()),
+                // One that is only declared is taken for an empty string.
+                Some(Value::Scalar(_)) | None => (false, top),
+            },
+            None => (false, None),
         };
         if associative {
             return Ok(Key::Text(subscript.to_vec()));
         }
-        let index = arith::eval_text(subscript, self)?;
+        if matches!(subscript, b"@" | b"*") {
+            return Err(ArithError::refused(format!(
+                "{name}[{}]: bad array subscript",
+                lossy(subscript)
+            )));
+        }
+        let index = self.index(subscript)?;
         if index >= 0 {
             return Ok(Key::Index(index));
         }
@@ -1239,7 +1322,7 @@ impl Shell {
         subscript: &[u8],
     ) -> Result<Option<Bytes>, ArithError> {
         if let Some(items) = self.dynamic_array(name) {
-            let index = arith::eval_text(subscript, self)?;
+            let index = self.index(subscript)?;
             let found = usize::try_from(index)
                 .ok()
                 // A negative index counts back from one past the last element.
@@ -1249,9 +1332,14 @@ impl Shell {
                 });
             return Ok(found.and_then(|index| items.into_iter().nth(index)));
         }
-        let name = self.resolve(name).into_owned();
-        let key = self.key(&name, subscript)?;
-        let Some(value) = self.vars.get(&name).and_then(|var| var.value.as_ref()) else {
+        if self.vars.is_reference(name) {
+            return match self.referred(name) {
+                Some(target) => self.element(&target, subscript),
+                None => Ok(None),
+            };
+        }
+        let key = self.key(name, subscript)?;
+        let Some(value) = self.vars.get(name).and_then(|var| var.value.as_ref()) else {
             return Ok(None);
         };
         Ok(match (value, key) {
@@ -1288,6 +1376,7 @@ impl Shell {
     ///
     /// An error is that the assignment is not allowed, or one in an expression: a subscript, or
     /// the value of an integer variable.
+    #[inline]
     pub(crate) fn try_assign(
         &mut self,
         name: &str,
@@ -1295,25 +1384,38 @@ impl Shell {
         value: Bytes,
         append: bool,
     ) -> Result<(), ArithError> {
-        let name = self.resolve(name);
-        let by_reference = matches!(name, Cow::Owned(_));
-        let name = name.into_owned();
-        match self.vars.get(&name) {
+        if self.vars.is_reference(name) {
+            return self.assign_by_reference(name, subscript, value, append);
+        }
+        self.assign_variable(name, subscript, value, append, Route::Direct)
+    }
+
+    /// Assigns as [`Shell::try_assign`] does, to a variable that is no reference.
+    pub(crate) fn assign_variable(
+        &mut self,
+        name: &str,
+        subscript: Option<&[u8]>,
+        value: Bytes,
+        append: bool,
+        route: Route,
+    ) -> Result<(), ArithError> {
+        match self.vars.get(name) {
             Some(var) if var.readonly => {
                 return Err(ArithError::refused(format!("{name}: readonly variable")));
             }
             Some(_) => {}
             None => {
-                if let Some(computed) = self.computed(&name) {
+                if let Some(computed) = self.computed(name) {
                     if computed.is_array() {
                         return self.assign_computed(computed, subscript, value, append);
                     }
-                    self.settle_computed(&name, computed);
+                    self.settle_computed(name, computed);
                 }
             }
         }
         let key = match subscript {
-            Some(subscript) => Some(self.key(&name, subscript)?),
+            // The variable becomes an array, and what it has now is the first element.
+            Some(subscript) => Some(self.key_in(name, subscript, Some(0))?),
             None => None,
         };
         if matches!(&key, Some(Key::Text(key)) if key.is_empty()) {
@@ -1321,8 +1423,8 @@ impl Shell {
                 "{name}[]: bad array subscript"
             )));
         }
-        let integer = self.vars.get(&name).is_some_and(|var| var.integer);
-        let mut value = self.convert(&name, value)?;
+        let integer = self.vars.get(name).is_some_and(|var| var.integer);
+        let mut value = self.convert(name, value)?;
         if name == "_" {
             // It keeps the value until the command that assigns it has ended.
             self.last_argument.clone_from(&value);
@@ -1331,7 +1433,7 @@ impl Shell {
         if allexport {
             self.vars.exports_changed();
         }
-        let var = self.vars.entry(&name);
+        let var = self.vars.entry(name);
         var.exported |= allexport;
         var.bare = false;
         // Without a subscript, an array is assigned at its element zero.
@@ -1339,7 +1441,7 @@ impl Shell {
             Some(Value::Assoc(_)) => Key::Text(b"0".to_vec()),
             _ => Key::Index(0),
         });
-        if var.temporary != Temporary::No && !by_reference {
+        if var.temporary != Temporary::No && route == Route::Direct {
             var.temporary = match &key {
                 Key::Index(0) => Temporary::No,
                 Key::Text(key) if key == b"0" => Temporary::No,
@@ -1407,35 +1509,33 @@ impl Shell {
         }
     }
 
-    /// Assigns as [`Shell::assign`] does, except that a read-only variable is only reported and
-    /// the command line goes on. Returns whether the variable was assigned.
+    /// Assigns as [`Shell::assign`] does, except that the command line goes on after a report if
+    /// the variable cannot be assigned. Only an error in an expression abandons it.
     pub(crate) fn assign_or_report(
         &mut self,
         name: &str,
         subscript: Option<&[u8]>,
         value: Bytes,
-    ) -> Exec<bool> {
-        let Err(error) = self.try_assign(name, subscript, value, false) else {
-            return Ok(true);
-        };
-        if !self.vars.is_readonly(&self.resolve(name)) {
-            return self.fail_for(&error);
+    ) -> Exec<Assigned> {
+        match self.try_assign(name, subscript, value, false) {
+            Ok(()) => Ok(Assigned::Done),
+            Err(error) => self.report_unassigned(&error),
         }
-        self.report(format_args!("{error}"));
-        self.refuse()?;
-        Ok(false)
     }
 
-    /// Sets the scalar variable `name`, reporting an error. Returns whether it was set.
-    pub(crate) fn set_or_report(&mut self, name: &str, value: impl Into<Bytes>) -> Exec<bool> {
-        let Err(error) = self.try_assign(name, None, value.into(), false) else {
-            return Ok(true);
-        };
-        self.report(format_args!("{error}"));
-        if error.is_refused() {
+    /// Reports why a command could not assign to a variable, as
+    /// [`Shell::assign_or_report`] does.
+    pub(crate) fn report_unassigned(&mut self, error: &ArithError) -> Exec<Assigned> {
+        if error.is_name() {
+            self.report(format_args!("{error}"));
+            Ok(Assigned::Nowhere)
+        } else if error.is_refused() {
+            self.report(format_args!("{error}"));
             self.refuse()?;
+            Ok(Assigned::Refused)
+        } else {
+            self.fail_for(error)
         }
-        Ok(false)
     }
 
     /// Sets the scalar variable `name`, ignoring an error: for variables the shell maintains.
@@ -1444,8 +1544,41 @@ impl Shell {
     }
 
     /// Replaces `name` with an indexed array of `values`. Returns false after a report if it is
-    /// read-only.
+    /// read-only or a reference to an element.
     pub(crate) fn set_array(
+        &mut self,
+        name: &str,
+        values: impl IntoIterator<Item = Bytes>,
+    ) -> Exec<bool> {
+        let name = match self.list_target(name) {
+            Ok(target) => target,
+            Err(error) => return Ok(self.report_unassigned(&error)?.is_done()),
+        };
+        self.replace_array(&name, values)
+    }
+
+    /// Does what [`Shell::replace_array`] does, with what the attributes of `name` make of the
+    /// values. An error in one of them abandons the command line, and those before it stay.
+    pub(crate) fn fill_array(
+        &mut self,
+        name: &str,
+        values: impl IntoIterator<Item = Bytes>,
+    ) -> Exec<bool> {
+        let converts = |var: &Var| var.integer || var.lower || var.upper;
+        if !self.vars.get(name).is_some_and(converts) {
+            return self.replace_array(name, values);
+        }
+        if !self.replace_array(name, [])? {
+            return Ok(false);
+        }
+        for (index, value) in (0..).zip(values) {
+            self.assign(name, Some(&int_bytes(index)), value, false)?;
+        }
+        Ok(true)
+    }
+
+    /// Does what [`Shell::set_array`] does, for a variable that is no reference.
+    pub(crate) fn replace_array(
         &mut self,
         name: &str,
         values: impl IntoIterator<Item = Bytes>,
@@ -1547,10 +1680,15 @@ impl Shell {
 
 impl arith::Env for Shell {
     fn get(&mut self, name: &str, subscript: Option<&[u8]>) -> Result<Option<Vec<u8>>, ArithError> {
-        let value = match subscript {
-            Some(subscript) => self.element(name, subscript)?,
-            None => self.lookup(name).map(Cow::into_owned),
-        };
+        if self.options.nounset
+            && subscript.is_none()
+            && self.vars.is_reference(name)
+            && !self.has_value(name)
+        {
+            // Found before the subscript of the reference runs any commands.
+            return Err(ArithError::unset(name));
+        }
+        let value = self.scalar_value(name, subscript)?;
         // An element that is not set is zero, as long as the array has a value.
         if value.is_none() && self.options.nounset && !self.has_value(name) {
             return Err(ArithError::unset(name));
@@ -1559,6 +1697,13 @@ impl arith::Env for Shell {
     }
 
     fn set(&mut self, name: &str, subscript: Option<&[u8]>, value: i64) -> Result<(), ArithError> {
-        self.try_assign(name, subscript, int_bytes(value), false)
+        match self.try_assign(name, subscript, int_bytes(value), false) {
+            // As in bash, the expression has its value all the same.
+            Err(error) if error.is_name() => {
+                self.report(format_args!("{error}"));
+                Ok(())
+            }
+            result => result,
+        }
     }
 }

@@ -66,6 +66,11 @@ impl Computed {
         matches!(self, Computed::CommandText | Computed::Directories)
     }
 
+    /// Whether an assignment to one of its elements has an effect.
+    pub(crate) fn takes_elements(self) -> bool {
+        self == Computed::Directories
+    }
+
     /// Whether `unset` takes it away.
     fn can_be_unset(self) -> bool {
         !matches!(self, Computed::ArgumentCount | Computed::Arguments)
@@ -169,7 +174,7 @@ impl Shell {
         let (Computed::Directories, Some(subscript)) = (computed, subscript) else {
             return Ok(());
         };
-        let index = arith::eval_text(subscript, self)?;
+        let index = self.index(subscript)?;
         // The current directory is the first element, and the stack has its top at the end.
         let length = self.dir_stack.len();
         let index = usize::try_from(index)

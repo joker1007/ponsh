@@ -12,6 +12,7 @@ use crate::escape;
 use crate::exec::read_into;
 use crate::redirect::OwnFds;
 use crate::shell::{Exec, Shell};
+use crate::targets::{Assigned, Target, invalid_name};
 use crate::util::{Bytes, char_width, describe, lossy, parse_int};
 
 /// Splits a line that `read` took into at most `count` fields. `escaped` marks the bytes
@@ -714,10 +715,13 @@ fn read_line(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             break;
         }
     }
-    let names: Vec<String> = args[index..]
-        .iter()
-        .map(|name| lossy(name).into_owned())
-        .collect();
+    let names = &args[index..];
+    // As in bash, only the first name is looked at before anything is read.
+    if let Some(name) = names.first().filter(|_| options.array.is_none())
+        && Target::parse(name).is_none()
+    {
+        return Ok(refuse_name(shell, "read", name));
+    }
     // What the shell keeps for itself is not open, as a script sees it.
     if shell.is_own_fd(options.fd) {
         if !options.timeout.is_some_and(|timeout| timeout.is_zero()) {
@@ -837,24 +841,43 @@ fn read_line(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         }
     };
     if let Some(array) = &options.array {
-        if !shell.set_array(array, split(line, usize::MAX))? {
+        let array = match shell.indexed_target(array.as_bytes()) {
+            Ok(array) => array,
+            Err(error) => {
+                shell.report(format_args!("read: {error}"));
+                return Ok(1);
+            }
+        };
+        if !shell.fill_array(&array, split(line, usize::MAX))? {
             return Ok(1);
         }
     } else if names.is_empty() {
-        if !shell.assign_or_report("REPLY", None, line)? {
+        if !shell.assign_or_report("REPLY", None, line)?.is_done() {
             return Ok(2);
         }
     } else {
         let mut fields = split(line, names.len());
         fields.resize(names.len(), Bytes::new());
         for (at, (name, field)) in names.iter().zip(fields).enumerate() {
-            if !shell.assign_or_report(name, None, field)? {
+            let Some(target) = Target::parse(name) else {
+                return Ok(refuse_name(shell, "read", name));
+            };
+            match shell.assign_target(target, field)? {
+                Assigned::Done => {}
                 // Bash tells the last variable from those before it.
-                return Ok(if at + 1 == names.len() { 1 } else { 2 });
+                Assigned::Refused if at + 1 < names.len() => return Ok(2),
+                Assigned::Refused | Assigned::Nowhere => return Ok(1),
             }
         }
     }
     Ok(status)
+}
+
+/// Says that `name`, an argument of `builtin`, names no variable. Returns the status of most
+/// builtins then.
+pub(super) fn refuse_name(shell: &Shell, builtin: &str, name: &[u8]) -> i32 {
+    shell.report(format_args!("{builtin}: {}", invalid_name(name)));
+    1
 }
 
 /// The next line of `input` with the delimiter that ends it, or `None` at the end. The
@@ -952,10 +975,17 @@ fn read_lines(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             break;
         }
     }
-    let name = args
-        .get(index)
-        .map_or_else(|| "MAPFILE".to_owned(), |name| lossy(name).into_owned());
-    let name = shell.resolve(&name).into_owned();
+    let name = args.get(index).map_or(b"MAPFILE".as_slice(), Vec::as_slice);
+    if name.is_empty() {
+        return usage(shell, args, "empty array variable name");
+    }
+    let name = match shell.indexed_target(name) {
+        Ok(name) => name,
+        Err(error) => {
+            shell.report(format_args!("{}: {error}", lossy(&args[0])));
+            return Ok(1);
+        }
+    };
     if shell.vars.is_readonly(&name) {
         shell.report(format_args!("{name}: readonly variable"));
         shell.refuse()?;
@@ -966,7 +996,7 @@ fn read_lines(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         _ => line.to_vec(),
     };
     if origin.is_none() || shell.vars.get(&name).is_none() {
-        shell.set_array(&name, [])?;
+        shell.replace_array(&name, [])?;
     } else {
         // It has a value from now on, also if there is no line to read.
         shell.vars.entry(&name).bare = false;
@@ -984,7 +1014,7 @@ fn read_lines(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         };
         let lines = input.split_inclusive(|&byte| byte == delimiter).skip(skip);
         if origin.is_none() {
-            shell.set_array(&name, lines.map(trimmed))?;
+            shell.fill_array(&name, lines.map(trimmed))?;
             return Ok(status);
         }
         for (read, line) in lines.enumerate() {

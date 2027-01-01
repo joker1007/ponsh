@@ -17,6 +17,8 @@ enum Kind {
     Expression,
     Unset,
     Refused,
+    Name,
+    Stopped,
 }
 
 impl ArithError {
@@ -47,10 +49,48 @@ impl ArithError {
         }
     }
 
+    /// Creates the error for a name that does not lead to a variable to assign to.
+    #[must_use]
+    pub fn name(message: impl Into<String>) -> Self {
+        ArithError {
+            message: message.into(),
+            kind: Kind::Name,
+        }
+    }
+
+    /// Creates the error for an expansion that ended the command, as the environment knows.
+    /// The cause was reported where it happened.
+    #[must_use]
+    pub fn stopped() -> Self {
+        ArithError {
+            message: "the expansion was given up".to_owned(),
+            kind: Kind::Stopped,
+        }
+    }
+
+    /// Whether the error ends more than the command it is in, also one that goes on after other
+    /// errors: a variable has no value, or an expansion ended the command.
+    #[must_use]
+    pub fn is_fatal(&self) -> bool {
+        matches!(self.kind, Kind::Unset | Kind::Stopped)
+    }
+
+    /// Whether the error is that an expansion ended the command.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.kind == Kind::Stopped
+    }
+
     /// Whether the error is that a variable has no value.
     #[must_use]
     pub fn is_unset(&self) -> bool {
         self.kind == Kind::Unset
+    }
+
+    /// Whether the error is that a name does not lead to a variable to assign to.
+    #[must_use]
+    pub fn is_name(&self) -> bool {
+        self.kind == Kind::Name
     }
 
     /// Whether the error is that an assignment cannot be made.

@@ -214,6 +214,11 @@ Turning it on turns on \f[B]expand_aliases\f[R] too.
 \f[B]shopt \-u\f[R] \f[I]option\f[R] turns it off.
 \f[B]shopt\f[R] alone lists all of them.
 .IP \(bu 2
+\f[B]array_expand_once\f[R], \f[B]assoc_expand_once\f[R]: With either,
+the subscript of an element that is named to \f[B]read\f[R],
+\f[B]printf \-v\f[R] or \f[B]wait \-p\f[R] is not expanded.
+Off by default.
+.IP \(bu 2
 \f[B]autocd\f[R]: A command that is the name of a directory changes to
 it.
 It works in an interactive shell.
@@ -254,7 +259,6 @@ regard to case.
 These options of bash are taken and listed, so that scripts go on, but
 change nothing, whether they are on or off:
 .IP \(bu 2
-\f[B]array_expand_once\f[R], \f[B]assoc_expand_once\f[R],
 \f[B]bash_source_fullpath\f[R], \f[B]cdspell\f[R], \f[B]checkhash\f[R],
 \f[B]checkjobs\f[R], \f[B]checkwinsize\f[R], \f[B]cmdhist\f[R],
 \f[B]compat31\f[R], \f[B]compat32\f[R], \f[B]compat40\f[R],

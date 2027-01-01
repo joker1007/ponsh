@@ -19,6 +19,7 @@ mod redirect;
 mod regex;
 mod shell;
 mod shown;
+mod targets;
 mod test;
 mod trace;
 mod util;
