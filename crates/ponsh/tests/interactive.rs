@@ -2302,6 +2302,26 @@ fn an_exec_that_fails_leaves_the_shell_and_its_terminal_usable() {
 }
 
 #[test]
+fn a_trap_for_children_that_starts_programs_leaves_the_prompt_usable() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("n=0; t() { n=$((n+1)); [ $n -lt 50 ] || trap - CHLD; }\r");
+    terminal.expect(PROMPT);
+    terminal.send("trap 't; x=$(/bin/echo run); /bin/echo $x:$n.' CHLD\r");
+    terminal.expect(PROMPT);
+    terminal.run("/bin/true; echo after:$n", "run:1.\r\nafter:1");
+    // One that ends at the prompt.
+    terminal.send("(/bin/sleep 0.1; echo over) &\r");
+    terminal.expect("over\r\n");
+    terminal.send("wait\r");
+    terminal.expect("run:2.");
+    terminal.expect(PROMPT);
+    terminal.send("trap - CHLD; echo less:$((n < 50))\r");
+    terminal.expect("\r\nless:1\r\n");
+    terminal.expect(PROMPT);
+}
+
+#[test]
 fn a_trap_for_the_signal_of_the_background_does_not_hang_the_shell() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

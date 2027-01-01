@@ -749,16 +749,21 @@ impl Shell {
     /// Waits for the child `pid` to end. A signal that ends the shell does so at once, but for
     /// the interrupt key, which is looked at when the child has ended.
     pub(crate) fn wait_process(&mut self, pid: Pid) -> WaitStatus {
-        if !self.ending_armed {
-            return ponsh_sys::wait(pid).unwrap_or(WaitStatus::Exited(127));
-        }
-        loop {
-            match ponsh_sys::wait_unless_ending(pid, Some(ponsh_sys::SIGINT)) {
-                Ok(status) => return status,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => self.end_if_told(),
-                Err(_) => return WaitStatus::Exited(127),
+        let status = if self.ending_armed {
+            loop {
+                match ponsh_sys::wait_unless_ending(pid, Some(ponsh_sys::SIGINT)) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => self.end_if_told(),
+                    result => break result,
+                }
             }
-        }
+        } else {
+            ponsh_sys::wait(pid)
+        };
+        let Ok(status) = status else {
+            return WaitStatus::Exited(127);
+        };
+        self.foreground_ended();
+        status
     }
 
     /// Gives `job` the terminal and waits until it has ended or stopped. A stopped job goes
@@ -784,7 +789,17 @@ impl Shell {
                     _ => {}
                 }
                 match ponsh_sys::wait_change(Some(process.pid), Wait::Block) {
-                    Ok(Some((_, status))) => process.status = settled(status),
+                    Ok(Some((_, status))) => {
+                        process.status = settled(status);
+                        let heeded = match status {
+                            WaitStatus::Exited(_) | WaitStatus::Signaled(_) => true,
+                            WaitStatus::Stopped(_) => grouped,
+                            WaitStatus::Continued => false,
+                        };
+                        if heeded {
+                            self.foreground_ended();
+                        }
+                    }
                     Ok(None) => {}
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => self.end_if_told(),
                     Err(_) => process.status = Some(WaitStatus::Exited(127)),
@@ -878,6 +893,9 @@ impl Shell {
         if matches!(status, WaitStatus::Stopped(_)) && !self.options.monitor {
             return;
         }
+        if status != WaitStatus::Continued {
+            self.background_ended(pid);
+        }
         self.jobs.record(pid, status);
     }
 
@@ -942,6 +960,7 @@ impl Shell {
     /// Notes that nothing waits for the children `pids` from here on.
     pub(crate) fn leave_unwatched(&mut self, pids: &[Pid]) {
         self.unreaped += pids.len();
+        self.child_ends.note_started(pids);
         // Only a prompt looks for each of them.
         if self.interactive {
             self.unwatched.extend(pids);
@@ -969,8 +988,8 @@ impl Shell {
         !self.unwatched.is_empty()
     }
 
-    /// Waits until a child changes state. Returns the status for `wait` to end with if a
-    /// signal with a trap arrives first.
+    /// Waits until a child changes state, or has done so while a trap ran. Returns the status
+    /// for `wait` to end with if a signal with a trap arrives first.
     pub(crate) fn wait_for_change(&mut self) -> Exec<Option<i32>> {
         loop {
             if let Some(signal) = ponsh_sys::pending_signal_except(ponsh_sys::SIGCHLD) {
@@ -980,13 +999,16 @@ impl Shell {
                 }
                 // This is the interrupt key of an interactive shell, or nothing.
                 self.run_pending_traps()?;
-            } else if ponsh_sys::pending_signal().is_some() {
-                // A trap for children that changed state runs, and the wait goes on.
-                self.run_pending_traps()?;
+            }
+            if self.run_child_trap_in_wait()? {
+                // What is waited for may have ended meanwhile, and be collected.
+                return Ok(None);
             }
             match ponsh_sys::wait_change_or_signal() {
                 Ok(Some((pid, status))) => {
                     self.record(pid, status);
+                    // Before `wait` looks for what is left: the trap may start something.
+                    self.run_child_trap_in_wait()?;
                     return Ok(None);
                 }
                 // A signal came first, and is looked at above.

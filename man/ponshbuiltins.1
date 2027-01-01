@@ -768,6 +768,9 @@ Besides signals there are \f[B]EXIT\f[R], \f[B]ERR\f[R], \f[B]DEBUG\f[R]
 and \f[B]RETURN\f[R].
 The action for \f[B]EXIT\f[R] also runs when a signal without an action
 ends a script.
+The action for \f[B]CHLD\f[R] runs once for each child that ends.
+For children that end while it runs, it runs when the next one ends
+after it, or in the next \f[B]wait\f[R].
 \f[B]\-p\f[R] prints the traps and \f[B]\-l\f[R] the signals.
 .SS \f[B]true\f[R]
 .IP

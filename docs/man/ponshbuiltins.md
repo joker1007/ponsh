@@ -708,6 +708,8 @@ trap -l
 Runs *action* when a signal comes. An empty one ignores the signal, and a dash or none
 restores what it did. Besides signals there are `EXIT`, `ERR`, `DEBUG` and `RETURN`.
 The action for `EXIT` also runs when a signal without an action ends a script.
+The action for `CHLD` runs once for each child that ends. For children that end while it runs,
+it runs when the next one ends after it, or in the next `wait`.
 `-p` prints the traps and `-l` the signals.
 
 ## `true`

@@ -24,6 +24,7 @@ use ponsh_sys::{Fd, Fork, Strings, Who};
 
 use crate::builtins;
 use crate::capture::Started;
+use crate::child_trap::ChildEnds;
 use crate::jobs::{Ground, Launch};
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{
@@ -603,6 +604,12 @@ impl Shell {
     pub(crate) fn run_pending_traps(&mut self) -> Exec {
         self.end_if_told();
         for signal in ponsh_sys::take_pending_signals() {
+            if signal == ponsh_sys::SIGCHLD && self.traps.contains_key("CHLD") {
+                // The signal only says that there may be something to collect.
+                self.collect_ended();
+                self.run_child_trap()?;
+                continue;
+            }
             let command = ponsh_sys::signal_name(signal).and_then(|name| self.traps.get(name));
             let Some(command) = command.cloned() else {
                 // The interrupt key ends the command line an interactive shell is running.
@@ -612,16 +619,23 @@ impl Shell {
                 }
                 continue;
             };
-            let status = self.status;
-            let around = std::mem::replace(&mut self.trap_status, TrapStatus::Passing(status));
-            let outer = self.trap_command.clone();
-            self.trap_command = Some(self.interrupted(None));
-            let result = self.run_text(&command);
-            self.trap_command = outer;
-            self.trap_status = around;
-            result?;
-            self.status = status;
+            self.run_signal_trap(&command)?;
         }
+        self.run_child_trap()
+    }
+
+    /// Runs `command`, that of the trap of a signal. The status is afterwards what it was
+    /// before.
+    pub(crate) fn run_signal_trap(&mut self, command: &[u8]) -> Exec {
+        let status = self.status;
+        let around = std::mem::replace(&mut self.trap_status, TrapStatus::Passing(status));
+        let outer = self.trap_command.clone();
+        self.trap_command = Some(self.interrupted(None));
+        let result = self.run_text(command);
+        self.trap_command = outer;
+        self.trap_status = around;
+        result?;
+        self.status = status;
         Ok(())
     }
 
@@ -654,6 +668,7 @@ impl Shell {
         self.finished.clear();
         self.unreaped = 0;
         self.unwatched.clear();
+        self.child_ends = ChildEnds::default();
         // Traps are not inherited, except that ignored signals stay ignored, and those for
         // what commands do where an option asks for it.
         let (errtrace, functrace) = (self.options.errtrace, self.options.functrace);
@@ -770,7 +785,9 @@ impl Shell {
         };
         self.tested(|shell| shell.run_pipeline(chunk, &list.first))?;
         for (index, (operator, pipeline)) in list.rest.iter().enumerate() {
-            self.end_if_told();
+            if self.traps_armed {
+                self.run_pending_traps()?;
+            }
             let wanted = match operator {
                 AndOr::And => self.status == 0,
                 AndOr::Or => self.status != 0,
@@ -2839,6 +2856,7 @@ impl Shell {
             Ok(Fork::Parent(pid)) => {
                 ponsh_sys::close(write);
                 self.leave_unwatched(&[pid]);
+                self.child_ends.note_helper(pid);
                 Ok(read)
             }
             Err(flow) => {
