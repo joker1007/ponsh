@@ -316,3 +316,106 @@ pub fn script() -> impl Strategy<Value = String> {
     prop::collection::vec(prop_oneof![8 => command(), 2 => heredoc, 1 => bare], 0..5)
         .prop_map(|statements| statements.join("\n"))
 }
+
+/// Words in which line breaks are, and commands made of them: what the lexer reads as one goes on
+/// over several lines, and holds others that do. Some of the commands are not valid.
+pub fn many_lines() -> impl Strategy<Value = String> {
+    let leaf = select(
+        &[
+            "a",
+            "'q\nr'",
+            "'#'",
+            "\"d\ne\"",
+            "$'f\n\\'g'",
+            "$\"l\nm\"",
+            "x\\\ny",
+            "\\\n",
+            "$v",
+            "1",
+            "it\\'s",
+            "`k\nl`",
+            "{\n",
+            "b[c",
+            "$",
+            "(",
+            "\"",
+            "'",
+            "#",
+        ][..],
+    )
+    .prop_map(str::to_owned);
+    let word = leaf.prop_recursive(3, 24, 2, |inner| {
+        let form = select(
+            &[
+                "$((1 +\nW))",
+                "$((\n(W) * 2\n))",
+                "$[1\n+W]",
+                "${x:-\nW}",
+                "\"${x:-\nW}\"",
+                "${x#W\n}",
+                "\"${x[1\n]#\nW}\"",
+                "\"${x[W\n]:-'}\"",
+                "${x/W\n/\nW}",
+                "${x:\nW:1\n}",
+                "\"W\nW\"",
+                "@(W|\nW)",
+                "!(\nW)",
+                "(W|\nW)",
+                "$(echo W\necho W\n)",
+                "<(echo\nW\n)",
+                "WW",
+                "W'\n'W",
+                "W\\\nW",
+                "$( (W\n) )",
+                "$((W\n) )",
+            ][..],
+        );
+        (form, inner.clone(), inner).prop_map(|(form, first, second)| fill(form, &first, &second))
+    });
+    let form = select(
+        &[
+            "echo W W",
+            "[[ x =~ W ]]",
+            "[[ x =~ ^(W|\nW)$ ]]",
+            "[[ x =~ W &&\nW =~ (W\n) ]]",
+            "[[ x == @(W|\nW) ||\n! -n W\n]]",
+            "[[ W < W ]]",
+            "((1 +\nW))",
+            "((\nW * (2\n)))",
+            "((W\n); W)",
+            "v=(W\n[W\n]=W #c'\n W)",
+            "a[1 +\nW]=W",
+            "declare a[W]=W",
+            "declare b[ W ]=W",
+            "declare b[ #'\nW",
+            "echo a[W]=W",
+            "echo $(cat <<E\nW\nE\n)",
+            "{ echo W; } >W",
+            "case W in\n(W|\nW) W;;\n*) W\nesac",
+            "cat <<E W\nW $((1\n+1)) W\nE",
+            "cat <<'E' - <<F; W\nW\nE\n${x:-\nW}\nF",
+            "for ((i = W;\ni < W;\ni++\n)); do W; done",
+            "for w in W W\ndo\nW\ndone",
+            "if W\nthen W\nfi",
+            "f() {\nW; W\n}",
+            "W",
+            "# W",
+        ][..],
+    );
+    let command =
+        (form, word.clone(), word).prop_map(|(form, first, second)| fill(form, &first, &second));
+    prop::collection::vec(command, 1..4).prop_map(|commands| commands.join("\n") + "\n")
+}
+
+/// `form` with `first` and `second` in turn in the place of each `W`.
+fn fill(form: &str, first: &str, second: &str) -> String {
+    let mut words = [first, second].into_iter().cycle();
+    let mut text = String::new();
+    for (index, part) in form.split('W').enumerate() {
+        if index > 0 {
+            text.push_str(words.next().unwrap_or_default());
+        }
+        text.push_str(part);
+    }
+    text
+}

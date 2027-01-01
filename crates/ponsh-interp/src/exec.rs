@@ -27,6 +27,7 @@ use crate::capture::Started;
 use crate::child_trap::ChildEnds;
 use crate::jobs::{Ground, Launch, Process};
 use crate::redirect::FIRST_PRIVATE_FD;
+use crate::script_input::ScriptInput;
 use crate::shell::{
     Chunk, Commands, Exec, Flow, Function, Interrupted, Position, Shell, TrapStatus,
 };
@@ -233,7 +234,7 @@ impl Shell {
 
     /// Whether there are aliases to replace in what is read now.
     #[inline]
-    fn replaces_aliases(&self) -> bool {
+    pub(crate) fn replaces_aliases(&self) -> bool {
         self.shopts.expand_aliases && !self.aliases.is_empty()
     }
 
@@ -242,12 +243,19 @@ impl Shell {
         if !self.replaces_aliases() {
             return None;
         }
-        let reserved = if self.is_posix() {
+        Some(Aliases::new(
+            &self.aliases,
+            self.reserved_words_to_replace(),
+        ))
+    }
+
+    /// Whether an alias can take the place of a reserved word now.
+    pub(crate) fn reserved_words_to_replace(&self) -> ReservedWords {
+        if self.is_posix() {
             ReservedWords::Kept
         } else {
             ReservedWords::Replaceable
-        };
-        Some(Aliases::new(&self.aliases, reserved))
+        }
     }
 
     /// Whether `source` is all of a command, so that no further line could complete it.
@@ -389,7 +397,7 @@ impl Shell {
 
     /// Writes the lines of `source` up to `read` to standard error under `set -v`, but for those
     /// up to `shown`, which came before.
-    fn show_input(&self, source: &[u8], shown: &mut usize, read: usize) {
+    pub(crate) fn show_input(&self, source: &[u8], shown: &mut usize, read: usize) {
         let lines = source.get(*shown..read).unwrap_or_default();
         *shown = read.max(*shown);
         if !self.options.verbose || lines.is_empty() {
@@ -424,6 +432,61 @@ impl Shell {
         self.status
     }
 
+    /// Runs the script that comes from the standard input and returns the exit status. If it was
+    /// given by a name that stands for that, `path` is this name.
+    ///
+    /// Its commands can read from there too: they get what follows the line they are on, and the
+    /// script goes on behind what they have read.
+    ///
+    /// Call [`Shell::finish`] afterwards to run the `EXIT` trap.
+    pub fn run_input(&mut self, path: Option<Vec<u8>>) -> i32 {
+        self.script = path;
+        // As in bash the commands do not have to expect an input that does not wait. Whether there
+        // is one at all shows when it is read.
+        let _ = ponsh_sys::make_waiting(ponsh_sys::STDIN);
+        // Whatever stopped the script, its status is the shell's.
+        let _ = self.run_input_lines();
+        self.status
+    }
+
+    fn run_input_lines(&mut self) -> Exec {
+        let mut input = ScriptInput::new();
+        self.position = Some(Position::new(Rc::default(), 0));
+        let result = loop {
+            let (chunk, script) = match input.next_line(self) {
+                Ok(Some(Ok(line))) => line,
+                Ok(Some(Err(error))) => {
+                    self.report(format_args!("syntax error: {error}"));
+                    self.status = 2;
+                    break Ok(());
+                }
+                Ok(None) => break Ok(()),
+                Err(flow) => break Err(flow),
+            };
+            if self.options.noexec {
+                continue;
+            }
+            match &mut self.position {
+                // Its lines are counted on from the last command.
+                Some(position) if position.is_in_text_of(&chunk) => position.enter(&chunk),
+                position => {
+                    let start = Position::new(Rc::clone(&chunk.source), chunk.lines_before);
+                    position.insert(start).enter(&chunk);
+                }
+            }
+            // A signal may have come while the line did.
+            let ran = self
+                .run_pending_traps()
+                .and_then(|()| self.run_list(&chunk, &script.items));
+            match ran {
+                Ok(()) | Err(Flow::Abort | Flow::AbortAll) => {}
+                Err(flow) => break Err(flow),
+            }
+        };
+        self.position = None;
+        result
+    }
+
     /// Runs `source`, the contents of the script `path`, and returns the exit status.
     pub fn run_file(&mut self, path: Vec<u8>, source: &[u8]) -> i32 {
         self.script = Some(path);
@@ -447,6 +510,8 @@ impl Shell {
     /// Does not return if a signal has come that ends the shell and was held off for the trap:
     /// the shell dies of it then.
     pub fn finish(&mut self) -> i32 {
+        // Whoever started the shell may read on there.
+        self.peeking.settle_script();
         let signal = self.release_ending_signals();
         // The trap writes to where the shell does, and not into a substitution it comes in.
         self.leave_captures();
@@ -1053,6 +1118,7 @@ impl Shell {
 
     /// Runs `command`, the last of a pipeline, in the shell itself, reading from `input`.
     fn run_last_pipe(&mut self, chunk: &Chunk, command: &Command, input: Option<Fd>) -> Exec {
+        self.peeking.settle_script();
         let saved = if ponsh_sys::is_open(ponsh_sys::STDIN) {
             match self.own_fds.copy(ponsh_sys::STDIN, SAVED_FDS_FROM) {
                 Ok(saved) => Some(saved),
@@ -2351,6 +2417,7 @@ impl Shell {
         args: &[Bytes],
         environment: &Strings,
     ) -> Exec<bool> {
+        self.peeking.settle_script();
         match self.start_program(launch, &c_string(path), &strings(args), environment) {
             Ok(_) => Ok(true),
             Err(failure) => {
@@ -2498,6 +2565,7 @@ impl Shell {
     /// Replaces the process with the program at `path`, which gets `environment`. Returns
     /// only on failure, after a message, with the exit status that stands for it.
     pub(crate) fn exec_with(&mut self, path: &[u8], args: &[Bytes], environment: &Strings) -> i32 {
+        self.peeking.settle_script();
         let ignored = self.ignored_by_programs();
         for &signal in ignored {
             let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Ignore);

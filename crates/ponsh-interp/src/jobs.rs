@@ -496,6 +496,7 @@ impl Shell {
 
     /// Creates a copy of the shell that is no part of a job.
     pub(crate) fn fork(&mut self) -> Exec<Fork> {
+        self.peeking.settle_script();
         match ponsh_sys::fork() {
             Ok(Fork::Child) => {
                 self.forked(Group::Shared);
@@ -511,6 +512,7 @@ impl Shell {
 
     /// Creates a copy of the shell as the next process of `launch`.
     pub(crate) fn fork_in(&mut self, launch: &mut Launch) -> Exec<Fork> {
+        self.peeking.settle_script();
         match ponsh_sys::fork() {
             Ok(Fork::Child) => {
                 if launch.grouped {

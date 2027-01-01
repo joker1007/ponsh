@@ -17,6 +17,7 @@ mod jobs;
 mod line;
 mod redirect;
 mod regex;
+mod script_input;
 mod shell;
 mod shown;
 mod targets;

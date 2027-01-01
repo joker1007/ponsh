@@ -56,6 +56,18 @@ pub(crate) trait Text: Sized {
 
     /// Notes that a group in braces has ended.
     fn close_brace(&mut self) {}
+
+    /// Whether there may be more of the text than what is here.
+    #[inline]
+    fn can_grow(&self) -> bool {
+        false
+    }
+
+    /// Waits for the next line of the text and puts it at the end. Goes on until there is a line
+    /// with `closer` in it, if that is given. Returns whether there was anything.
+    fn grow(&mut self, _closer: Option<u8>) -> bool {
+        false
+    }
 }
 
 impl Text for &[u8] {
@@ -101,6 +113,11 @@ impl GapBuffer {
 
     pub(crate) fn len(&self) -> usize {
         self.bytes.len() - self.shift
+    }
+
+    /// Puts `more` at the end.
+    pub(crate) fn extend(&mut self, more: &[u8]) {
+        self.bytes.extend_from_slice(more);
     }
 
     /// The byte at `index`, which is not in front of the gap.

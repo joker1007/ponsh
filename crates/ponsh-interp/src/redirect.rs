@@ -380,6 +380,9 @@ impl Shell {
             }
         };
         self.peeking.note_use(target);
+        if target == ponsh_sys::STDIN || matches!(source, Source::Move(ponsh_sys::STDIN)) {
+            self.peeking.settle_script();
+        }
         if let Err(error) = self.give_way(target) {
             self.report(format_args!("{target}: {}", describe(&error)));
             source.abandon();
@@ -436,6 +439,8 @@ impl Shell {
         saved: Option<&mut Vec<Saved>>,
         backup: Backup,
     ) -> Exec<bool> {
+        // It may be the standard input that is closed.
+        self.peeking.settle_script();
         let (name, subscript) = match name.split_once('[') {
             Some((name, subscript)) => (name, Some(subscript.trim_end_matches(']'))),
             None => (name, None),

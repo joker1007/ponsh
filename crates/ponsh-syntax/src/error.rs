@@ -41,6 +41,17 @@ impl ParseError {
         self.kind
     }
 
+    /// The same error in a source that has `length` more bytes in front.
+    #[must_use]
+    pub fn behind(self, length: usize) -> Self {
+        let length = u32::try_from(length).unwrap_or(u32::MAX);
+        let span = Span {
+            start: self.span.start.saturating_add(length),
+            end: self.span.end.saturating_add(length),
+        };
+        ParseError { span, ..self }
+    }
+
     /// Returns whether more input could make the source valid.
     ///
     /// An interactive shell uses this to ask for a continuation line instead of reporting an
