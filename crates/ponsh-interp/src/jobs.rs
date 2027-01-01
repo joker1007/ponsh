@@ -709,6 +709,7 @@ impl Shell {
             ponsh_sys::SIGQUIT | ponsh_sys::SIGTERM if self.interactive => {
                 ponsh_sys::set_disposition(signal, Disposition::Ignore)
             }
+            ponsh_sys::SIGQUIT => ponsh_sys::set_disposition(signal, Disposition::Unheeded),
             _ if job_signal && self.interactive && self.terminal.is_some() => {
                 ponsh_sys::set_disposition(signal, Disposition::Ignore)
             }

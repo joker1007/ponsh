@@ -409,6 +409,7 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
     );
     if !interactive {
         let _ = ponsh_sys::set_unless_ignored(ponsh_sys::SIGINT, ponsh_sys::Disposition::Held);
+        let _ = ponsh_sys::set_unless_ignored(ponsh_sys::SIGQUIT, ponsh_sys::Disposition::Unheeded);
     }
     // The main thread keeps every signal blocked, so that they all arrive here. What the
     // shell's parent had blocked stays blocked, for the shell and for what it starts.

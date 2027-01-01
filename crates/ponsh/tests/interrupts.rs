@@ -1,6 +1,7 @@
 //! What the keys that send signals do to scripts.
 
 use std::os::unix::process::ExitStatusExt as _;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -104,17 +105,19 @@ fn a_script_that_never_ends_can_be_interrupted() {
     }
 }
 
-/// Runs `text` at a terminal, types `keys` once it has written "ready", and returns what is on
-/// the screen after that, with the status of the script in brackets.
+/// Runs `text` at a terminal and in the directory `home`, types `keys` once it has written "ready",
+/// and then runs `after`. Returns what is on the screen after "ready", with the status of the script
+/// in brackets.
 #[track_caller]
-fn typed(text: &str, keys: &str) -> String {
+fn typed(home: &Path, text: &str, keys: &str, after: &str) -> String {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ponsh"));
     command
         .args([
             "-c",
-            r#"trap : INT QUIT; "$0" -c "$1"; echo "[$?]"; echo over"#,
+            r#"trap : INT QUIT; "$0" -c "$1"; echo "[$?]"; eval "$2"; echo over"#,
         ])
-        .args([env!("CARGO_BIN_EXE_ponsh"), text])
+        .args([env!("CARGO_BIN_EXE_ponsh"), text, after])
+        .current_dir(home)
         .env_clear()
         .env("PATH", "/usr/bin:/bin");
     let mut session = PtySession::spawn(command).expect("a pty is available and ponsh starts");
@@ -132,6 +135,8 @@ fn typed(text: &str, keys: &str) -> String {
 
 #[test]
 fn the_interrupt_key_ends_a_script_unless_its_program_makes_something_else_of_it() {
+    let home = tempfile::tempdir().expect("a scratch directory");
+    let typed = |text: &str, keys: &str| typed(home.path(), text, keys, "");
     let shown = typed(
         "sh -c 'trap \"exit 3\" INT; printf ready; while :; do sleep 0.05; done'; echo \"after $?\"",
         "\x03",
@@ -144,9 +149,24 @@ fn the_interrupt_key_ends_a_script_unless_its_program_makes_something_else_of_it
     assert_eq!(shown, "[130]\nover\n");
 }
 
+#[test]
+fn the_quit_key_ends_the_program_and_not_the_script() {
+    let home = tempfile::tempdir().expect("a scratch directory");
+    let typed = |text: &str, keys: &str| typed(home.path(), text, keys, "");
+    // Some kinds of sh pay no heed to the key themselves, but their subshells do.
+    let shown = typed(
+        "ulimit -c 0; sh -c '(printf ready; exec sleep 30)'; echo \"after $?\"",
+        "\x1c",
+    );
+    assert_eq!(shown, "^\\after 131\n[0]\nover\n");
+    let shown = typed("read -s -p ready x; echo \"<$x>\"", "\x1ca\r");
+    assert_eq!(shown, "<a>\n[0]\nover\n");
+}
+
 /// Only the program dies of the key, and ends after the last command of the pipeline.
 #[test]
 fn the_interrupt_key_ends_a_script_that_waits_for_the_start_of_a_pipeline() {
+    let home = tempfile::tempdir().expect("a scratch directory");
     for text in [
         "while :; do printf ready; sleep 30 | :; done",
         "printf ready; sleep 30 | sleep 0.01; echo no",
@@ -154,7 +174,7 @@ fn the_interrupt_key_ends_a_script_that_waits_for_the_start_of_a_pipeline() {
         "set -o pipefail; printf ready; sleep 30 | :; echo no",
         "trap : EXIT; printf ready; sleep 30 | :; echo no",
     ] {
-        let shown = typed(text, "\x03");
+        let shown = typed(home.path(), text, "\x03", "");
         assert_eq!(shown, "^C[130]\nover\n", "{text}");
     }
 }
@@ -163,6 +183,7 @@ fn the_interrupt_key_ends_a_script_that_waits_for_the_start_of_a_pipeline() {
 /// shell for longer than anybody wants to wait.
 #[test]
 fn the_interrupt_key_ends_a_substitution_that_left_something_running() {
+    let home = tempfile::tempdir().expect("a scratch directory");
     for text in [
         "x=$(sleep 30 & printf ready >&2); echo no",
         "x=$(sleep 30 & printf ready >&2; wait); echo no",
@@ -170,7 +191,7 @@ fn the_interrupt_key_ends_a_substitution_that_left_something_running() {
         "x=$(sh -c 'sleep 30 & trap : INT; printf ready >&2; sleep 1'); echo no",
         "trap : EXIT; x=$(sleep 30 & printf ready >&2); echo no",
     ] {
-        let shown = typed(text, "\x03");
+        let shown = typed(home.path(), text, "\x03", "");
         assert_eq!(shown, "^C[130]\nover\n", "{text}");
     }
 }

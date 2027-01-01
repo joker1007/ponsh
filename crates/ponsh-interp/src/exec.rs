@@ -811,7 +811,12 @@ impl Shell {
         for name in caught {
             self.traps.remove(&name);
             if let Some(signal) = ponsh_sys::signal_number(&name) {
-                self.reset_signal(signal);
+                if signal == ponsh_sys::SIGQUIT {
+                    // Only the shell itself pays no heed to this.
+                    let _ = ponsh_sys::set_disposition(signal, Disposition::Default);
+                } else {
+                    self.reset_signal(signal);
+                }
                 // One that came before was for the shell, whose trap runs for it.
                 ponsh_sys::forget_pending(signal);
             }

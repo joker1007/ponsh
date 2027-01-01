@@ -252,3 +252,77 @@ after
 b
 c
 ## END
+
+#### the quit key does nothing to a script, but ends what it runs
+kill -QUIT $$; echo after $?
+"$BASH" -c 'kill -QUIT $$; echo after'; echo $?
+trap 'echo quit' QUIT; kill -QUIT $$; trap - QUIT; kill -QUIT $$; echo after $?
+trap '' QUIT; trap - QUIT; kill -QUIT $$; echo after $?
+grep SigIgn /proc/self/status
+(sleep 0.2; kill -QUIT $(< pid)) &
+{ sh -c 'ulimit -c 0; echo $$ > pid; exec sleep 5'; echo after $?; } 2> /dev/null
+## STDOUT:
+after 0
+after
+0
+quit
+after 0
+after 0
+SigIgn:	0000000000000000
+after 131
+## END
+
+#### the quit key ends a subshell, unless that has given up a trap for it
+ulimit -c 0
+{
+  (kill -QUIT $BASHPID; echo in); echo $?
+  x=$(kill -QUIT $BASHPID; echo in); echo $? $x
+  { kill -QUIT $BASHPID; echo in; } | cat; echo "${PIPESTATUS[@]}"
+  trap 'echo quit' QUIT; (kill -QUIT $BASHPID; echo in); echo $?
+  trap - QUIT; (kill -QUIT $BASHPID; echo in); echo $?
+} 2> /dev/null
+(trap - QUIT; kill -QUIT $BASHPID; echo in); echo $?
+(trap 'echo quit' QUIT; kill -QUIT $BASHPID; trap - QUIT; kill -QUIT $BASHPID; echo in); echo $?
+## STDOUT:
+131
+131
+131 0
+131
+131
+in
+0
+quit
+in
+0
+## END
+
+#### a wait goes on after the quit key
+mkfifo pipe; exec 3<> pipe
+(sleep 0.2; kill -QUIT $$; sleep 0.2; echo line >&3) &
+read x <&3; echo $? $x
+(sleep 0.2; kill -QUIT $$; sleep 0.2; echo line >&3) &
+read -t 5 x <&3; echo $? $x
+(sleep 0.2; kill -QUIT $$; sleep 0.2; echo line > pipe2) & mkfifo pipe2
+x=$(< pipe2); echo $? $x
+(sleep 0.2; kill -QUIT $$; sleep 0.2; exit 3) &
+wait $!; echo $?
+(sleep 0.2; kill -QUIT $$) & sleep 0.4; echo $?
+(sleep 0.2; kill -QUIT $$) & x=$(sleep 0.4; echo out); echo $? $x
+## STDOUT:
+0 line
+0 line
+0 line
+3
+0
+0 out
+## END
+
+#### a signal that is ignored from the start stays ignored
+sh -c 'trap "" QUIT; exec "$0" -c "$1"' "$BASH" 'grep SigIgn /proc/self/status; (kill -QUIT $BASHPID; echo in)'
+sh -c 'trap "" INT; exec "$0" -c "$1"' "$BASH" 'grep SigIgn /proc/self/status; kill -INT $$; echo in'
+## STDOUT:
+SigIgn:	0000000000000004
+in
+SigIgn:	0000000000000002
+in
+## END

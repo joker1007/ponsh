@@ -129,7 +129,10 @@ pub fn fork() -> io::Result<Fork> {
     // uses channels that the child never touches.
     let pid = unsafe { libc::fork() };
     match check(pid)? {
-        0 => Ok(Fork::Child),
+        0 => {
+            UNHEEDED.store(false, Ordering::Relaxed);
+            Ok(Fork::Child)
+        }
         pid => Ok(Fork::Parent(pid)),
     }
 }
@@ -793,6 +796,9 @@ pub enum Disposition {
     /// It ends the process as by default, but one that comes during [`hold_interrupt`] is only
     /// noted. For `SIGINT` alone.
     Held,
+    /// Nothing, but it ends a child, and a program that the process starts or becomes. Calls that
+    /// it interrupts go on where the system can do that. For `SIGQUIT` alone.
+    Unheeded,
 }
 
 impl Disposition {
@@ -801,6 +807,7 @@ impl Disposition {
             Disposition::Default => return libc::SIG_DFL,
             Disposition::Ignore => return libc::SIG_IGN,
             Disposition::Held => end_unless_held,
+            Disposition::Unheeded => end_unless_unheeded,
         };
         handler as libc::sighandler_t
     }
@@ -831,6 +838,9 @@ pub fn set_unless_ignored(signal: i32, disposition: Disposition) -> io::Result<(
 
 /// Sets what happens when `signal` arrives, and returns the handler from before.
 fn replace_disposition(signal: i32, disposition: Disposition) -> io::Result<libc::sighandler_t> {
+    if disposition == Disposition::Unheeded {
+        UNHEEDED.store(true, Ordering::Relaxed);
+    }
     // SAFETY: all-zero values are valid for sigaction to read or to overwrite, and the pointers
     // are valid for the call. SIG_DFL and SIG_IGN are handlers for any signal; the others only use
     // atomics and make system calls, which is async-signal-safe. With SA_RESTART a call that such
@@ -856,7 +866,12 @@ pub fn disposition(signal: i32) -> Option<Disposition> {
         let asked = libc::sigaction(signal, std::ptr::null(), &raw mut action);
         (asked, action)
     };
-    let all = [Disposition::Default, Disposition::Ignore, Disposition::Held];
+    let all = [
+        Disposition::Default,
+        Disposition::Ignore,
+        Disposition::Held,
+        Disposition::Unheeded,
+    ];
     all.into_iter()
         .find(|disposition| asked == 0 && disposition.handler() == action.sa_sigaction)
 }
@@ -881,6 +896,16 @@ extern "C" fn end_unless_held(signal: c_int) {
         discard_until_end(READ_FROM.load(Ordering::Relaxed), child);
     }
     end_in_handler(signal);
+}
+
+/// Whether this process has itself asked for [`Disposition::Unheeded`], and is not a child that
+/// has the handler from who did.
+static UNHEEDED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn end_unless_unheeded(signal: c_int) {
+    if !UNHEEDED.load(Ordering::Relaxed) {
+        end_in_handler(signal);
+    }
 }
 
 /// Has `signal` end the process as soon as the handler for it, which calls this, returns.
