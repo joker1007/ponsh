@@ -448,6 +448,13 @@ impl Shell {
         }
     }
 
+    /// Whether what runs in the background takes the keys that end what is in the foreground. With
+    /// job control they do not reach it. As in bash, that goes for a command substitution too, but
+    /// for no other subshell.
+    pub(crate) fn background_takes_keys(&self) -> bool {
+        self.options.monitor && (!self.subshell || self.substitutes_with_jobs)
+    }
+
     /// Ends the processes of a command that could not be started whole, and takes the terminal
     /// back from them.
     pub(crate) fn abandon(&self, launch: Launch) {
@@ -552,6 +559,10 @@ impl Shell {
                 } else {
                     Group::Shared
                 });
+                if launch.ground == Ground::Back && !self.background_takes_keys() {
+                    self.ignore_keys();
+                }
+                self.substitutes_with_jobs = false;
                 Ok(Fork::Child)
             }
             Ok(Fork::Parent(pid)) => {
@@ -621,6 +632,7 @@ impl Shell {
 
     /// Makes a fresh copy of the shell take signals the way a program does.
     fn forked(&mut self, group: Group) {
+        self.ignores_keys = false;
         // What the shell collects for a substitution of its own is not for a copy to add to.
         self.captured.replace(None);
         self.peeking.leave_to_parent(&mut self.own_fds);
@@ -643,6 +655,16 @@ impl Shell {
         self.terminal = None;
         self.line_runs = false;
         self.heed_interrupts();
+    }
+
+    /// Makes a fresh copy of the shell, which runs something in the background but in the group of
+    /// the shell, ignore the keys that end what is in the foreground. What it starts takes that
+    /// over.
+    pub(crate) fn ignore_keys(&mut self) {
+        for signal in [ponsh_sys::SIGINT, ponsh_sys::SIGQUIT] {
+            let _ = ponsh_sys::set_disposition(signal, Disposition::Ignore);
+        }
+        self.ignores_keys = true;
     }
 
     /// Whether the interrupt key was hit and has not ended the command line yet. Never if

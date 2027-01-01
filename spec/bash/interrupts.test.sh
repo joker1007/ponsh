@@ -326,3 +326,109 @@ in
 SigIgn:	0000000000000002
 in
 ## END
+
+#### what runs in the background ignores the keys
+see='grep SigIgn /proc/self/status'
+f() { $see; }
+$see & wait
+($see; :) & wait
+{ $see; } & wait
+f & wait
+true && $see & wait
+$see | cat & wait
+{ $see; } | { $see; cat; } & wait
+(exec $see) & wait
+eval '$see &'; wait
+cat <($see)
+: > >($see > out); while [ ! -s out ]; do sleep 0.01; done; cat out
+coproc $see; cat <&"${COPROC[0]}"
+(x=$($see); echo "$x") & wait
+echo "$($see & wait)"
+trap 'echo int' INT; $see & wait
+echo --
+$see; ($see); echo "$($see)"
+## STDOUT:
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+SigIgn:	0000000000000006
+--
+SigIgn:	0000000000000000
+SigIgn:	0000000000000000
+SigIgn:	0000000000000000
+## END
+
+#### with job control a job in the background takes the keys, but not one of a subshell
+set -m
+see='grep SigIgn /proc/self/status'
+$see & wait
+($see; :) & wait
+coproc $see; cat <&"${COPROC[0]}"
+($see & wait)
+echo "$(sleep 5 & sleep 0.1; kill -INT $!; wait $!; echo $?)"
+sleep 5 & kill -INT $!; wait $!; echo $?
+set +m
+$see & wait
+## STDOUT:
+SigIgn:	0000000000000000
+SigIgn:	0000000000000000
+SigIgn:	0000000000000000
+SigIgn:	0000000000000006
+130
+130
+SigIgn:	0000000000000006
+## END
+
+#### the signals of the keys do nothing to what runs in the background
+(kill -INT $BASHPID; echo int; kill -QUIT $BASHPID; echo quit) & wait $!; echo $?
+(trap 'echo ex' EXIT; kill -INT $BASHPID; echo int) & wait $!; echo $?
+trap 'echo trap' INT
+(kill -INT $BASHPID; echo int) & wait $!; echo $?
+sleep 0.4 & sleep 0.2; kill -INT $!; wait $!; echo $?
+## STDOUT:
+int
+quit
+0
+int
+ex
+0
+int
+0
+0
+## END
+
+#### a trap in the background changes what the signals do there
+(trap 'echo trap' INT QUIT; kill -INT $BASHPID; kill -QUIT $BASHPID; echo in) & wait $!; echo $?
+(trap - INT; kill -INT $BASHPID; echo no) & wait $!; echo $?
+(trap - INT QUIT; grep SigIgn /proc/self/status; :) & wait $!; echo $?
+(trap - QUIT; kill -QUIT $BASHPID; echo in) & wait $!; echo $?
+(trap 'echo trap' INT; (kill -INT $BASHPID; echo no); echo $?) & wait $!; echo $?
+(trap 'echo trap' INT; (kill -INT $BASHPID; echo in) & wait $!; echo $?) & wait $!; echo $?
+## STDOUT:
+trap
+trap
+in
+0
+130
+SigIgn:	0000000000000000
+0
+in
+0
+130
+0
+in
+0
+0
+## END

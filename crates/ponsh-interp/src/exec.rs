@@ -811,11 +811,13 @@ impl Shell {
         for name in caught {
             self.traps.remove(&name);
             if let Some(signal) = ponsh_sys::signal_number(&name) {
-                if signal == ponsh_sys::SIGQUIT {
+                match signal {
+                    ponsh_sys::SIGINT | ponsh_sys::SIGQUIT if self.ignores_keys => {}
                     // Only the shell itself pays no heed to this.
-                    let _ = ponsh_sys::set_disposition(signal, Disposition::Default);
-                } else {
-                    self.reset_signal(signal);
+                    ponsh_sys::SIGQUIT => {
+                        let _ = ponsh_sys::set_disposition(signal, Disposition::Default);
+                    }
+                    _ => self.reset_signal(signal),
                 }
                 // One that came before was for the shell, whose trap runs for it.
                 ponsh_sys::forget_pending(signal);
@@ -2904,6 +2906,7 @@ impl Shell {
                 ponsh_sys::close(read);
                 let _ = ponsh_sys::dup2(write, ponsh_sys::STDOUT);
                 ponsh_sys::close(write);
+                self.substitutes_with_jobs = self.background_takes_keys();
                 self.enter_subshell();
                 if !self.shopts.inherit_errexit {
                     self.options.errexit = false;
@@ -3019,6 +3022,10 @@ impl Shell {
         })?;
         match fork {
             Fork::Child => {
+                if !self.background_takes_keys() {
+                    self.ignore_keys();
+                }
+                self.substitutes_with_jobs = false;
                 ponsh_sys::close(ours);
                 let _ = ponsh_sys::dup2(theirs, their_target);
                 ponsh_sys::close(theirs);

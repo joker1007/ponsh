@@ -133,6 +133,27 @@ fn typed(home: &Path, text: &str, keys: &str, after: &str) -> String {
     shown.replace("\r\n", "\n")
 }
 
+/// The process in the background is in the group that the key reaches, as the script is.
+#[test]
+fn the_interrupt_key_leaves_alone_what_runs_in_the_background() {
+    for background in [
+        "sleep 30 &",
+        "{ sleep 30; :; } &",
+        "sleep 30 | sleep 30 &",
+        "coproc sleep 30;",
+    ] {
+        let home = tempfile::tempdir().expect("a scratch directory");
+        // As in bash, a key could still end a process that was only just made.
+        let text = format!(
+            "{background} echo $! > pid; until grep -q 'SigIgn.*6$' /proc/$!/status; do :; done; \
+             printf ready; sleep 30; echo no"
+        );
+        let after = "kill -0 $(< pid) && echo left";
+        let shown = typed(home.path(), &text, "\x03", after);
+        assert_eq!(shown, "^C[130]\nleft\nover\n", "{background}");
+    }
+}
+
 #[test]
 fn the_interrupt_key_ends_a_script_unless_its_program_makes_something_else_of_it() {
     let home = tempfile::tempdir().expect("a scratch directory");
