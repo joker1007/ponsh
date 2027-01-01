@@ -1264,6 +1264,29 @@ fn functions_become_widgets_and_keys_run_them() {
 }
 
 #[test]
+fn the_line_is_edited_by_characters_in_the_locale_c() {
+    let home = home();
+    let mut terminal = Terminal::start_with(home.path(), &[("LC_ALL", "C")], PROMPT);
+    // What is typed is shown as it is, and a key goes over one character.
+    terminal.send("echo あいう\x7f");
+    terminal.send(LEFT);
+    terminal.run("-", "あ-い");
+    // For a function the cursor is where `${BUFFER:0:CURSOR}` ends, which are bytes here.
+    terminal.send("cut() { BUFFER=${BUFFER:0:CURSOR}; }; zle -N cut; bindkey '^Xc' cut\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo あい");
+    terminal.send(LEFT);
+    terminal.send("\x18c");
+    terminal.run("", "あ");
+    // It cannot be put inside a character.
+    terminal.send("back() { CURSOR=$((CURSOR - 1)); }; zle -N back; bindkey '^Xb' back\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo あい");
+    terminal.send("\x18b");
+    terminal.run("-", "あ-い");
+}
+
+#[test]
 fn a_function_takes_the_place_of_typing_a_character() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

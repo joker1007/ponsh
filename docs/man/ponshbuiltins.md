@@ -587,7 +587,8 @@ printf [-v name] format [argument ...]
 
 Prints the arguments as *format* says, which is used again while arguments are left.
 Besides the formats of C there are `%b` for escapes, `%q` for quoting and `%(format)T`
-for times. `-v` puts the result into a variable.
+for times. The width and the precision of a text are in bytes, and with `%ls` in
+characters. `-v` puts the result into a variable.
 
 ## `pushd`
 

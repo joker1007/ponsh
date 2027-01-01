@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ponsh_expand::arith::{self, ArithError};
-use ponsh_pattern::Pattern;
+use ponsh_pattern::{Charset, Pattern};
 use ponsh_syntax::ast::{
     AndOr, AndOrList, Arg, ArrayElement, AssignValue, Assignment, CaseTerminator, Command,
     CommandKind, Coproc, ForCommand, ListItem, Pipe, Pipeline, ProcessDirection, Redirect,
@@ -184,7 +184,12 @@ impl Reader {
         if self.expanding.is_none() && aliases.is_none() {
             let (mut script, next) = ponsh_syntax::parse_line(&self.source, self.offset, options)?;
             self.offset = next;
-            let chunk = Chunk::new(Rc::clone(&self.source), &mut script, self.lines_before);
+            let chunk = Chunk::new(
+                Rc::clone(&self.source),
+                &mut script,
+                self.lines_before,
+                shell.vars.charset(),
+            );
             return Ok((chunk, script));
         }
         let lines = self
@@ -192,7 +197,12 @@ impl Reader {
             .get_or_insert_with(|| Lines::new(&self.source, self.offset));
         // The rest of a value is left where the aliases have gone.
         let expanded = lines.read(options, aliases.unwrap_or(Aliases::NONE))?;
-        Ok(Chunk::expanded(expanded, &self.source, self.lines_before))
+        Ok(Chunk::expanded(
+            expanded,
+            &self.source,
+            self.lines_before,
+            shell.vars.charset(),
+        ))
     }
 
     /// How far the lines reach that have been read. One that has an alias whose value is not
@@ -251,11 +261,14 @@ impl Shell {
     /// Parses all of `source`. Reports a syntax error and returns `None` if there is one.
     pub(crate) fn parse(&mut self, source: &[u8]) -> Option<(Chunk, Script)> {
         let options = self.parse_options();
+        let charset = self.vars.charset();
         let parsed = match self.aliases_to_replace() {
             Some(aliases) => ponsh_syntax::parse_expanding(source, options, aliases)
-                .map(|expanded| Chunk::expanded(expanded, &Rc::from(source), 0)),
-            None => ponsh_syntax::parse_with(source, options)
-                .map(|mut script| (Chunk::new(Rc::from(source), &mut script, 0), script)),
+                .map(|expanded| Chunk::expanded(expanded, &Rc::from(source), 0, charset)),
+            None => ponsh_syntax::parse_with(source, options).map(|mut script| {
+                let chunk = Chunk::new(Rc::from(source), &mut script, 0, charset);
+                (chunk, script)
+            }),
         };
         match parsed {
             Ok(parsed) => Some(parsed),
@@ -2693,7 +2706,12 @@ impl Shell {
     pub(crate) fn capture(&mut self, source: &[u8]) -> Exec<Bytes> {
         if self.has_alias(source) {
             let text = 0..source.len();
-            let chunk = Chunk::new(Rc::from(source), &mut Script::default(), 0);
+            let chunk = Chunk::new(
+                Rc::from(source),
+                &mut Script::default(),
+                0,
+                self.vars.charset(),
+            );
             return self.nested(|shell| shell.run_with_aliases(&chunk, text));
         }
         let Some((chunk, script)) = self.parse(source) else {
@@ -3086,7 +3104,8 @@ fn select_menu(items: &[Bytes], columns: usize) -> Bytes {
     /// How far apart tab stops are.
     const TAB: usize = 8;
     let digits = |number: usize| number.to_string().len();
-    let width = |item: &Bytes| crate::util::chars(item).count();
+    // The menu is laid out for the eye, whatever the characters are to the script.
+    let width = |item: &Bytes| crate::util::char_count(item, Charset::Utf8);
     let longest = items.iter().map(width).max().unwrap_or(0);
     let cell = longest + digits(items.len()) + 4;
     let per_line = (columns / cell).max(1);

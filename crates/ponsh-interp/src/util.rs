@@ -3,6 +3,8 @@
 use std::borrow::Cow;
 use std::ffi::CString;
 
+use ponsh_pattern::Charset;
+
 /// The text of a shell value: any bytes except NUL, usually UTF-8.
 pub(crate) type Bytes = Vec<u8>;
 
@@ -12,8 +14,9 @@ pub(crate) fn parse_int(text: &[u8]) -> Option<i64> {
 }
 
 /// The length in bytes of a character that starts with `first`, if what follows is right.
-pub(crate) fn char_width(first: u8) -> usize {
+pub(crate) fn char_width(first: u8, charset: Charset) -> usize {
     match first {
+        _ if charset == Charset::Bytes => 1,
         0xc2..=0xdf => 2,
         0xe0..=0xef => 3,
         0xf0..=0xf4 => 4,
@@ -24,8 +27,8 @@ pub(crate) fn char_width(first: u8) -> usize {
 /// The length in bytes of the character at the start of `bytes`, which must not be empty.
 ///
 /// A byte that does not start a valid UTF-8 sequence is a character of its own.
-pub(crate) fn char_len(bytes: &[u8]) -> usize {
-    let width = char_width(bytes[0]);
+pub(crate) fn char_len(bytes: &[u8], charset: Charset) -> usize {
+    let width = char_width(bytes[0], charset);
     if width == 1 {
         return 1;
     }
@@ -36,15 +39,23 @@ pub(crate) fn char_len(bytes: &[u8]) -> usize {
 }
 
 /// The characters of `bytes`, each as the bytes that encode it.
-pub(crate) fn chars(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn chars(mut bytes: &[u8], charset: Charset) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
         if bytes.is_empty() {
             return None;
         }
-        let (character, rest) = bytes.split_at(char_len(bytes));
+        let (character, rest) = bytes.split_at(char_len(bytes, charset));
         bytes = rest;
         Some(character)
     })
+}
+
+/// How many characters `bytes` are.
+pub(crate) fn char_count(bytes: &[u8], charset: Charset) -> usize {
+    match charset {
+        Charset::Utf8 => chars(bytes, charset).count(),
+        Charset::Bytes => bytes.len(),
+    }
 }
 
 /// Returns whether `text` is a valid variable name.

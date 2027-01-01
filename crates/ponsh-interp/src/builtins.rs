@@ -6,6 +6,7 @@
 )]
 
 use ponsh_expand::arith::{self, ArithError};
+use ponsh_pattern::Charset;
 
 use crate::escape::{self, Dialect};
 use crate::exec::{Assign, Extent, Rhs};
@@ -463,6 +464,7 @@ fn echo(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         }
         words = rest;
     }
+    let charset = shell.vars.charset();
     let mut line = printed(shell);
     line.reserve(words.iter().map(|word| word.len() + 1).sum());
     for (index, word) in words.iter().enumerate() {
@@ -470,7 +472,7 @@ fn echo(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             line.push(b' ');
         }
         if escapes {
-            let (text, stopped) = escape::unescape(word, Dialect::Echo);
+            let (text, stopped) = escape::unescape(word, Dialect::Echo, charset);
             line.extend_from_slice(&text);
             if stopped {
                 return Ok(print_added(shell, line));
@@ -843,9 +845,9 @@ const SHOPT_OPTIONS: &[&str] = &[
 
 /// A value as `declare -p` prints it: inside double quotes, or as `$'...'` if something in it
 /// cannot be shown.
-pub(crate) fn double_quoted(text: &[u8]) -> Bytes {
-    if escape::has_unprintable(text) {
-        return escape::quote_bytes(text);
+pub(crate) fn double_quoted(text: &[u8], charset: Charset) -> Bytes {
+    if escape::has_unprintable(text, charset) {
+        return escape::quote_bytes(text, charset);
     }
     let mut out = Bytes::with_capacity(text.len() + 2);
     out.push(b'"');
@@ -860,7 +862,7 @@ pub(crate) fn double_quoted(text: &[u8]) -> Bytes {
 }
 
 /// The key of an associative array as `declare -p` prints it: quoted only if it has to be.
-fn quoted_key(key: &[u8]) -> Bytes {
+pub(crate) fn quoted_key(key: &[u8], charset: Charset) -> Bytes {
     let special = |(at, byte): (usize, &u8)| match byte {
         b'#' => at == 0,
         // Here it can stand for a home directory.
@@ -868,15 +870,15 @@ fn quoted_key(key: &[u8]) -> Bytes {
         byte => b" !\"$&'()*;<>?[\\]^`{|}".contains(byte),
     };
     // A lone @ would stand for all elements.
-    if key == b"@" || key.iter().enumerate().any(special) || escape::has_unprintable(key) {
-        double_quoted(key)
+    if key == b"@" || key.iter().enumerate().any(special) || escape::has_unprintable(key, charset) {
+        double_quoted(key, charset)
     } else {
         key.to_vec()
     }
 }
 
 /// A value as it can be read back, quoted only if it has to be.
-fn shell_quoted(text: &[u8]) -> Bytes {
+fn shell_quoted(text: &[u8], charset: Charset) -> Bytes {
     let plain = !text.is_empty()
         && text
             .iter()
@@ -884,7 +886,7 @@ fn shell_quoted(text: &[u8]) -> Bytes {
     if plain {
         text.to_vec()
     } else {
-        escape::quote_single(text)
+        escape::quote_value(text, charset)
     }
 }
 
@@ -912,12 +914,13 @@ fn give_positional(shell: &mut Shell, args: &[Bytes]) {
 
 fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     if args.len() == 1 {
+        let charset = shell.vars.charset();
         let mut lines: Vec<Bytes> = Vec::new();
         for (name, var) in shell.vars.iter() {
             if let Some(Value::Scalar(text)) = &var.value {
                 let mut line = name.as_bytes().to_vec();
                 line.push(b'=');
-                line.extend_from_slice(&shell_quoted(text));
+                line.extend_from_slice(&shell_quoted(text, charset));
                 line.push(b'\n');
                 lines.push(line);
             }
@@ -2436,32 +2439,32 @@ fn posix_listing(shell: &Shell, command: &[u8]) -> Option<&'static str> {
 }
 
 /// The line `declare -p` prints for a variable.
-pub(crate) fn declaration(name: &str, var: &Var) -> Bytes {
+pub(crate) fn declaration(name: &str, var: &Var, charset: Charset) -> Bytes {
     let mut flags = lossy(&var.letters()).into_owned();
     if flags.is_empty() {
         flags.push('-');
     }
-    declaration_after(&format!("declare -{flags}"), name, var)
+    declaration_after(&format!("declare -{flags}"), name, var, charset)
 }
 
 /// The line that `command`, which is `export` or `readonly`, prints for a variable in POSIX
 /// mode. Of the attributes it only names what kind of array the variable is.
-fn posix_declaration(command: &str, name: &str, var: &Var) -> Bytes {
+fn posix_declaration(command: &str, name: &str, var: &Var, charset: Charset) -> Bytes {
     match &var.value {
-        Some(Value::Indexed(_)) => declaration_after(&format!("{command} -a"), name, var),
-        Some(Value::Assoc(_)) => declaration_after(&format!("{command} -A"), name, var),
-        Some(Value::Scalar(_)) | None => declaration_after(command, name, var),
+        Some(Value::Indexed(_)) => declaration_after(&format!("{command} -a"), name, var, charset),
+        Some(Value::Assoc(_)) => declaration_after(&format!("{command} -A"), name, var, charset),
+        Some(Value::Scalar(_)) | None => declaration_after(command, name, var, charset),
     }
 }
 
 /// `start`, the name of a variable and its value as a declaration takes it.
-fn declaration_after(start: &str, name: &str, var: &Var) -> Bytes {
+fn declaration_after(start: &str, name: &str, var: &Var, charset: Charset) -> Bytes {
     let mut line = format!("{start} {name}").into_bytes();
     match &var.value {
         None => {}
         Some(Value::Scalar(text)) => {
             line.push(b'=');
-            line.extend_from_slice(&double_quoted(text));
+            line.extend_from_slice(&double_quoted(text, charset));
         }
         Some(Value::Indexed(elements)) => {
             line.extend_from_slice(b"=(");
@@ -2470,7 +2473,7 @@ fn declaration_after(start: &str, name: &str, var: &Var) -> Bytes {
                     line.push(b' ');
                 }
                 line.extend_from_slice(format!("[{key}]=").as_bytes());
-                line.extend_from_slice(&double_quoted(value));
+                line.extend_from_slice(&double_quoted(value, charset));
             }
             line.push(b')');
         }
@@ -2479,9 +2482,9 @@ fn declaration_after(start: &str, name: &str, var: &Var) -> Bytes {
             line.extend_from_slice(b"=(");
             for (key, value) in elements {
                 line.push(b'[');
-                line.extend_from_slice(&quoted_key(key));
+                line.extend_from_slice(&quoted_key(key, charset));
                 line.extend_from_slice(b"]=");
-                line.extend_from_slice(&double_quoted(value));
+                line.extend_from_slice(&double_quoted(value, charset));
                 line.push(b' ');
             }
             line.push(b')');
@@ -2633,6 +2636,7 @@ pub(crate) fn declare(
     }
     // As in bash, `-p` does nothing for `export` and `readonly` if there are names.
     if operands.is_empty() || set.print && !matches!(command, b"export" | b"readonly") {
+        let charset = shell.vars.charset();
         let mut lines: Vec<Bytes> = Vec::new();
         let mut status = 0;
         if operands.is_empty() {
@@ -2645,18 +2649,18 @@ pub(crate) fn declare(
                 .filter(|(name, var)| wanted(var) && (!only_local || shell.vars.is_local(name)));
             let plain = posix_listing(shell, command);
             lines.extend(shown.map(|(name, var)| match plain {
-                Some(command) => posix_declaration(command, name, var),
-                None => declaration(name, var),
+                Some(command) => posix_declaration(command, name, var, charset),
+                None => declaration(name, var, charset),
             }));
             lines.sort_unstable();
         } else {
             for operand in &operands {
                 if let Some(var) = shell.vars.get(&operand.name) {
-                    lines.push(declaration(&operand.name, var));
+                    lines.push(declaration(&operand.name, var, charset));
                 } else if let Some(computed) = shell.computed(&operand.name) {
                     shell.settle_computed(&operand.name, computed);
                     let var = shell.vars.get(&operand.name);
-                    lines.extend(var.map(|var| declaration(&operand.name, var)));
+                    lines.extend(var.map(|var| declaration(&operand.name, var, charset)));
                     shell.vars.remove(&operand.name);
                 } else {
                     shell.report(format_args!(

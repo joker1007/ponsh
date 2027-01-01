@@ -6,7 +6,7 @@ use std::rc::Rc;
 use ponsh_expand::arith::{ArithError, Expr};
 use ponsh_expand::brace::{self, Unit};
 use ponsh_expand::split::Ifs;
-use ponsh_pattern::{GlobOptions, MatchOptions, Pattern};
+use ponsh_pattern::{Charset, GlobOptions, MatchOptions, Pattern};
 use ponsh_syntax::ast::{
     CaseChange, HereDoc, Param, ParamOp, ReplaceScope, Subscript, TestKind, TrimSide, Word,
     WordPart, WordPartKind,
@@ -17,7 +17,7 @@ use crate::escape::{self, Dialect};
 use crate::fields::{Field, Fields};
 use crate::interactive::Marks;
 use crate::shell::{Chunk, Commands, Exec, Flow, Shell};
-use crate::util::{Bytes, c_string, char_len, chars, int_bytes, is_name, lossy};
+use crate::util::{Bytes, c_string, char_count, char_len, chars, int_bytes, is_name, lossy};
 use crate::vars::{Value, Var};
 
 /// How many parsed arithmetic expressions are kept before the cache starts over.
@@ -97,11 +97,25 @@ fn toggled(character: char) -> char {
     }
 }
 
-fn change_case(text: &[u8], change: CaseChange, all: bool, pattern: Option<&Pattern>) -> Bytes {
+/// Which characters of a text change their case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaseScope {
+    First,
+    All,
+}
+
+/// Gives the characters of `text` in `scope` that match `pattern` another case.
+pub(crate) fn change_case(
+    text: &[u8],
+    change: CaseChange,
+    scope: CaseScope,
+    pattern: Option<&Pattern>,
+    charset: Charset,
+) -> Bytes {
     let mut out = Bytes::with_capacity(text.len());
-    for (index, character) in chars(text).enumerate() {
-        let selected =
-            (all || index == 0) && pattern.is_none_or(|pattern| pattern.matches(character));
+    for (index, character) in chars(text, charset).enumerate() {
+        let selected = (scope == CaseScope::All || index == 0)
+            && pattern.is_none_or(|pattern| pattern.matches(character));
         match std::str::from_utf8(character) {
             Ok(character) if selected => {
                 let changed = match change {
@@ -158,7 +172,13 @@ fn put_replacement(out: &mut Bytes, pieces: &[Bytes], matched: &[u8]) {
     }
 }
 
-fn replace(text: &[u8], pattern: &Pattern, replacement: &[Bytes], scope: ReplaceScope) -> Bytes {
+fn replace(
+    text: &[u8],
+    pattern: &Pattern,
+    replacement: &[Bytes],
+    scope: ReplaceScope,
+    charset: Charset,
+) -> Bytes {
     let mut out = Bytes::with_capacity(text.len());
     match scope {
         ReplaceScope::Prefix => match pattern.longest_prefix(text) {
@@ -189,7 +209,7 @@ fn replace(text: &[u8], pattern: &Pattern, replacement: &[Bytes], scope: Replace
                         done = start;
                         break;
                     }
-                    let next = start + char_len(&text[start..]);
+                    let next = start + char_len(&text[start..], charset);
                     out.extend_from_slice(&text[start..next]);
                     done = next;
                     continue;
@@ -295,6 +315,7 @@ impl Shell {
     pub(crate) fn match_options(&self) -> MatchOptions {
         let mut options = MatchOptions::default();
         options.extended = self.shopts.extglob;
+        options.charset = self.vars.charset();
         options
     }
 
@@ -510,7 +531,8 @@ impl Shell {
             WordPartKind::Escaped => out.quoted(&text[1..]),
             WordPartKind::SingleQuoted => out.quoted(&text[1..text.len() - 1]),
             WordPartKind::AnsiC => {
-                let (value, _) = escape::unescape(&text[2..text.len() - 1], Dialect::AnsiC);
+                let (value, _) =
+                    escape::unescape(&text[2..text.len() - 1], Dialect::AnsiC, cx.chunk.charset);
                 // A value cannot hold a NUL: it ends there, as in bash.
                 let end = value.iter().position(|&byte| byte == 0);
                 out.quoted(&value[..end.unwrap_or(value.len())]);
@@ -1042,9 +1064,12 @@ impl Shell {
     ) -> Exec<Option<Val>> {
         let count =
             |length: usize| Val::Scalar(Some(int_bytes(i64::try_from(length).unwrap_or(i64::MAX))));
+        let charset = self.vars.charset();
         Ok(Some(match op {
             ParamOp::Length => match value {
-                Val::Scalar(text) => count(chars(text.as_deref().unwrap_or_default()).count()),
+                Val::Scalar(text) => {
+                    count(char_count(text.as_deref().unwrap_or_default(), charset))
+                }
                 Val::List { items, .. } => count(items.len()),
             },
             ParamOp::Test { kind, colon, word } => {
@@ -1147,7 +1172,7 @@ impl Shell {
                         } else {
                             *scope
                         };
-                        replace(text, &pattern, &replacement, scope)
+                        replace(text, &pattern, &replacement, scope, charset)
                     })
                 }
             }
@@ -1160,7 +1185,7 @@ impl Shell {
                 match value {
                     Val::Scalar(text) => {
                         let text = text.unwrap_or_default();
-                        let characters: Vec<&[u8]> = chars(&text).collect();
+                        let characters: Vec<&[u8]> = chars(&text, charset).collect();
                         let count = i64::try_from(characters.len()).unwrap_or(i64::MAX);
                         let start = if offset < 0 { count + offset } else { offset };
                         let end = match length {
@@ -1221,19 +1246,28 @@ impl Shell {
                     }
                     None => None,
                 };
-                value.map(|text| change_case(text, *change, *all, pattern.as_ref()))
+                let scope = if *all {
+                    CaseScope::All
+                } else {
+                    CaseScope::First
+                };
+                value.map(|text| change_case(text, *change, scope, pattern.as_ref(), charset))
             }
             ParamOp::Transform(operator) => {
                 let operator = cx.chunk.word(*operator);
+                let change = |value: Val, change: CaseChange, scope: CaseScope| {
+                    value.map(|text| change_case(text, change, scope, None, charset))
+                };
+                let quote = |text: &[u8]| escape::quote_value(text, charset);
                 match operator {
                     "Q" => match value {
                         Val::Scalar(None) => Val::Scalar(None),
-                        value => value.map(escape::quote_single),
+                        value => value.map(quote),
                     },
-                    "U" => value.map(|text| change_case(text, CaseChange::Upper, true, None)),
-                    "u" => value.map(|text| change_case(text, CaseChange::Upper, false, None)),
-                    "L" => value.map(|text| change_case(text, CaseChange::Lower, true, None)),
-                    "E" => value.map(|text| escape::unescape(text, Dialect::AnsiC).0),
+                    "U" => change(value, CaseChange::Upper, CaseScope::All),
+                    "u" => change(value, CaseChange::Upper, CaseScope::First),
+                    "L" => change(value, CaseChange::Lower, CaseScope::All),
+                    "E" => value.map(|text| escape::unescape(text, Dialect::AnsiC, charset).0),
                     "P" => value.map(|text| {
                         self.expand_prompt(&lossy(text), Marks::Dropped)
                             .into_bytes()
@@ -1247,12 +1281,13 @@ impl Shell {
                             } else {
                                 format!("declare -{} {name}=", lossy(&flags)).into_bytes()
                             };
-                            statement.extend_from_slice(&escape::quote_single(&text));
+                            statement.extend_from_slice(&quote(&text));
                             Val::Scalar(Some(statement))
                         }
                         Val::List { .. } if self.array(name).is_some() => {
                             let var = self.array(name);
-                            let declared = var.map(|var| crate::builtins::declaration(name, var));
+                            let declared =
+                                var.map(|var| crate::builtins::declaration(name, var, charset));
                             let declared = declared.unwrap_or_default();
                             Val::Scalar(Some(declared.trim_ascii_end().to_vec()))
                         }
@@ -1274,9 +1309,13 @@ impl Shell {
                                 _ => Vec::new(),
                             };
                             for (key, element) in pairs {
-                                items.push(key);
                                 items.push(if quoted {
-                                    crate::builtins::double_quoted(&element)
+                                    crate::builtins::quoted_key(&key, charset)
+                                } else {
+                                    key
+                                });
+                                items.push(if quoted {
+                                    crate::builtins::double_quoted(&element, charset)
                                 } else {
                                     element
                                 });
@@ -1288,7 +1327,7 @@ impl Shell {
                             }
                         }
                         (Val::Scalar(None), _) => Val::Scalar(None),
-                        (value, _) => value.map(escape::quote_single),
+                        (value, _) => value.map(quote),
                     },
                     _ => value,
                 }

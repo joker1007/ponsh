@@ -2,6 +2,18 @@
 
 use crate::matcher::{self, Extent};
 
+/// What counts as a character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Charset {
+    /// The characters of UTF-8. A byte that is not part of a valid one is a character of its
+    /// own.
+    #[default]
+    Utf8,
+    /// Every byte is a character, and those above ASCII are in no named class and have no
+    /// other case, as in the C locale.
+    Bytes,
+}
+
 /// Settings that change what a pattern means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -10,13 +22,15 @@ pub struct MatchOptions {
     pub extended: bool,
     /// Whether letters match regardless of case.
     pub ignore_case: bool,
+    /// What one `?` or one `[...]` matches.
+    pub charset: Charset,
 }
 
 /// A compiled pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pattern {
     pub(crate) nodes: Vec<Node>,
-    pub(crate) ignore_case: bool,
+    pub(crate) options: MatchOptions,
     /// Set for the common patterns whose prefix and suffix matches are a search for text.
     affix: Option<Affix>,
     /// Whether the prefixes that match are found in one reading of the text: the pattern
@@ -36,15 +50,18 @@ enum Affix {
 }
 
 impl Affix {
-    fn of(nodes: &[Node]) -> Option<Self> {
+    fn of(nodes: &[Node], charset: Charset) -> Option<Self> {
         let literal = |nodes: &[Node]| {
             let mut text = Vec::new();
             for node in nodes {
-                // A byte that is no character is not searched for as text: it would be
-                // found inside a character.
-                let Node::Literal(character @ ..0x11_0000) = node else {
+                let Node::Literal(character) = node else {
                     return None;
                 };
+                // A byte that is no character is not searched for as text: it would be
+                // found inside a character.
+                if charset == Charset::Utf8 && *character >= LONE_BYTES {
+                    return None;
+                }
                 push_char(*character, &mut text);
             }
             Some(text)
@@ -132,14 +149,19 @@ pub(crate) enum NamedClass {
     Xdigit,
 }
 
+/// Where the numbers start of the bytes that are characters of their own: above every Unicode
+/// scalar value.
+const LONE_BYTES: u32 = 0x11_0000;
+
 /// Reads the character at the start of `bytes`, which must not be empty.
 ///
-/// Returns the character and its length. A byte that does not start a valid UTF-8 sequence
-/// is a character of its own, numbered above every Unicode scalar value.
-pub(crate) fn decode(bytes: &[u8]) -> (u32, usize) {
+/// Returns the character and its length. A byte above ASCII that does not start a valid UTF-8
+/// sequence is a character of its own, and so is every one if the characters are bytes.
+pub(crate) fn decode(bytes: &[u8], charset: Charset) -> (u32, usize) {
     let first = bytes[0];
     let length = match first {
         0x00..=0x7f => return (u32::from(first), 1),
+        _ if charset == Charset::Bytes => 0,
         0xc2..=0xdf => 2,
         0xe0..=0xef => 3,
         0xf0..=0xf4 => 4,
@@ -151,7 +173,7 @@ pub(crate) fn decode(bytes: &[u8]) -> (u32, usize) {
         .and_then(|text| text.chars().next());
     match valid {
         Some(character) if length > 0 => (u32::from(character), length),
-        _ => (0x11_0000 + u32::from(first), 1),
+        _ => (LONE_BYTES + u32::from(first), 1),
     }
 }
 
@@ -208,19 +230,19 @@ impl Pattern {
         let mut parser = Parser {
             bytes: pattern,
             pos: 0,
-            extended: options.extended,
+            options,
         };
         let nodes = parser.sequence(Stop::End).unwrap_or_default();
         let affix = if options.ignore_case {
             None
         } else {
-            Affix::of(&nodes)
+            Affix::of(&nodes, options.charset)
         };
         let in_one_reading = nodes.len() <= matcher::MOST_PLACES
             && !nodes.iter().any(|node| matches!(node, Node::Group(..)));
         Pattern {
             nodes,
-            ignore_case: options.ignore_case,
+            options,
             affix,
             in_one_reading,
         }
@@ -229,7 +251,7 @@ impl Pattern {
     /// Returns whether the whole of `text` matches.
     #[must_use]
     pub fn matches(&self, text: &[u8]) -> bool {
-        matcher::matches(&self.nodes, text, self.ignore_case)
+        matcher::matches(&self.nodes, text, self.options)
     }
 
     /// Returns the text the pattern is, if no part of it is special.
@@ -256,9 +278,9 @@ impl Pattern {
             None => {}
         }
         if self.in_one_reading {
-            return matcher::prefix(&self.nodes, text, self.ignore_case, Extent::Shortest);
+            return matcher::prefix(&self.nodes, text, self.options, Extent::Shortest);
         }
-        boundaries(text).find(|&end| self.matches(&text[..end]))
+        boundaries(text, self.options.charset).find(|&end| self.matches(&text[..end]))
     }
 
     /// The length of the longest prefix of `text` that matches.
@@ -271,9 +293,9 @@ impl Pattern {
             None => {}
         }
         if self.in_one_reading {
-            return matcher::prefix(&self.nodes, text, self.ignore_case, Extent::Longest);
+            return matcher::prefix(&self.nodes, text, self.options, Extent::Longest);
         }
-        let ends: Vec<usize> = boundaries(text).collect();
+        let ends: Vec<usize> = boundaries(text, self.options.charset).collect();
         ends.into_iter()
             .rev()
             .find(|&end| self.matches(&text[..end]))
@@ -289,7 +311,7 @@ impl Pattern {
             Some(Affix::Starts(start)) => return last_at(text, start),
             None => {}
         }
-        let starts: Vec<usize> = boundaries(text).collect();
+        let starts: Vec<usize> = boundaries(text, self.options.charset).collect();
         starts
             .into_iter()
             .rev()
@@ -307,7 +329,7 @@ impl Pattern {
             }
             None => {}
         }
-        boundaries(text).find(|&start| self.matches(&text[start..]))
+        boundaries(text, self.options.charset).find(|&start| self.matches(&text[start..]))
     }
 
     /// The first part of `text` that matches, as a byte range: the leftmost, and of those
@@ -326,7 +348,7 @@ impl Pattern {
         }
         // A pattern that starts with a character of its own can only match where that is.
         let first = match self.nodes.first() {
-            Some(&Node::Literal(first)) if !self.ignore_case => {
+            Some(&Node::Literal(first)) if !self.options.ignore_case => {
                 u8::try_from(first).ok().filter(u8::is_ascii)
             }
             _ => None,
@@ -354,27 +376,22 @@ impl Pattern {
             // follows the `*`. A later start has less to follow it, and the `*` could have
             // taken what lies between.
             if let Some(head) = head
-                && matcher::prefix(
-                    &self.nodes[..head],
-                    rest,
-                    self.ignore_case,
-                    Extent::Shortest,
-                )
-                .is_some()
+                && matcher::prefix(&self.nodes[..head], rest, self.options, Extent::Shortest)
+                    .is_some()
             {
                 return None;
             }
-            start += decode(rest).1;
+            start += decode(rest, self.options.charset).1;
         }
     }
 }
 
 /// The offsets in `text` where a character starts, and its length.
-pub(crate) fn boundaries(text: &[u8]) -> impl Iterator<Item = usize> + '_ {
+pub(crate) fn boundaries(text: &[u8], charset: Charset) -> impl Iterator<Item = usize> + '_ {
     let mut next = Some(0);
     std::iter::from_fn(move || {
         let offset = next?;
-        next = (offset < text.len()).then(|| offset + decode(&text[offset..]).1);
+        next = (offset < text.len()).then(|| offset + decode(&text[offset..], charset).1);
         Some(offset)
     })
 }
@@ -384,7 +401,7 @@ fn push_char(character: u32, text: &mut Vec<u8>) {
         Some(character) => {
             text.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
         }
-        // A byte that was not valid UTF-8: see `decode`.
+        // A byte that is a character of its own: see `decode`.
         None => text.push(character.to_le_bytes()[0]),
     }
 }
@@ -400,7 +417,7 @@ enum Stop {
 struct Parser<'p> {
     bytes: &'p [u8],
     pos: usize,
-    extended: bool,
+    options: MatchOptions,
 }
 
 impl Parser<'_> {
@@ -409,7 +426,7 @@ impl Parser<'_> {
     }
 
     fn literal(&mut self) -> Node {
-        let (character, length) = decode(&self.bytes[self.pos..]);
+        let (character, length) = decode(&self.bytes[self.pos..], self.options.charset);
         self.pos += length;
         Node::Literal(character)
     }
@@ -430,7 +447,7 @@ impl Parser<'_> {
                 _ => None,
             };
             if let Some(kind) = group
-                && self.extended
+                && self.options.extended
                 && self.peek(1) == Some(b'(')
                 && let Some(alternatives) = self.group()
             {

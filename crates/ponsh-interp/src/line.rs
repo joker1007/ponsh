@@ -7,10 +7,11 @@ use std::ops::ControlFlow;
 use ponsh_line::buffer::Buffer;
 use ponsh_line::keymap::Keymap;
 use ponsh_line::{Custom, Request};
+use ponsh_pattern::Charset;
 
 use crate::exec::Extent;
 use crate::shell::{Exec, Flow, Shell};
-use crate::util::{Bytes, lossy};
+use crate::util::{Bytes, char_count, lossy};
 
 /// A moment at which the shell calls functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -165,10 +166,15 @@ impl Default for Line {
 }
 
 /// The byte offset of the character with the index `count` in `text`.
-fn offset_of(text: &str, count: usize) -> usize {
-    text.char_indices()
-        .nth(count)
-        .map_or(text.len(), |(offset, _)| offset)
+fn offset_of(text: &str, count: usize, charset: Charset) -> usize {
+    match charset {
+        Charset::Utf8 => text
+            .char_indices()
+            .nth(count)
+            .map_or(text.len(), |(offset, _)| offset),
+        // The cursor of the editor is never inside a character.
+        Charset::Bytes => text.floor_char_boundary(count),
+    }
 }
 
 const LINE_VARIABLES: [&str; 4] = ["BUFFER", "LBUFFER", "RBUFFER", "CURSOR"];
@@ -337,7 +343,9 @@ impl Shell {
             text.as_bytes().to_vec(),
             before.as_bytes().to_vec(),
             after.as_bytes().to_vec(),
-            before.chars().count().to_string().into_bytes(),
+            char_count(before.as_bytes(), self.vars.charset())
+                .to_string()
+                .into_bytes(),
         ];
         for (name, value) in LINE_VARIABLES.iter().zip(&seen) {
             self.set(name, value.clone());
@@ -349,6 +357,7 @@ impl Shell {
 
     /// Takes what was assigned to the variables of the line into the line being edited.
     pub(crate) fn absorb_line(&mut self) {
+        let charset = self.vars.charset();
         let now = LINE_VARIABLES.map(|name| self.lookup(name).map(std::borrow::Cow::into_owned));
         let Some(session) = &mut self.line.session else {
             return;
@@ -369,7 +378,7 @@ impl Shell {
                 .set_with_cursor(&format!("{before}{after}"), before.len());
         }
         if let Some(cursor) = cursor {
-            let offset = offset_of(session.buffer.text(), cursor);
+            let offset = offset_of(session.buffer.text(), cursor, charset);
             session.buffer.set_cursor(offset);
         }
     }

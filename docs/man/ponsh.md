@@ -137,6 +137,11 @@ change what the interactive shell does. They need not be exported.
   file.
 - `HISTSIZE`: How many commands are remembered. The default is 100000, and a negative
   number means all.
+- `LC_ALL`, `LC_CTYPE`, `LANG`: The locale, of which the first that is not empty counts.
+  In the locales `C` and `POSIX` each byte of a value is a character to the script: for
+  the length and the parts of a value, patterns, the case of letters and `read -n`. In any
+  other, and if none is set, the characters are those of UTF-8. The line editor always
+  takes them as UTF-8.
 - `LS_COLORS`: The colors of files in the completion menu.
 - `PONSH_COLORS`: The colors of the line editor. See [ponshline(1)](ponshline.md).
 - `PONSH_COMPLETE_WAIT`: How many milliseconds completion waits for carapace. The

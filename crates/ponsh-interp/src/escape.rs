@@ -1,5 +1,7 @@
 //! Backslash escapes and quoting for output.
 
+use ponsh_pattern::Charset;
+
 use crate::util::Bytes;
 
 /// Which dialect of backslash escapes to read.
@@ -13,7 +15,18 @@ pub(crate) enum Dialect {
     Format,
 }
 
-fn push_char(out: &mut Bytes, code: u32) {
+/// Appends the character with the number `code`. Where characters are bytes, one that is not
+/// ASCII stays an escape, as in bash.
+fn push_char(out: &mut Bytes, code: u32, charset: Charset) {
+    if charset == Charset::Bytes && code > 0x7f {
+        let escape = if code <= 0xffff {
+            format!("\\u{code:04X}")
+        } else {
+            format!("\\U{code:08X}")
+        };
+        out.extend_from_slice(escape.as_bytes());
+        return;
+    }
     match char::from_u32(code) {
         Some(character) => out.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes()),
         None => out.push(b'?'),
@@ -39,7 +52,7 @@ fn digits(text: &[u8], radix: u32, max: usize) -> (u32, usize) {
 
 /// Replaces the backslash escapes in `text`. Returns the result and whether `\c` cut it
 /// short.
-pub(crate) fn unescape(text: &[u8], dialect: Dialect) -> (Bytes, bool) {
+pub(crate) fn unescape(text: &[u8], dialect: Dialect, charset: Charset) -> (Bytes, bool) {
     let mut out = Bytes::with_capacity(text.len());
     let mut index = 0;
     while index < text.len() {
@@ -93,7 +106,7 @@ pub(crate) fn unescape(text: &[u8], dialect: Dialect) -> (Bytes, bool) {
                 if used == 0 {
                     out.extend_from_slice(&[b'\\', escape]);
                 } else {
-                    push_char(&mut out, value);
+                    push_char(&mut out, value, charset);
                     index += used;
                 }
             }
@@ -145,30 +158,21 @@ fn is_hidden(character: char) -> bool {
     character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
 }
 
+/// Quotes `text`, a value, as [`quote_single`] does, and where characters are bytes as `$'...'`
+/// if it is not ASCII.
+pub(crate) fn quote_value(text: &[u8], charset: Charset) -> Bytes {
+    if charset == Charset::Bytes && !text.is_ascii() {
+        quote_bytes(text, charset)
+    } else {
+        quote_single(text)
+    }
+}
+
 /// Quotes `text` the way `set -x` does: only if the shell would read it as something else, or
 /// if it has characters that cannot be shown.
-pub(crate) fn quote_traced(text: &[u8]) -> Bytes {
-    if std::str::from_utf8(text).map_or(true, |text| text.contains(is_hidden)) {
-        let mut out = Bytes::new();
-        let octal = |out: &mut Bytes, bytes: &[u8]| {
-            for byte in bytes {
-                out.extend_from_slice(format!("\\{byte:03o}").as_bytes());
-            }
-        };
-        for chunk in text.utf8_chunks() {
-            for piece in chunk.valid().split_inclusive(is_hidden) {
-                let last = piece.chars().next_back().filter(|last| !last.is_ascii());
-                let hidden = last
-                    .filter(|&last| is_hidden(last))
-                    .map_or(0, char::len_utf8);
-                let (shown, hidden) = piece.as_bytes().split_at(piece.len() - hidden);
-                let quoted = quote_ansi_c(shown);
-                out.extend_from_slice(&quoted[2..quoted.len() - 1]);
-                octal(&mut out, hidden);
-            }
-            octal(&mut out, chunk.invalid());
-        }
-        return [b"$'", out.as_slice(), b"'"].concat();
+pub(crate) fn quote_traced(text: &[u8], charset: Charset) -> Bytes {
+    if has_unprintable(text, charset) {
+        return quote_bytes(text, charset);
     }
     let mut previous = None;
     let plain = text.iter().all(|&byte| {
@@ -188,22 +192,51 @@ pub(crate) fn quote_traced(text: &[u8]) -> Bytes {
     }
 }
 
-/// Whether `text` has a control character or a byte that is not part of a character.
-pub(crate) fn has_unprintable(text: &[u8]) -> bool {
-    text.iter().any(u8::is_ascii_control) || std::str::from_utf8(text).is_err()
+/// Whether `text` has a control character or a byte that is not part of a character, or, where
+/// characters are bytes, one that is not ASCII.
+pub(crate) fn has_unprintable(text: &[u8], charset: Charset) -> bool {
+    match charset {
+        Charset::Utf8 => std::str::from_utf8(text).map_or(true, |text| text.contains(is_hidden)),
+        Charset::Bytes => !text.iter().all(|byte| matches!(byte, 0x20..=0x7e)),
+    }
 }
 
-/// Quotes `text` as `$'...'`, also the bytes in it that are not part of a character.
-pub(crate) fn quote_bytes(text: &[u8]) -> Bytes {
+/// Quotes `text` as `$'...'`, also what is in it that cannot be shown.
+pub(crate) fn quote_bytes(text: &[u8], charset: Charset) -> Bytes {
     let mut out = b"$'".to_vec();
-    for chunk in text.utf8_chunks() {
-        push_ansi_c(&mut out, chunk.valid().as_bytes());
-        for byte in chunk.invalid() {
-            out.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+    match charset {
+        Charset::Utf8 => {
+            for chunk in text.utf8_chunks() {
+                for character in chunk.valid().chars() {
+                    let mut buffer = [0; 4];
+                    let encoded = character.encode_utf8(&mut buffer).as_bytes();
+                    if !character.is_ascii() && is_hidden(character) {
+                        push_octal(&mut out, encoded);
+                    } else {
+                        push_ansi_c(&mut out, encoded);
+                    }
+                }
+                push_octal(&mut out, chunk.invalid());
+            }
+        }
+        Charset::Bytes => {
+            for part in text.chunk_by(|left, right| left.is_ascii() == right.is_ascii()) {
+                if part.is_ascii() {
+                    push_ansi_c(&mut out, part);
+                } else {
+                    push_octal(&mut out, part);
+                }
+            }
         }
     }
     out.push(b'\'');
     out
+}
+
+fn push_octal(out: &mut Bytes, bytes: &[u8]) {
+    for byte in bytes {
+        out.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+    }
 }
 
 fn quote_ansi_c(text: &[u8]) -> Bytes {
@@ -227,7 +260,7 @@ fn push_ansi_c(out: &mut Bytes, text: &[u8]) {
             0x1b => out.extend_from_slice(b"\\E"),
             b'\'' | b'\\' => out.extend_from_slice(&[b'\\', byte]),
             byte if byte < 0x20 || byte == 0x7f => {
-                out.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+                push_octal(out, &[byte]);
             }
             byte => out.push(byte),
         }
@@ -236,9 +269,13 @@ fn push_ansi_c(out: &mut Bytes, text: &[u8]) {
 
 /// Quotes `text` the way `printf %q` does: a backslash before each special character. It reads
 /// back as the same text also after `name=`, within a path list, and as an item of `{a,b}`.
-pub(crate) fn quote_backslash(text: &[u8]) -> Bytes {
+/// Where characters are bytes, text that is not ASCII is written as `$'...'`.
+pub(crate) fn quote_backslash(text: &[u8], charset: Charset) -> Bytes {
     if text.is_empty() {
         return b"''".to_vec();
+    }
+    if charset == Charset::Bytes && !text.is_ascii() {
+        return quote_bytes(text, charset);
     }
     if text.iter().any(|&byte| byte < 0x20 || byte == 0x7f) {
         return quote_ansi_c(text);

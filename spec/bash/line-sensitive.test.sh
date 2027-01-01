@@ -525,3 +525,23 @@ echo d
 d
 set +v
 ## END
+
+#### $'...' is read with the locale there is when its line is read
+LC_ALL=C.UTF-8
+x=é
+LC_ALL=C; [[ $'\u00e9' == "$x" ]]; echo "$?"
+[[ $'\u00e9' == "$x" ]]; echo "$?"
+f() { [[ $'\u00e9' == "$x" ]]; echo "$?"; }
+LC_ALL=C.UTF-8
+f
+g() { [[ $'\u00e9' == "$x" ]]; echo "$?"; }
+LC_ALL=C
+g
+eval "[[ $'\\u00e9' == é ]]"; echo "$?"
+## STDOUT:
+0
+1
+1
+0
+1
+## END

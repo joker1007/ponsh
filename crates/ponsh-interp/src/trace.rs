@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use ponsh_pattern::Charset;
 use ponsh_syntax::ast::{Arg, AssignValue, Assignment, Command, CommandKind, SimpleCommand};
 
 use crate::builtins;
@@ -9,7 +10,7 @@ use crate::escape;
 use crate::exec::{Assign, Rhs};
 use crate::interactive::Marks;
 use crate::shell::{Chunk, Shell};
-use crate::util::{Bytes, is_name};
+use crate::util::{Bytes, char_len, is_name};
 
 impl Shell {
     /// Runs `run`, which runs commands within another one, as a command substitution and
@@ -47,9 +48,9 @@ impl Shell {
         } else {
             raw
         };
-        let first = match prefix.utf8_chunks().next() {
-            Some(chunk) => chunk.valid().chars().next().map_or(1, char::len_utf8),
-            None => 0,
+        let first = match prefix.as_slice() {
+            [] => 0,
+            prefix => char_len(prefix, self.vars.charset()),
         };
         let mut line = prefix[..first].repeat(self.trace_depth as usize);
         line.extend_from_slice(&prefix);
@@ -57,9 +58,10 @@ impl Shell {
     }
 
     fn trace_words(&mut self, words: &[Bytes]) {
+        let charset = self.vars.charset();
         let words: Vec<Bytes> = words
             .iter()
-            .map(|word| escape::quote_traced(word))
+            .map(|word| escape::quote_traced(word, charset))
             .collect();
         self.trace(&words.join(&b' '));
     }
@@ -114,7 +116,7 @@ impl Shell {
             let (target, value) = word.split_at(equals + 1);
             let name = &target[..equals];
             if is_name(name.strip_suffix(b"+").unwrap_or(name)) {
-                self.trace(&[target, &traced_value(value)].concat());
+                self.trace(&[target, &traced_value(value, self.vars.charset())].concat());
             }
         }
     }
@@ -142,7 +144,7 @@ impl Shell {
                 self.trace(&[target, b"(", &elements.join(&b' '), b")"].concat());
             }
             (AssignValue::Scalar(_), Some(Rhs::Scalar(value))) => {
-                self.trace(&[target, &traced_value(value)].concat());
+                self.trace(&[target, &traced_value(value, self.vars.charset())].concat());
             }
             (AssignValue::Scalar(_), _) => {}
         }
@@ -153,7 +155,7 @@ impl Shell {
     #[cold]
     pub(crate) fn trace_temporary(&mut self, chunk: &Chunk, assignment: &Assignment, name: &str) {
         let value = self.vars.get(name).and_then(|var| var.scalar());
-        let value = traced_value(value.unwrap_or_default());
+        let value = traced_value(value.unwrap_or_default(), self.vars.charset());
         let written = chunk.word(assignment.name).as_bytes();
         self.trace(&[written, b"=", &value].concat());
     }
@@ -213,10 +215,10 @@ fn array_text(assign: &Assign, items: &[(Option<Bytes>, Bytes)]) -> Bytes {
 }
 
 /// `value` as the value of an assignment, where an empty one needs no quotes.
-fn traced_value(value: &[u8]) -> Bytes {
+fn traced_value(value: &[u8], charset: Charset) -> Bytes {
     if value.is_empty() {
         Bytes::new()
     } else {
-        escape::quote_traced(value)
+        escape::quote_traced(value, charset)
     }
 }

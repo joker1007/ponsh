@@ -1,6 +1,9 @@
 //! Variables and their scopes.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+
+use ponsh_pattern::Charset;
 
 use crate::util::{Bytes, FastMap};
 
@@ -146,23 +149,53 @@ pub(crate) struct Vars {
     watched_changes: u64,
     /// Bumped whenever the environment of a program started now may have changed.
     export_changes: u64,
+    /// What the variables of the locale say the characters are, unless one of them may have
+    /// changed since that was looked up.
+    charset: Cell<Option<Charset>>,
 }
 
-/// Variables the shell derives cached state from.
-fn is_watched(name: &str) -> bool {
-    matches!(name, "IFS" | "PATH")
-}
+/// The variables that name the locale of characters. The first that is not empty counts.
+const LOCALE_VARIABLES: [&str; 3] = ["LC_ALL", "LC_CTYPE", "LANG"];
 
 impl Vars {
+    /// Notes that the variable `name` may change now, if the shell derives state from it.
+    fn touch(&mut self, name: &str) {
+        match name {
+            "IFS" | "PATH" => self.watched_changes += 1,
+            "LC_ALL" | "LC_CTYPE" | "LANG" => self.charset.set(None),
+            _ => {}
+        }
+    }
+
+    /// What the characters of values are in the locale that the variables name.
+    ///
+    /// Only the name is looked at, not whether the system has the locale: the characters are
+    /// bytes in the locales `C` and `POSIX`, and UTF-8 in any other and without one.
+    #[inline]
+    pub(crate) fn charset(&self) -> Charset {
+        self.charset.get().unwrap_or_else(|| self.find_charset())
+    }
+
+    #[cold]
+    fn find_charset(&self) -> Charset {
+        let mut values = LOCALE_VARIABLES
+            .iter()
+            .filter_map(|name| self.get(name)?.scalar());
+        let charset = match values.find(|value| !value.is_empty()) {
+            Some(b"C" | b"POSIX") => Charset::Bytes,
+            _ => Charset::Utf8,
+        };
+        self.charset.set(Some(charset));
+        charset
+    }
+
     pub(crate) fn get(&self, name: &str) -> Option<&Var> {
         self.table.get(name)
     }
 
     /// The variable `name`, created empty if it does not exist.
     pub(crate) fn entry(&mut self, name: &str) -> &mut Var {
-        if is_watched(name) {
-            self.watched_changes += 1;
-        }
+        self.touch(name);
         if !self.table.contains_key(name) {
             self.table.insert(name.to_owned(), Var::default());
         }
@@ -198,9 +231,7 @@ impl Vars {
 
     /// Removes `name` and returns whether it existed.
     pub(crate) fn remove(&mut self, name: &str) -> bool {
-        if is_watched(name) {
-            self.watched_changes += 1;
-        }
+        self.touch(name);
         let removed = self.table.remove(name);
         if removed.as_ref().is_some_and(|var| var.exported) {
             self.export_changes += 1;
@@ -296,9 +327,7 @@ impl Vars {
             return;
         };
         for (name, var) in hidden.into_iter().rev() {
-            if is_watched(&name) {
-                self.watched_changes += 1;
-            }
+            self.touch(&name);
             let local = match var {
                 Some(var) => {
                     self.export_changes += u64::from(var.exported);
@@ -368,9 +397,7 @@ impl Vars {
             self.declare_front(name);
             return;
         }
-        if is_watched(name) {
-            self.watched_changes += 1;
-        }
+        self.touch(name);
         let mut local = Var::default();
         if let Some(outer) = &outer {
             self.export_changes += u64::from(outer.exported);
@@ -435,7 +462,7 @@ impl Vars {
         if let Some(var) = std::mem::replace(hidden, shown) {
             self.table.insert(name.to_owned(), var);
         }
-        self.watched_changes += u64::from(is_watched(name));
+        self.touch(name);
         self.export_changes += 1;
         true
     }
@@ -446,7 +473,7 @@ impl Vars {
         if let Some(var) = std::mem::replace(other, shown) {
             self.table.insert(name.to_owned(), var);
         }
-        self.watched_changes += u64::from(is_watched(name));
+        self.touch(name);
         self.export_changes += 1;
     }
 
