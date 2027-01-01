@@ -25,7 +25,7 @@ use ponsh_sys::{Fd, Fork, Strings, Who};
 use crate::builtins;
 use crate::capture::Started;
 use crate::child_trap::ChildEnds;
-use crate::jobs::{Ground, Launch};
+use crate::jobs::{Ground, Launch, Process};
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{
     Chunk, Commands, Exec, Flow, Function, Interrupted, Position, Shell, TrapStatus,
@@ -324,7 +324,13 @@ impl Shell {
                     if let Some(position) = &mut self.position {
                         position.enter(&chunk);
                     }
-                    match self.run_list(&chunk, &script.items) {
+                    let last = extent == Extent::TopLevel && reader.is_at_end();
+                    let ran = if last && self.command_string {
+                        self.run_last_line(&chunk, &script.items)
+                    } else {
+                        self.run_list(&chunk, &script.items)
+                    };
+                    match ran {
                         Ok(()) => {}
                         Err(Flow::Abort | Flow::AbortAll) if extent == Extent::TopLevel => {}
                         // The rest is still searched for errors, but the caller stops.
@@ -360,6 +366,25 @@ impl Shell {
             self.refusals_pass = refusals_passed;
         }
         result.map(|()| any)
+    }
+
+    /// Runs `items`, the last line of the argument of `-c`. As in bash, a program at its very end
+    /// takes the place of a shell with job control that has nothing left to do: in a group of
+    /// its own it would outlive a signal to the group of the shell, as `timeout` sends it.
+    fn run_last_line(&mut self, chunk: &Chunk, items: &[ListItem]) -> Exec {
+        let Some((last, before)) = items.split_last() else {
+            return Ok(());
+        };
+        self.run_list(chunk, before)?;
+        self.replace_next = self.options.monitor
+            && !self.interactive
+            && !self.subshell
+            && !last.background
+            && last.list.rest.is_empty()
+            && is_plain(&last.list.first)
+            && self.traps.values().all(Vec::is_empty)
+            && self.jobs.iter().all(|job| job.alive().is_empty());
+        self.run_list(chunk, std::slice::from_ref(last))
     }
 
     /// Writes the lines of `source` up to `read` to standard error under `set -v`, but for those
@@ -551,7 +576,7 @@ impl Shell {
 
     /// Runs the trap of the condition `name`, if one is set and it is not running, for
     /// `interrupted`.
-    fn run_trap(&mut self, name: &'static str, interrupted: Interrupted) -> Exec {
+    pub(crate) fn run_trap(&mut self, name: &'static str, interrupted: Interrupted) -> Exec {
         if self.running_traps.contains(&name) {
             return Ok(());
         }
@@ -670,6 +695,7 @@ impl Shell {
         // The jobs can still be listed and signalled, though no longer waited for.
         self.finished.clear();
         self.unreaped = 0;
+        self.ahead.clear();
         self.unwatched.clear();
         self.child_ends = ChildEnds::default();
         // Traps are not inherited, except that ignored signals stay ignored, and those for
@@ -922,8 +948,11 @@ impl Shell {
         let mut input: Option<Fd> = None;
         for (index, command) in parts(pipeline).enumerate() {
             if in_shell && index == pipeline.rest.len() {
+                let outer = self.ahead.len();
+                self.ahead.extend(launch.pids.into_iter().map(Process::new));
                 let result = self.run_last_pipe(chunk, command, input);
-                let mut statuses = self.wait_launch(launch, || pipeline_text(chunk, pipeline))?;
+                let ahead = self.ahead.split_off(outer);
+                let mut statuses = self.wait_foreground(ahead);
                 statuses.push(self.status);
                 self.set_pipe_status(statuses);
                 return result;
@@ -935,8 +964,7 @@ impl Shell {
                     if let Some(input) = input {
                         ponsh_sys::close(input);
                     }
-                    launch.abandon();
-                    self.reclaim_terminal();
+                    self.abandon(launch);
                     return Err(flow);
                 }
                 None => None,
@@ -967,8 +995,7 @@ impl Shell {
                         ponsh_sys::close(read);
                         ponsh_sys::close(write);
                     }
-                    launch.abandon();
-                    self.reclaim_terminal();
+                    self.abandon(launch);
                     return Err(flow);
                 }
             };
@@ -2471,6 +2498,10 @@ impl Shell {
     /// Replaces the process with the program at `path`, which gets `environment`. Returns
     /// only on failure, after a message, with the exit status that stands for it.
     pub(crate) fn exec_with(&mut self, path: &[u8], args: &[Bytes], environment: &Strings) -> i32 {
+        let ignored = self.ignored_by_programs();
+        for &signal in ignored {
+            let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Ignore);
+        }
         let path_c = c_string(path);
         let mut error = ponsh_sys::exec(&path_c, &strings(args), environment);
         if error.raw_os_error() == Some(8) {
@@ -2482,6 +2513,10 @@ impl Shell {
                 arguments.push(&[arg]);
             }
             error = ponsh_sys::exec(c"/bin/sh", &arguments, environment);
+        }
+        // The shell may go on, and has to learn how its children end.
+        for &signal in ignored {
+            let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Default);
         }
         let (path_text, reason) = (lossy(path), describe(&error));
         if error.kind() != io::ErrorKind::NotFound {

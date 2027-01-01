@@ -11,7 +11,8 @@ use std::io;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::{
-    Fd, NotStarted, Pid, Setup, SignalMask, Strings, block_signals, check, kill, restore_signals,
+    Fd, Handover, NotStarted, Pid, Setup, SignalMask, Strings, block_signals, check, kill,
+    restore_signals,
 };
 
 /// How long a program may take to start before the shell looks whether it was stopped. Most
@@ -31,8 +32,9 @@ struct Plan<'a> {
     arguments: &'a [*const libc::c_char],
     environment: &'a [*const libc::c_char],
     defaults: &'a [i32],
+    ignored: &'a [i32],
     group: Option<Pid>,
-    terminal: Option<Fd>,
+    terminal: Option<(Fd, Handover)>,
     mask: &'a SignalMask,
     /// Why the program could not be started, or zero.
     error: AtomicI32,
@@ -54,6 +56,7 @@ pub(crate) fn spawn(
         arguments: &arguments,
         environment: &environment,
         defaults: setup.defaults,
+        ignored: setup.ignored,
         group: setup.group,
         terminal: setup.terminal,
         mask: &mask,
@@ -183,13 +186,24 @@ fn become_program(plan: &Plan) -> c_int {
         for &signal in plan.defaults {
             libc::signal(signal, libc::SIG_DFL);
         }
+        for &signal in plan.ignored {
+            libc::signal(signal, libc::SIG_IGN);
+        }
+        let terminal = plan.terminal.filter(|&(terminal, handover)| {
+            handover == Handover::Always || {
+                // Meanwhile the shell may have been stopped, and who started it may have the
+                // terminal.
+                let front = libc::tcgetpgrp(terminal);
+                front == libc::getpgrp() || !crate::group_exists(front)
+            }
+        });
         if let Some(group) = plan.group
             && libc::setpgid(0, group) != 0
         {
             return errno();
         }
         // The signal for doing this from the background is blocked, as all are.
-        if let Some(terminal) = plan.terminal
+        if let Some((terminal, _)) = terminal
             && libc::tcsetpgrp(terminal, libc::getpgrp()) != 0
         {
             return errno();

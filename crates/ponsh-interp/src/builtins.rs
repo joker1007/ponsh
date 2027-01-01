@@ -1372,7 +1372,10 @@ fn trap(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             }
             Some(command) => {
                 if let Some(signal) = signal {
-                    let _ = if command.is_empty() {
+                    let _ = if command.is_empty() && signal == ponsh_sys::SIGCHLD {
+                        // Only programs ignore it: see `ignored_by_programs`.
+                        ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Default)
+                    } else if command.is_empty() {
                         ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Ignore)
                     } else {
                         shell.traps_armed = true;

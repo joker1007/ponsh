@@ -218,10 +218,21 @@ pub fn exec(path: &CStr, args: &Strings, env: &Strings) -> io::Error {
 pub struct Setup<'a> {
     /// The signals that get their usual meaning, where the caller ignores them.
     pub defaults: &'a [i32],
+    /// The signals that are ignored, where the caller does not ignore them.
+    pub ignored: &'a [i32],
     /// The process group to put the program in: zero for a new one of its own.
     pub group: Option<Pid>,
-    /// The terminal that the group of the program becomes the foreground group of.
-    pub terminal: Option<Fd>,
+    /// The terminal that the group of the program becomes the foreground group of, and when.
+    pub terminal: Option<(Fd, Handover)>,
+}
+
+/// When a program that is started gets the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handover {
+    /// Whoever has it.
+    Always,
+    /// If the group of the caller has it, or one that is gone.
+    FromCaller,
 }
 
 /// Why [`spawn`] could not start a program.
@@ -1709,6 +1720,63 @@ pub fn process_group() -> Pid {
     unsafe { libc::getpgrp() }
 }
 
+/// Whether `group` is that of the process that started this one, or that of the leader of the
+/// session, which is most often the shell at the terminal.
+#[must_use]
+pub fn is_group_of_starter(group: Pid) -> bool {
+    // SAFETY: these take integers and only fail for a process that is gone.
+    let (parent, leader) = unsafe { (libc::getppid(), libc::getsid(0)) };
+    // Zero stands for a process that cannot be seen from here, and would be taken for this one.
+    [parent, leader]
+        .into_iter()
+        // SAFETY: as above.
+        .any(|pid| pid != 0 && unsafe { libc::getpgid(pid) } == group)
+}
+
+/// Notes whether this process is stopped and continued for as long as this is there. What is
+/// started meanwhile has the signal to continue blocked.
+#[derive(Debug)]
+pub struct ContinueWatch {
+    before: SignalMask,
+}
+
+impl ContinueWatch {
+    /// Starts to watch.
+    #[must_use]
+    pub fn start() -> Self {
+        // SAFETY: an all-zero sigset_t is a valid value for the calls to overwrite, and the sets
+        // are valid for them. The signal continues a process that blocks it all the same, and
+        // stays pending then, whatever is set for it.
+        unsafe {
+            let mut signal: libc::sigset_t = std::mem::zeroed();
+            let mut before: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut signal);
+            libc::sigaddset(&raw mut signal, libc::SIGCONT);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &raw const signal, &raw mut before);
+            ContinueWatch {
+                before: SignalMask(before),
+            }
+        }
+    }
+
+    /// Whether the process was continued since the start.
+    #[must_use]
+    pub fn was_continued(&self) -> bool {
+        // SAFETY: an all-zero sigset_t is a valid value for sigpending to overwrite.
+        unsafe {
+            let mut pending: libc::sigset_t = std::mem::zeroed();
+            libc::sigpending(&raw mut pending) == 0
+                && libc::sigismember(&raw const pending, libc::SIGCONT) == 1
+        }
+    }
+}
+
+impl Drop for ContinueWatch {
+    fn drop(&mut self) {
+        restore_signals(&self.before);
+    }
+}
+
 /// The process group in the foreground of the terminal `fd`.
 ///
 /// # Errors
@@ -1728,18 +1796,26 @@ pub fn foreground_group(fd: Fd) -> io::Result<Pid> {
 /// Returns the system's error, such as `ENOTTY` or `EPERM`.
 pub fn set_foreground_group(fd: Fd, group: Pid) -> io::Result<()> {
     // SAFETY: tcsetpgrp has no memory-safety preconditions.
-    let set = || check(unsafe { libc::tcsetpgrp(fd, group) }).map(drop);
-    match set() {
-        Err(_) => {
-            // A caller in the background that catches `SIGTTOU` is refused at every try,
-            // or interrupted, unless the signal is blocked.
-            let mask = block_signals();
-            let done = set();
-            restore_signals(&mask);
-            done
-        }
-        Ok(()) => Ok(()),
+    match check(unsafe { libc::tcsetpgrp(fd, group) }) {
+        // A caller in the background that catches `SIGTTOU` is refused at every try, or
+        // interrupted, unless the signal is blocked.
+        Err(_) => seize_foreground(fd, group),
+        Ok(_) => Ok(()),
     }
+}
+
+/// Does what [`set_foreground_group`] does for a caller that may be in the background and would
+/// be stopped by `SIGTTOU`.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ENOTTY` or `EPERM`.
+pub fn seize_foreground(fd: Fd, group: Pid) -> io::Result<()> {
+    let mask = block_signals();
+    // SAFETY: tcsetpgrp has no memory-safety preconditions.
+    let done = check(unsafe { libc::tcsetpgrp(fd, group) }).map(drop);
+    restore_signals(&mask);
+    done
 }
 
 /// Sends `signal` to every process of the group `group`.
@@ -1750,6 +1826,13 @@ pub fn set_foreground_group(fd: Fd, group: Pid) -> io::Result<()> {
 pub fn kill_group(group: Pid, signal: i32) -> io::Result<()> {
     // SAFETY: killpg has no memory-safety preconditions.
     check(unsafe { libc::killpg(group, signal) }).map(|_| ())
+}
+
+/// Whether there is any process in the group `group`.
+#[must_use]
+pub fn group_exists(group: Pid) -> bool {
+    // Signal zero only asks. It is refused if the processes are somebody else's.
+    kill_group(group, 0).map_or_else(|error| error.raw_os_error() != Some(libc::ESRCH), |()| true)
 }
 
 /// Whether [`wait_change`] waits.
@@ -1817,6 +1900,23 @@ pub fn wait_unless_ending(pid: Pid, skipped: Option<i32>) -> io::Result<WaitStat
         Ok(None) => ending_signal_except(skipped).map(|_| Err(io::ErrorKind::Interrupted.into())),
         Ok(Some((_, status))) => Some(Ok(status)),
         Err(error) => Some(Err(error)),
+    })
+}
+
+/// Waits for a change of state of the child `pid`, as [`wait_change`] reports it, or until a signal
+/// has come that is caught by [`catch_ending`] and is not `skipped`. No such signal goes unseen.
+///
+/// # Errors
+///
+/// Returns the system's error, and one of the kind [`io::ErrorKind::Interrupted`] for the
+/// signal.
+pub fn wait_change_unless_ending(
+    pid: Pid,
+    skipped: Option<i32>,
+) -> io::Result<Option<(Pid, WaitStatus)>> {
+    sleep_until(|| match wait_change(Some(pid), Wait::Poll) {
+        Ok(None) => ending_signal_except(skipped).map(|_| Err(io::ErrorKind::Interrupted.into())),
+        found => Some(found),
     })
 }
 

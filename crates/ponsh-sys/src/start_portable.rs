@@ -69,15 +69,15 @@ impl Drop for Attributes {
     }
 }
 
-/// Starts a program as [`crate::spawn`] does, unless it is to get the terminal: that is an error,
-/// after which the caller copies itself.
+/// Starts a program as [`crate::spawn`] does, unless it is to get the terminal or to have a signal
+/// ignored, which the C library cannot do: that is an error, after which the caller copies itself.
 pub(crate) fn spawn(
     path: &CStr,
     args: &Strings,
     env: &Strings,
     setup: &Setup,
 ) -> Result<Pid, NotStarted> {
-    if setup.terminal.is_some() {
+    if setup.terminal.is_some() || !setup.ignored.is_empty() {
         return Err(NotStarted::from(io::Error::from(
             io::ErrorKind::Unsupported,
         )));

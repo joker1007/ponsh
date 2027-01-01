@@ -5,7 +5,8 @@ use std::ffi::CStr;
 use std::io;
 
 use ponsh_sys::{
-    Disposition, Fd, Fork, NotStarted, Pid, Setup, Strings, TerminalModes, Wait, WaitStatus,
+    ContinueWatch, Disposition, Fd, Fork, Handover, NotStarted, Pid, Setup, Strings, TerminalModes,
+    Wait, WaitStatus,
 };
 
 use crate::redirect::FIRST_PRIVATE_FD;
@@ -37,6 +38,13 @@ pub(crate) struct Process {
     pub(crate) pid: Pid,
     /// The last change of state, or `None` while the process runs.
     pub(crate) status: Option<WaitStatus>,
+}
+
+impl Process {
+    /// One that runs.
+    pub(crate) fn new(pid: Pid) -> Self {
+        Process { pid, status: None }
+    }
 }
 
 /// What a job is doing.
@@ -72,10 +80,7 @@ impl Job {
         Job {
             id: 0,
             group,
-            processes: pids
-                .iter()
-                .map(|&pid| Process { pid, status: None })
-                .collect(),
+            processes: pids.iter().copied().map(Process::new).collect(),
             command,
             reported: true,
             modes: None,
@@ -346,28 +351,21 @@ pub(crate) struct Launch {
     /// Whether the processes get a process group of their own.
     grouped: bool,
     ground: Ground,
+    /// The terminal, if the processes are to get it.
+    terminal: Option<Fd>,
     /// The process group, or zero before the first process exists.
     group: Pid,
     pub(crate) pids: Vec<Pid>,
 }
 
 impl Launch {
-    /// Ends the processes of a command that could not be started whole.
-    pub(crate) fn abandon(self) {
-        for &pid in &self.pids {
-            let _ = ponsh_sys::kill(pid, ponsh_sys::SIGTERM);
-        }
-        for pid in self.pids {
-            wait_for(pid);
-        }
-    }
-
     /// The start of a command whose processes stay in the group of the shell, as those of
     /// a command substitution do.
     pub(crate) fn shared() -> Self {
         Launch {
             grouped: false,
             ground: Ground::Fore,
+            terminal: None,
             group: 0,
             pids: Vec::new(),
         }
@@ -406,16 +404,94 @@ impl Launch {
 
 impl Shell {
     /// Prepares to start the processes of one command.
-    pub(crate) fn launch(&self, ground: Ground) -> Launch {
+    pub(crate) fn launch(&mut self, ground: Ground) -> Launch {
+        let mut grouped = self.options.monitor && !self.subshell;
+        // A foreground job in a group of its own needs the terminal handed to it, if there is one.
+        let terminal = if grouped && ground == Ground::Fore {
+            self.terminal_for_job()
+        } else {
+            None
+        };
+        // In a process namespace that has begun within the group of the shell, that has no number,
+        // so nobody could give it the terminal back: the job shares the terminal and the group.
+        if grouped && ground == Ground::Fore && self.terminal.is_some() && self.group == 0 {
+            grouped = false;
+        }
         Launch {
-            // A foreground job in a group of its own needs the terminal handed to it.
-            grouped: self.options.monitor
-                && !self.subshell
-                && (ground == Ground::Back || self.terminal.is_some()),
+            grouped,
             ground,
+            terminal,
             group: 0,
             pids: Vec::new(),
         }
+    }
+
+    /// Ends the processes of a command that could not be started whole, and takes the terminal
+    /// back from them.
+    pub(crate) fn abandon(&self, launch: Launch) {
+        for &pid in &launch.pids {
+            let _ = ponsh_sys::kill(pid, ponsh_sys::SIGTERM);
+        }
+        for pid in launch.pids {
+            wait_for(pid);
+        }
+        if let Some(terminal) = launch.terminal {
+            self.hand_terminal(terminal, self.group, launch.group);
+        }
+    }
+
+    /// The terminal to hand to a job in the foreground. A script has one to hand out only while
+    /// it is in the foreground itself; it looks for its terminal when it first has use for it.
+    pub(crate) fn terminal_for_job(&mut self) -> Option<Fd> {
+        if self.interactive {
+            return self.terminal;
+        }
+        if !std::mem::replace(&mut self.terminal_sought, true) {
+            self.terminal = open_terminal();
+            self.group = ponsh_sys::process_group();
+        }
+        self.terminal.filter(|&terminal| {
+            self.group != 0
+                && ponsh_sys::foreground_group(terminal).is_ok_and(|front| front == self.group)
+        })
+    }
+
+    /// Puts `group`, that of the job `job` or of the shell, in the foreground of `terminal`.
+    ///
+    /// A script does so only if the terminal is at the shell or the job, or at a group that is
+    /// gone. While the script was stopped, the shell that started it may have taken the
+    /// terminal back, and may have let the script go on in the background.
+    pub(crate) fn hand_terminal(&self, terminal: Fd, group: Pid, job: Pid) {
+        if self.interactive {
+            let _ = ponsh_sys::set_foreground_group(terminal, group);
+            return;
+        }
+        let Ok(front) = ponsh_sys::foreground_group(terminal) else {
+            return;
+        };
+        let ours = front == self.group || front == job || !ponsh_sys::group_exists(front);
+        if front != group && ours {
+            // A script does not ignore the signal that stops who does this from behind.
+            let _ = ponsh_sys::seize_foreground(terminal, group);
+        }
+    }
+
+    /// Takes the `terminal` back from the job `job`, which has had it since `lent`, if this is a
+    /// script.
+    fn reclaim_from(&self, terminal: Fd, job: Pid, lent: Option<ContinueWatch>) {
+        // Without a stop in between nobody else has asked for the terminal. Another group that
+        // has it is one that the job has left behind, as a shell with job control does that is
+        // killed.
+        if let Some(lent) = lent
+            && !lent.was_continued()
+            && let Ok(front) = ponsh_sys::foreground_group(terminal)
+            // The stop may have come before the job was waited for.
+            && (front == job || !ponsh_sys::is_group_of_starter(front))
+        {
+            let _ = ponsh_sys::seize_foreground(terminal, self.group);
+            return;
+        }
+        self.hand_terminal(terminal, self.group, job);
     }
 
     /// Creates a copy of the shell that is no part of a job.
@@ -442,11 +518,9 @@ impl Shell {
                     // first, the process is in its group, with the terminal, before it or
                     // the shell goes on.
                     let _ = ponsh_sys::set_process_group(0, launch.group);
-                    if launch.ground == Ground::Fore
-                        && let Some(terminal) = self.terminal
-                    {
+                    if let Some(terminal) = launch.terminal {
                         let group = ponsh_sys::process_group();
-                        let _ = ponsh_sys::set_foreground_group(terminal, group);
+                        self.hand_terminal(terminal, group, group);
                     }
                 }
                 self.forked(if launch.grouped {
@@ -488,12 +562,16 @@ impl Shell {
             Group::Shared
         };
         let defaults: Vec<i32> = self.released_signals(group).collect();
+        let handover = if self.interactive {
+            Handover::Always
+        } else {
+            Handover::FromCaller
+        };
         let setup = Setup {
             defaults: &defaults,
+            ignored: self.ignored_by_programs(),
             group: launch.grouped.then_some(launch.group),
-            terminal: self
-                .terminal
-                .filter(|_| launch.grouped && launch.ground == Ground::Fore),
+            terminal: launch.terminal.map(|terminal| (terminal, handover)),
         };
         let pid = ponsh_sys::spawn(path, args, environment, &setup)?;
         launch.started(pid);
@@ -527,6 +605,7 @@ impl Shell {
             ponsh_sys::die_of(signal);
         }
         if !self.interactive {
+            self.terminal = None;
             return;
         }
         // While the shell still counts as interactive: that is what holds signals back.
@@ -581,6 +660,17 @@ impl Shell {
             // A trapped signal stays ignored, or is reset with the other traps.
             !(trapped || stops && group == Group::Shared)
         })
+    }
+
+    /// The signals that the programs the shell starts ignore, while it does not do so itself: with
+    /// the signal for children ignored, the system would not keep for the shell how they end.
+    pub(crate) fn ignored_by_programs(&self) -> &'static [i32] {
+        let trap = self.traps.get("CHLD");
+        if trap.is_some_and(Vec::is_empty) {
+            &[ponsh_sys::SIGCHLD]
+        } else {
+            &[]
+        }
     }
 
     /// What the shell itself does with `signal` when no trap is set for it.
@@ -720,25 +810,32 @@ impl Shell {
         command: impl FnOnce() -> String,
     ) -> Exec<Vec<i32>> {
         if launch.group().is_none() {
-            return Ok(self.wait_foreground(launch.pids));
+            return Ok(self.wait_foreground(launch.pids.into_iter().map(Process::new)));
         }
-        self.foreground(Job::new(launch.group(), &launch.pids, command()))
+        let job = Job::new(launch.group(), &launch.pids, command());
+        self.foreground(job, launch.terminal)
     }
 
-    /// Waits for `pids`, which run in the foreground in the group of the shell, and returns the
-    /// exit status of each.
-    pub(crate) fn wait_foreground(&mut self, pids: impl IntoIterator<Item = Pid>) -> Vec<i32> {
+    /// Waits for `processes`, which run in the foreground in the group of the shell, and returns
+    /// the exit status of each. It may be known already.
+    pub(crate) fn wait_foreground(
+        &mut self,
+        processes: impl IntoIterator<Item = Process>,
+    ) -> Vec<i32> {
         let mut interrupted = false;
-        let statuses = pids
+        let statuses = processes
             .into_iter()
-            .map(|pid| {
-                let status = self.wait_process(pid);
+            .map(|process| {
+                let status = process
+                    .status
+                    .unwrap_or_else(|| self.wait_process(process.pid));
                 interrupted |= status == WaitStatus::Signaled(ponsh_sys::SIGINT);
                 status.code()
             })
             .collect();
         // As in bash the interrupt key is for the programs that run: one that made something
-        // else of it and went on keeps the shell from dying of it too.
+        // else of it and went on keeps the shell from dying of it too. A job in a group of its
+        // own is no such program: the key reaches it alone.
         if self.ending_armed && !interrupted && ponsh_sys::is_ending(ponsh_sys::SIGINT) {
             ponsh_sys::forget_pending(ponsh_sys::SIGINT);
         }
@@ -766,61 +863,51 @@ impl Shell {
         status
     }
 
-    /// Gives `job` the terminal and waits until it has ended or stopped. A stopped job goes
-    /// into the table. Returns the exit status of each process.
-    pub(crate) fn foreground(&mut self, mut job: Job) -> Exec<Vec<i32>> {
-        let terminal = self.terminal.filter(|_| job.group.is_some());
+    /// Gives `job` the `terminal`, as [`Shell::terminal_for_job`] has it, and waits until it has
+    /// ended or stopped. A stopped job goes into the table. Returns the exit status of each
+    /// process.
+    pub(crate) fn foreground(&mut self, mut job: Job, terminal: Option<Fd>) -> Exec<Vec<i32>> {
+        let terminal = terminal.filter(|_| job.group.is_some());
+        let mut lent = None;
         if let (Some(terminal), Some(group)) = (terminal, job.group) {
-            let _ = ponsh_sys::set_foreground_group(terminal, group);
+            if !self.interactive {
+                lent = Some(ContinueWatch::start());
+            }
+            self.hand_terminal(terminal, group, group);
             // From here on the interrupt key reaches the job. Hit before, while the job
             // was started, it reached the shell alone, and the job would run on.
             if self.is_interrupted() {
                 let _ = ponsh_sys::kill(-group, ponsh_sys::SIGINT);
             }
         }
-        let grouped = job.group.is_some();
-        for process in &mut job.processes {
-            loop {
-                match process.status {
-                    Some(WaitStatus::Exited(_) | WaitStatus::Signaled(_)) => break,
-                    // Without job control there is nobody to continue a stopped process
-                    // but whoever stopped it.
-                    Some(WaitStatus::Stopped(_)) if grouped => break,
-                    _ => {}
-                }
-                match ponsh_sys::wait_change(Some(process.pid), Wait::Block) {
-                    Ok(Some((_, status))) => {
-                        process.status = settled(status);
-                        let heeded = match status {
-                            WaitStatus::Exited(_) | WaitStatus::Signaled(_) => true,
-                            WaitStatus::Stopped(_) => grouped,
-                            WaitStatus::Continued => false,
-                        };
-                        if heeded {
-                            self.foreground_ended();
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => self.end_if_told(),
-                    Err(_) => process.status = Some(WaitStatus::Exited(127)),
-                }
-            }
+        self.wait_job(&mut job);
+        if let (Some(terminal), Some(group)) = (terminal, job.group) {
+            self.reclaim_from(terminal, group, lent);
         }
-        if let Some(terminal) = terminal {
-            let _ = ponsh_sys::set_foreground_group(terminal, self.group);
-        }
+        self.end_if_told();
         let code = |process: &Process| process.status.map_or(0, WaitStatus::code);
         let statuses: Vec<i32> = job.processes.iter().map(code).collect();
+        let interrupted = job.group.is_some()
+            && matches!(job.state(), State::Done(_))
+            && job
+                .processes
+                .iter()
+                .any(|process| process.status == Some(WaitStatus::Signaled(ponsh_sys::SIGINT)));
         match job.state() {
             State::Stopped(_) => {
-                if let Some(terminal) = terminal {
+                if self.interactive
+                    && let Some(terminal) = terminal
+                {
                     job.modes = ponsh_sys::terminal_modes(terminal).ok();
                     self.restore_terminal();
                 }
                 job.reported = true;
                 self.leave_unwatched(&job.alive());
                 let id = self.jobs.add(job);
-                if let Some(job) = self.jobs.get(id) {
+                // A script says nothing of it, as in bash.
+                if self.interactive
+                    && let Some(job) = self.jobs.get(id)
+                {
                     let line = self.jobs.line(job, Listing::Plain);
                     let _ = ponsh_sys::write_all(ponsh_sys::STDERR, format!("\n{line}").as_bytes());
                 }
@@ -848,7 +935,8 @@ impl Shell {
             }
             State::Done(_) => {
                 // What the program left is what the user wants, as after stty.
-                if let Some(terminal) = terminal
+                if self.interactive
+                    && let Some(terminal) = terminal
                     && let Ok(modes) = ponsh_sys::terminal_modes(terminal)
                 {
                     self.modes = Some(modes);
@@ -856,7 +944,64 @@ impl Shell {
             }
             State::Running => {}
         }
+        if !self.interactive && interrupted {
+            return Err(self.end_as_interrupted(statuses.len()));
+        }
         Ok(statuses)
+    }
+
+    /// Ends a script as the interrupt key does without job control, when it has ended a job of
+    /// `processes` processes, which it reached alone. As in bash, a trap for it does not run,
+    /// but the one for `ERR` does, unless the status is tested or the job was a pipeline.
+    fn end_as_interrupted(&mut self, processes: usize) -> Flow {
+        let status = 128 + ponsh_sys::SIGINT;
+        self.status = status;
+        if processes == 1 && self.no_errexit == 0 {
+            let ran = self.run_trap("ERR", self.interrupted(None));
+            if ran != Err(Flow::Exit) {
+                self.status = status;
+            }
+        }
+        Flow::Exit
+    }
+
+    /// Waits until the processes of `job`, which run in the foreground, have ended, or stopped if it
+    /// has a group of its own.
+    fn wait_job(&mut self, job: &mut Job) {
+        let grouped = job.group.is_some();
+        for process in &mut job.processes {
+            loop {
+                match process.status {
+                    Some(WaitStatus::Exited(_) | WaitStatus::Signaled(_)) => break,
+                    // Without job control there is nobody to continue a stopped process
+                    // but whoever stopped it.
+                    Some(WaitStatus::Stopped(_)) if grouped => break,
+                    _ => {}
+                }
+                let change = if self.ending_armed {
+                    // The interrupt key is looked at when the job has ended.
+                    ponsh_sys::wait_change_unless_ending(process.pid, Some(ponsh_sys::SIGINT))
+                } else {
+                    ponsh_sys::wait_change(Some(process.pid), Wait::Block)
+                };
+                match change {
+                    Ok(Some((_, status))) => {
+                        process.status = settled(status);
+                        let heeded = match status {
+                            WaitStatus::Exited(_) | WaitStatus::Signaled(_) => true,
+                            WaitStatus::Stopped(_) => grouped,
+                            WaitStatus::Continued => false,
+                        };
+                        if heeded {
+                            self.foreground_ended();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => self.end_if_told(),
+                    Err(_) => process.status = Some(WaitStatus::Exited(127)),
+                }
+            }
+        }
     }
 
     /// Puts the terminal back into the modes the shell found it in, after a program that
@@ -883,6 +1028,19 @@ impl Shell {
     /// Notes the change of state `status` of the child `pid`, which nothing was waiting
     /// for.
     fn record(&mut self, pid: Pid, status: WaitStatus) {
+        // One that has ended already is not looked at: another process may have its number.
+        let ahead = self
+            .ahead
+            .iter()
+            .position(|process| process.pid == pid && process.status.is_none());
+        if let Some(at) = ahead {
+            // The pipeline waits for it to end, whatever else it does.
+            if matches!(status, WaitStatus::Exited(_) | WaitStatus::Signaled(_)) {
+                self.ahead[at].status = Some(status);
+                self.background_ended(pid);
+            }
+            return;
+        }
         if matches!(status, WaitStatus::Exited(_) | WaitStatus::Signaled(_)) {
             self.unreaped = self.unreaped.saturating_sub(1);
             self.unwatched.retain(|&unwatched| unwatched != pid);
@@ -954,6 +1112,19 @@ impl Shell {
                 if let Some(id) = oldest {
                     self.forget(id);
                 }
+            }
+        }
+    }
+
+    /// Collects the commands of a pipeline that have ended while its last one still runs in the
+    /// shell, as their signals say that some have.
+    pub(crate) fn collect_ahead(&mut self) {
+        for at in 0..self.ahead.len() {
+            let Process { pid, status: None } = self.ahead[at] else {
+                continue;
+            };
+            if let Ok(Some((pid, status))) = ponsh_sys::wait_change(Some(pid), Wait::Poll) {
+                self.record(pid, status);
             }
         }
     }

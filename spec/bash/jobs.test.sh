@@ -273,6 +273,117 @@ w 149
 w 143
 ## END
 
+#### job control without a terminal sees that a job in the foreground stops
+set -m
+/bin/sh -c 'kill -STOP $$; exit 4'; echo "a $?"; jobs | wc -l
+fg > /dev/null; echo "b $?"
+(kill -TSTP $BASHPID; exit 5); echo "c $?"
+bg > /dev/null; wait %1; echo "d $?"
+/bin/sh -c 'kill -STOP $$; exit 6' || echo "e $?"
+kill -CONT %1; wait %1; echo "f $?"
+f() { command /bin/sh -c 'kill -STOP $$; exit 7'; echo "g $?"; }; f
+kill -CONT %1; wait; jobs
+## STDOUT:
+a 147
+1
+b 4
+c 148
+d 5
+e 147
+f 6
+g 147
+## END
+
+#### a job has a process group of its own, and what runs in a subshell is in that of the subshell
+set -m
+group() { /bin/ps -o pgid= -p "$1" | tr -d ' '; }
+shell=$(group $$)
+/bin/sh -c '[ "$(/bin/ps -o pgid= -p $$ | tr -d " ")" = $$ ] && echo own'; :
+(own=$(group $BASHPID); [ "$own" = $BASHPID ] && echo own
+/bin/sh -c '[ "$(/bin/ps -o pgid= -p $$ | tr -d " ")" = '"$own"' ] && echo of the subshell'; :)
+x=$(:; group $BASHPID); [ "$x" = "$shell" ] && echo of the shell
+set +m
+/bin/sh -c '[ "$(/bin/ps -o pgid= -p $$ | tr -d " ")" = '"$shell"' ] && echo of the shell'; :
+## STDOUT:
+own
+own
+of the subshell
+of the shell
+of the shell
+## END
+
+#### a job that the interrupt key ends takes a script with job control along
+"$BASH" -c 'set -m; trap "echo bye \$?" EXIT; /bin/sh -c "kill -INT \$\$"; echo not reached'; echo $?
+"$BASH" -c 'set -m; if /bin/sh -c "kill -INT \$\$" | /bin/true; then echo not reached; fi'; echo $?
+"$BASH" -c 'set -m; (/bin/sh -c "kill -INT \$\$"; echo in $?); echo $?'; echo $?
+"$BASH" -c 'set -m; /bin/sh -c "kill -INT \$\$" & wait $!; echo $?'; echo $?
+"$BASH" -c '/bin/sh -c "kill -INT \$\$"; echo $?'; echo $?
+## STDOUT:
+bye 130
+130
+130
+in 130
+0
+0
+130
+0
+130
+0
+## END
+
+#### a program at the end of a command string takes the place of the shell with job control
+"$BASH" -c 'set -m; /bin/sh -c "[ \$\$ = $$ ]"'; echo $?
+"$BASH" -c 'set -m; (exit 3); A=1 /bin/sh -c "[ \$\$ = $$ ]"'; echo $?
+"$BASH" -c 'set -m; trap "echo bye" EXIT; /bin/sh -c "[ \$\$ = $$ ]"'; echo $?
+"$BASH" -c 'set -m; /bin/sleep 0.1 & /bin/sh -c "[ \$\$ = $$ ]"'; echo $?
+"$BASH" -c 'set -m; : && /bin/sh -c "[ \$\$ = $$ ]"'; echo $?
+"$BASH" -c 'set -m; ! /bin/sh -c "[ \$\$ = $$ ]"'; echo $?
+printf 'a\nb\n' | "$BASH" -c 'set -m; read x; /bin/cat'
+timeout 0.3 "$BASH" -c 'set -m; /bin/sh -c "trap \"echo told; exit 0\" TERM; while :; do /bin/sleep 0.01; done"'; echo $?
+## STDOUT:
+0
+0
+bye
+1
+1
+1
+0
+b
+told
+124
+## END
+
+#### the trap for errors runs when the interrupt key ends a job and the script
+trap_it() { "$BASH" -c "set -m; trap 'echo ERR \$?' ERR; $1; echo not reached"; echo $?; }
+int='/bin/sh -c "kill -INT \$\$"'
+trap_it "$int"
+trap_it "{ $int; echo in; }"
+trap_it "trap 'echo EXIT' EXIT; $int"
+trap_it "trap 'exit 7' ERR; $int"
+trap_it "if $int; then :; fi"
+trap_it "$int || :"
+trap_it "! $int"
+trap_it "$int | /bin/true"
+trap_it "f() { $int; echo in; }; f"
+trap_it "set -E; f() { $int; echo in; }; f"
+## STDOUT:
+ERR 130
+130
+ERR 130
+130
+ERR 130
+EXIT
+130
+7
+130
+130
+130
+130
+130
+ERR 130
+130
+## END
+
 #### a trap for children that changed state does not end a wait
 trap 'echo child' CHLD; sleep 0.2 & sleep 0.4 & wait; echo $?
 ## STDOUT:

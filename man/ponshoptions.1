@@ -148,6 +148,9 @@ On in an interactive shell; it has no effect in another.
 .IP \(bu 2
 \f[B]monitor\f[R]: \f[B]\-m\f[R]: job control.
 On in an interactive shell.
+In a script, too, each command gets a process group of its own then, the
+script goes on when one is stopped, and ends when one is ended by the
+interrupt key.
 .IP \(bu 2
 \f[B]noclobber\f[R]: \f[B]\-C\f[R]: \f[B]>\f[R] does not overwrite a
 file.

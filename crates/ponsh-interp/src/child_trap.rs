@@ -146,6 +146,7 @@ impl Shell {
 
     /// Collects the children that have ended and that nothing waits for.
     pub(crate) fn collect_ended(&mut self) {
+        self.collect_ahead();
         if self.interactive {
             // Others may be waited for by what makes the prompt.
             self.collect_children();

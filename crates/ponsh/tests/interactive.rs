@@ -2992,3 +2992,117 @@ fn an_unset_variable_under_nounset_does_not_end_a_shell_that_is_typed_to() {
     terminal.expect(PROMPT);
     terminal.run("echo \"here $?\"", "here 1");
 }
+
+#[test]
+fn a_script_with_job_control_hands_its_jobs_the_terminal() {
+    let home = home();
+    let script = r#"ponsh -c 'set -m
+        echo ready; /bin/head -n 1; read -r line; echo "shell:$line"
+        /bin/sh -c "echo waits; exec /bin/sleep 60"; echo "stopped:$?"
+        kill -KILL %1; /bin/sh -c "echo waits again; exec /bin/sleep 60"; echo not reached'
+        echo "ended:$?"; read -r line; echo "outside:$line""#;
+    let mut terminal = Terminal::start_script(home.path(), script);
+    terminal.expect("ready");
+    terminal.send("one\r");
+    // What the terminal echoes, and what the program writes.
+    terminal.expect("one");
+    terminal.expect("one");
+    terminal.send("two\r");
+    terminal.expect("shell:two");
+    terminal.expect("waits");
+    terminal.send(CTRL_Z);
+    terminal.expect("stopped:148");
+    terminal.expect("waits again");
+    // The key reaches the job alone, and ends the script too.
+    terminal.send(CTRL_C);
+    terminal.expect("ended:130");
+    terminal.send("three\r");
+    terminal.expect("outside:three");
+    assert!(!String::from_utf8_lossy(terminal.session.output()).contains("\nnot reached"));
+}
+
+#[test]
+fn a_script_with_job_control_in_the_background_leaves_the_terminal_alone() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("\"$BASH\" -c 'set -m; (:); /bin/true; echo script:$((1 + 1))' &\r");
+    terminal.expect("script:2");
+    terminal.run("wait; echo waited:$?", "waited:0");
+    terminal.run("/bin/echo front:$((1 + 1))", "front:2");
+}
+
+#[test]
+fn a_script_that_was_put_in_the_background_does_not_take_the_terminal_back() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    // Only the script is stopped, and its job runs on. That ends when the script is in the
+    // background, and the shell is at the prompt.
+    terminal.send(
+        r#""$BASH" -c 'set -m; echo $$ > pid
+        /bin/sh -c "echo job:\$((1 + 1)); until [ -e go ]; do /bin/sleep 0.01; done"
+        /bin/true; echo script:$((1 + 2)); :'"#,
+    );
+    terminal.send("\r");
+    terminal.expect("job:2");
+    let pid = std::fs::read_to_string(home.path().join("pid")).expect("the script wrote its ID");
+    let stopped = Command::new("kill").args(["-STOP", pid.trim()]).status();
+    assert!(stopped.expect("kill runs").success());
+    terminal.expect("Stopped");
+    terminal.expect(PROMPT);
+    terminal.send("bg\r");
+    terminal.expect(PROMPT);
+    std::fs::write(home.path().join("go"), "").expect("the directory is writable");
+    terminal.expect("script:3");
+    terminal.run("wait; /bin/echo front:$((1 + 1))", "front:2");
+}
+
+#[test]
+fn a_script_runs_its_trap_when_it_is_continued_while_a_job_runs() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send(
+        r#""$BASH" -c 'set -m; trap "echo continued:\$((1 + 1))" CONT
+        /bin/sh -c "kill -STOP \$PPID; kill -CONT \$PPID"; echo next:$((1 + 2))'"#,
+    );
+    terminal.send("\r");
+    terminal.expect("continued:2");
+    terminal.expect("next:3");
+}
+
+#[test]
+fn a_script_leaves_the_terminal_to_what_runs_after_it_was_put_in_the_background() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send(
+        r#""$BASH" -c 'set -m; echo $$ > pid
+        /bin/sh -c "echo job:\$((1 + 1)); until [ -e go ]; do /bin/sleep 0.01; done"
+        /bin/true; : > done; :'"#,
+    );
+    terminal.send("\r");
+    terminal.expect("job:2");
+    let pid = std::fs::read_to_string(home.path().join("pid")).expect("the script wrote its ID");
+    let stopped = Command::new("kill").args(["-STOP", pid.trim()]).status();
+    assert!(stopped.expect("kill runs").success());
+    terminal.expect("Stopped");
+    terminal.expect(PROMPT);
+    terminal.send("bg\r");
+    terminal.expect(PROMPT);
+    // The job of the script ends while another program has the terminal, which reads it then.
+    terminal.send(": > go; /bin/sh -c 'until [ -e done ]; do /bin/sleep 0.01; done; echo up:$((1 + 1)); read -r line; echo read:$line'\r");
+    terminal.expect("up:2");
+    terminal.run("typed", "read:typed");
+}
+
+#[test]
+fn a_script_gets_the_terminal_back_from_what_its_job_has_left_behind() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    // The shell within is killed, and its own job still has the terminal.
+    terminal.send(
+        r#""$BASH" -c 'set -m; "$BASH" -c "set -m; /bin/sh -c \"kill -KILL \\\$PPID; /bin/sleep 3\"; :"
+        echo after:$((1 + 1)); read -r line </dev/tty; echo read:$line'"#,
+    );
+    terminal.send("\r");
+    terminal.expect("after:2");
+    terminal.run("typed", "read:typed");
+}
