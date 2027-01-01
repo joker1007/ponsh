@@ -541,3 +541,31 @@ out
 a\
 y
 ## END
+
+#### a slash behind // is the start of the pattern
+x=a//b p=/ q='a b'
+echo "${x////_}" ${x////_} "${x///_}" "${x/////_}" "${x///b/_}" "${x////b/_}"
+echo "${x///}" "${x////}" "${x///$p}" "${x//$p/_}" "${x/$p/_}" "${q///_}"
+echo "${x//\//_}" "${x/\//_}" "${x//"/"/_}" "${x/"/"/_}" "${x//}" "${x/}"
+echo "${x/#//_}" "${x/%//_}" "${x/a//_}" "${x//a//_}" "${x////&&}"
+echo "${x//\
+//_}"
+a=(/a/ b//b c); echo "${a[@]////_}" "${a[*]////}" "${a[@]/#//_}"
+declare -A h=([k]=//v); echo "${h[k]////_}"
+set -- /usr/lib b; echo "${@////.}" "${1////-}"
+f() { echo "${x////_}" "${x/#//_}"; }; eval "$(declare -f f)"; f
+cat <<E
+${x////_}
+E
+## STDOUT:
+a__b a__b a//b a/_/_b a/_ ab/_b/_b
+ab ab ab a__b a_/b a b
+a__b a_/b a__b a_/b a//b a//b
+/_a//b a//b/_ /_//b /_//b a////b
+a__b
+_a_ b__b c a bb c /_/a/ /_b//b /_c
+__v
+.usr.lib b -usr-lib
+a__b /_a//b
+a__b
+## END

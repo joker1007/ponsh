@@ -178,11 +178,25 @@ pub(crate) enum Mode {
     /// Inside double quotes.
     DoubleQuote,
     /// The operand of a parameter expansion operator, ended by `}` or by `stop`.
-    Param { quoting: Quoting, stop: Option<u8> },
+    Param {
+        quoting: Quoting,
+        stop: Option<Stop>,
+    },
     /// An arithmetic expression.
     Arith(ArithEnd),
     /// The body of an unquoted here-document, ended by the parser's input limit.
     HereDoc,
+}
+
+/// What ends the first of the two operands that some operators of parameter expansions take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// A colon that is not one of a conditional expression.
+    Colon,
+    /// Any slash.
+    Slash,
+    /// A slash that is not the first character of the operand.
+    LaterSlash,
 }
 
 /// Where the subscript of a parameter expansion ends.
@@ -928,17 +942,17 @@ impl<S: Text> Parser<S> {
                     if byte == b'}' {
                         break;
                     }
-                    if stop == Some(b':') {
+                    match (stop, byte) {
                         // The colon of a conditional expression does not separate the offset
                         // from the length.
-                        match byte {
-                            b'?' => depth += 1,
-                            b':' if depth == 0 => break,
-                            b':' => depth -= 1,
-                            _ => {}
+                        (Some(Stop::Colon), b'?') => depth += 1,
+                        (Some(Stop::Colon), b':') if depth == 0 => break,
+                        (Some(Stop::Colon), b':') => depth -= 1,
+                        (Some(Stop::Slash), b'/') => break,
+                        (Some(Stop::LaterSlash), b'/') if !parts.is_empty() || literal < start => {
+                            break;
                         }
-                    } else if Some(byte) == stop {
-                        break;
+                        _ => {}
                     }
                 }
                 Mode::Arith(end) => {
@@ -1503,7 +1517,7 @@ impl<S: Text> Parser<S> {
                     }
                 } else {
                     self.pos += 1;
-                    let offset = self.word(own(Some(b':')))?;
+                    let offset = self.word(own(Some(Stop::Colon)))?;
                     let length = if self.cur() == Some(b':') {
                         self.pos += 1;
                         Some(self.word(pattern)?)
@@ -1537,27 +1551,7 @@ impl<S: Text> Parser<S> {
                     pattern: self.word(pattern)?,
                 }
             }
-            b'/' => {
-                let scope = match self.at(1) {
-                    Some(b'/') => ReplaceScope::All,
-                    Some(b'#') => ReplaceScope::Prefix,
-                    Some(b'%') => ReplaceScope::Suffix,
-                    _ => ReplaceScope::First,
-                };
-                self.pos += if scope == ReplaceScope::First { 1 } else { 2 };
-                let pattern_word = self.word(own(Some(b'/')))?;
-                let replacement = if self.cur() == Some(b'/') {
-                    self.pos += 1;
-                    Some(self.word(pattern)?)
-                } else {
-                    None
-                };
-                ParamOp::Replace {
-                    scope,
-                    pattern: pattern_word,
-                    replacement,
-                }
-            }
+            b'/' => self.replace_op()?,
             b'^' | b',' | b'~' => {
                 let all = self.at(1) == Some(byte);
                 self.pos += 1 + usize::from(all);
@@ -1578,6 +1572,39 @@ impl<S: Text> Parser<S> {
             }
             _ => return self.fail_here("a parameter expansion operator"),
         }))
+    }
+
+    /// Parses the operator of `${name/pattern/replacement}` and its like.
+    fn replace_op(&mut self) -> Result<ParamOp> {
+        let scope = match self.at(1) {
+            Some(b'/') => ReplaceScope::All,
+            Some(b'#') => ReplaceScope::Prefix,
+            Some(b'%') => ReplaceScope::Suffix,
+            _ => ReplaceScope::First,
+        };
+        self.pos += if scope == ReplaceScope::First { 1 } else { 2 };
+        // As in bash, a pattern behind `//` can start with a slash.
+        let stop = if scope == ReplaceScope::All {
+            Stop::LaterSlash
+        } else {
+            Stop::Slash
+        };
+        let operand = |stop| Mode::Param {
+            quoting: Quoting::Open,
+            stop,
+        };
+        let pattern = self.word(operand(Some(stop)))?;
+        let replacement = if self.cur() == Some(b'/') {
+            self.pos += 1;
+            Some(self.word(operand(None))?)
+        } else {
+            None
+        };
+        Ok(ParamOp::Replace {
+            scope,
+            pattern,
+            replacement,
+        })
     }
 
     /// Reads the bodies of the here-documents whose operators were on the line just ended.
