@@ -864,9 +864,8 @@ impl Shell {
                         .strip_prefix(b"'")
                         .and_then(|rest| rest.strip_suffix(b"'"))
                         .filter(|inner| !inner.contains(&b'\''));
-                    let is_assoc = |var: &Var| matches!(var.value, Some(Value::Assoc(_)));
                     let key = match quoted {
-                        Some(inner) if self.array(name).is_some_and(is_assoc) => inner.to_vec(),
+                        Some(inner) if self.is_associative(name) => inner.to_vec(),
                         _ => self.expand_string(cx.chunk, word)?,
                     };
                     match self.element(name, &key) {
@@ -972,8 +971,13 @@ impl Shell {
                 star: matches!(subscript, Subscript::Star),
             });
         }
-        if param.subscript.is_none() && self.vars.is_reference(name) {
-            return self.referred_name(name);
+        if param.subscript.is_none() {
+            if self.vars.is_covered(name) {
+                return self.fail_refused(format_args!("{name}: invalid indirect expansion"));
+            }
+            if self.vars.is_reference(name) {
+                return self.referred_name(name);
+            }
         }
         match self.base_value(cx, name, param.subscript.as_ref())? {
             Val::Scalar(Some(target)) => self.reference_value(cx, &target),
@@ -1489,6 +1493,12 @@ impl Shell {
             return self.array(&self.referred(name)?);
         }
         matches!(var.value, Some(Value::Indexed(_) | Value::Assoc(_))).then_some(var)
+    }
+
+    /// Whether `name` is an associative array, or a reference to one.
+    pub(crate) fn is_associative(&self, name: &str) -> bool {
+        self.array(name)
+            .is_some_and(|var| matches!(var.value, Some(Value::Assoc(_))))
     }
 
     /// The letters of the attributes of `name`, as `declare -p` shows them.

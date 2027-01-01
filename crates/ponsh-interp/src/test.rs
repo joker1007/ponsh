@@ -5,12 +5,13 @@ use std::fs::{self, Metadata};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 use ponsh_pattern::{Charset, Pattern};
-use ponsh_syntax::ast::CondExpr;
+use ponsh_syntax::ast::{CondExpr, Word, WordPart, WordPartKind};
 use ponsh_sys::{Access, Case, Encoding};
 
 use crate::fields::Field;
 use crate::regex::compile_for;
-use crate::shell::{Chunk, Exec, Shell};
+use crate::shell::{Chunk, Exec, Flow, Shell};
+use crate::targets::{Key, is_subscript, split_subscript};
 use crate::util::{Bytes, c_string, lossy, os_str, parse_int};
 
 /// What the expression of `[[ ]]`, or a part of it, comes to.
@@ -131,30 +132,69 @@ fn compare_files(operator: &[u8], left: &[u8], right: &[u8]) -> bool {
     }
 }
 
+/// Whether the key of the element that `word`, the operand of `-v` in `[[ ]]`, names is expanded
+/// together with the word. As in bash, this is so if the brackets can be seen in the word, both
+/// without quotes or both in the same double quotes: `h[$k]` and `"h[$k]"`, but neither
+/// `'h[$k]'` nor `$name`. What is expanded there never runs as code.
+fn key_of_word(chunk: &Chunk, word: &Word) -> Key {
+    let has = |part: &WordPart, bracket: u8| {
+        part.kind == WordPartKind::Literal && part.span.bytes(&chunk.source).contains(&bracket)
+    };
+    // The quotes that a bracket stands in, by the place of their part. It is `None` outside.
+    let quotes = |(at, part): (usize, &WordPart), bracket| match &part.kind {
+        WordPartKind::DoubleQuoted(inner) | WordPartKind::Locale(inner) => inner
+            .iter()
+            .any(|part| has(part, bracket))
+            .then_some(Some(at)),
+        _ => has(part, bracket).then_some(None),
+    };
+    let parts = word.parts.iter().enumerate();
+    let open = parts.clone().find_map(|part| quotes(part, b'['));
+    let close = parts.rev().find_map(|part| quotes(part, b']'));
+    if open.is_some() && open == close {
+        Key::Expanded
+    } else {
+        Key::Raw
+    }
+}
+
 impl Shell {
-    /// Returns whether the variable or array element that `reference` names is set.
-    fn is_set(&mut self, reference: &[u8]) -> bool {
-        let text = lossy(reference).into_owned();
-        match text.split_once('[') {
-            Some((name, rest)) if rest.ends_with(']') => {
-                let key = &rest[..rest.len() - 1];
-                if matches!(key, "@" | "*") {
-                    !self.elements(name).is_empty()
-                } else {
-                    self.element(name, key.as_bytes())
-                        .is_ok_and(|value| value.is_some())
-                }
-            }
-            _ => self.lookup(&text).is_some(),
+    /// Returns whether the variable or array element that `operand` names is set.
+    fn is_set(&mut self, operand: &[u8], key: Key) -> Exec<bool> {
+        let (name, subscript) = split_subscript(operand);
+        let name = lossy(name);
+        let Some(subscript) = subscript else {
+            return Ok(self.lookup(&name).is_some());
+        };
+        if matches!(subscript, b"@" | b"*") {
+            return Ok(!self.elements(&name).is_empty());
         }
+        if key == Key::Raw && self.is_associative(&name) {
+            if !is_subscript(subscript) {
+                return Ok(false);
+            }
+            let key = match self.expand_subscript(subscript) {
+                Ok(key) => key,
+                Err(error) => return self.fail_for(&error),
+            };
+            if key.is_empty() {
+                self.report(format_args!("{name}: bad array subscript"));
+                return Ok(false);
+            }
+            return Ok(self.element(&name, &key).is_ok_and(|value| value.is_some()));
+        }
+        Ok(self
+            .element(&name, subscript)
+            .is_ok_and(|value| value.is_some()))
     }
 
-    /// The result of a unary test, or `None` if `operator` is not one.
-    fn unary_test(&mut self, operator: &[u8], operand: &[u8]) -> Option<bool> {
+    /// The result of a unary test, or `None` if `operator` is not one. `key` is about the
+    /// operand of `-v`.
+    fn unary_test(&mut self, operator: &[u8], operand: &[u8], key: Key) -> Exec<Option<bool>> {
         let &[b'-', letter] = operator else {
-            return None;
+            return Ok(None);
         };
-        Some(match letter {
+        Ok(Some(match letter {
             b'z' => operand.is_empty(),
             b'n' => !operand.is_empty(),
             b't' => parse_int(operand)
@@ -164,16 +204,16 @@ impl Shell {
                     let collected = fd == ponsh_sys::STDOUT && self.captured.borrow().is_some();
                     !collected && ponsh_sys::is_terminal(fd)
                 }),
-            b'v' => self.is_set(operand),
+            b'v' => self.is_set(operand, key)?,
             b'o' => self
                 .option_by_name(&lossy(operand))
                 .is_some_and(|option| *option),
             b'R' => self
                 .vars
-                .get(&lossy(operand))
+                .declared(&lossy(operand))
                 .is_some_and(|var| var.nameref),
-            letter => file_test(letter, operand)?,
-        })
+            letter => return Ok(file_test(letter, operand)),
+        }))
     }
 
     /// Evaluates the expression of `[[ ]]`.
@@ -223,7 +263,12 @@ impl Shell {
                 if self.options.xtrace {
                     self.trace_test(sign, &[operator, &operand]);
                 }
-                match self.unary_test(operator, &operand) {
+                let key = if operator == b"-v" {
+                    key_of_word(chunk, word)
+                } else {
+                    Key::Raw
+                };
+                match self.unary_test(operator, &operand, key)? {
                     Some(holds) => holds,
                     None => {
                         return self
@@ -315,14 +360,40 @@ struct Test<'a, 's> {
     pos: usize,
 }
 
-type TestResult = Result<bool, String>;
+/// Why the arguments of `test` gave no result.
+enum Failure {
+    /// They are no expression, for this reason.
+    Invalid(String),
+    /// The expansion of a subscript ended more than the command.
+    Stopped(Flow),
+}
+
+impl From<String> for Failure {
+    fn from(reason: String) -> Self {
+        Failure::Invalid(reason)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(reason: &str) -> Self {
+        Failure::Invalid(reason.to_owned())
+    }
+}
+
+impl From<Flow> for Failure {
+    fn from(flow: Flow) -> Self {
+        Failure::Stopped(flow)
+    }
+}
+
+type TestResult = Result<bool, Failure>;
 
 impl<'a> Test<'a, '_> {
     fn peek(&self) -> Option<&'a [u8]> {
         self.args.get(self.pos).map(Vec::as_slice)
     }
 
-    fn next(&mut self) -> Result<&'a [u8], String> {
+    fn next(&mut self) -> Result<&'a [u8], Failure> {
         let args = self.args;
         let arg = args.get(self.pos).ok_or("argument expected")?;
         self.pos += 1;
@@ -351,9 +422,14 @@ impl<'a> Test<'a, '_> {
     }
 
     fn unary(&mut self, operator: &[u8], operand: &[u8]) -> TestResult {
+        let key = if operator == b"-v" && self.shell.expands_once() {
+            Key::Expanded
+        } else {
+            Key::Raw
+        };
         self.shell
-            .unary_test(operator, operand)
-            .ok_or_else(|| format!("{}: unary operator expected", lossy(operator)))
+            .unary_test(operator, operand, key)?
+            .ok_or_else(|| format!("{}: unary operator expected", lossy(operator)).into())
     }
 
     /// Evaluates the next `count` arguments by the rules POSIX gives for up to four.
@@ -365,7 +441,7 @@ impl<'a> Test<'a, '_> {
             1 => !at(0).is_empty(),
             2 if at(0) == b"!" => at(1).is_empty(),
             2 if is_unary(at(0)) => self.unary(at(0), at(1))?,
-            2 => return Err(format!("{}: unary operator expected", lossy(at(0)))),
+            2 => return Err(format!("{}: unary operator expected", lossy(at(0))).into()),
             3 if is_binary(at(1)) => Self::binary(at(0), at(1), at(2))?,
             3 if at(1) == b"-a" => !at(0).is_empty() && !at(2).is_empty(),
             3 if at(1) == b"-o" => !at(0).is_empty() || !at(2).is_empty(),
@@ -374,7 +450,7 @@ impl<'a> Test<'a, '_> {
                 return Ok(!self.fixed(2)?);
             }
             3 if at(0) == b"(" && at(2) == b")" => !at(1).is_empty(),
-            3 => return Err(format!("{}: binary operator expected", lossy(at(1)))),
+            3 => return Err(format!("{}: binary operator expected", lossy(at(1))).into()),
             _ => unreachable!("fixed is called with at most three arguments"),
         };
         self.pos += count;
@@ -410,7 +486,7 @@ impl<'a> Test<'a, '_> {
         if first == b"(" && self.remaining() > 0 {
             let result = self.or()?;
             if self.next()? != b")" {
-                return Err("')' expected".to_owned());
+                return Err("')' expected".into());
             }
             return Ok(result);
         }
@@ -431,10 +507,6 @@ impl<'a> Test<'a, '_> {
 }
 
 /// The `test` and `[` builtins.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "every builtin has the one signature, whether or not it can stop the shell"
-)]
 pub(crate) fn test(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut operands = &args[1..];
     if args[0] == b"[" {
@@ -466,7 +538,8 @@ pub(crate) fn test(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             shell.report(format_args!("{}: too many arguments", lossy(&args[0])));
             Ok(2)
         }
-        Err(message) => {
+        Err(Failure::Stopped(flow)) => Err(flow),
+        Err(Failure::Invalid(message)) => {
             shell.report(format_args!("{}: {message}", lossy(&args[0])));
             Ok(2)
         }
