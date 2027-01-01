@@ -515,6 +515,9 @@ pub struct Shell {
     pub(crate) no_errexit: u32,
     /// Whether `set -e` does not end the shell for what is refused; see [`Shell::refuse`].
     pub(crate) refusals_pass: bool,
+    /// Whether programs are looked for where the system keeps its own, for `command -p`,
+    /// and not in `PATH`.
+    pub(crate) standard_path: bool,
     /// The functions being run, innermost last.
     pub(crate) call_stack: Vec<Rc<Function>>,
     /// Whether a trap for a signal is set, so that arrived signals have to be looked for.
@@ -624,6 +627,9 @@ pub struct Outcome {
     last_argument: Bytes,
 }
 
+/// Where `command -p` looks for programs.
+pub(crate) const STANDARD_PATH: &[u8] = b"/bin:/usr/bin";
+
 /// Where commands are looked for if the environment does not say. The programs that the shell
 /// starts are not told.
 const DEFAULT_PATH: &[u8] = b"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -679,6 +685,7 @@ impl Shell {
             subshell_depth: 0,
             no_errexit: 0,
             refusals_pass: false,
+            standard_path: false,
             call_stack: Vec::new(),
             traps_armed: false,
             ending_armed: false,

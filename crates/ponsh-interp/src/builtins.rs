@@ -1782,26 +1782,37 @@ fn type_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 
 fn command(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut words = &args[1..];
-    let (mut describe, mut verbose) = (false, false);
+    let (mut describe, mut verbose, mut standard) = (false, false, false);
     while let Some((first, rest)) = words.split_first() {
-        match first.as_slice() {
-            b"-v" => describe = true,
-            b"-V" => verbose = true,
-            b"-p" => {}
-            b"--" => {
-                words = rest;
-                break;
-            }
-            _ => break,
-        }
+        let Some(options @ [_, ..]) = first.strip_prefix(b"-") else {
+            break;
+        };
         words = rest;
+        if options == b"-" {
+            break;
+        }
+        for option in options {
+            match option {
+                b'v' => describe = true,
+                b'V' => verbose = true,
+                b'p' => standard = true,
+                _ => {
+                    let message = format!("-{}: invalid option", char::from(*option));
+                    return usage(shell, args, &message);
+                }
+            }
+        }
     }
     if !describe && !verbose {
         if words.is_empty() {
             return Ok(0);
         }
+        // A builtin that starts programs itself looks for them in `PATH`.
+        let standard = standard && enabled(shell, &words[0]).is_none();
         let around = std::mem::replace(&mut shell.refusals_pass, true);
+        let around_path = std::mem::replace(&mut shell.standard_path, standard);
         let ran = shell.run_argv(words);
+        shell.standard_path = around_path;
         shell.refusals_pass = around;
         ran?;
         return Ok(shell.status);
@@ -1809,7 +1820,10 @@ fn command(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let mut status = 1;
     let mut text = Bytes::new();
     for name in words {
-        let Some(kind) = classify(shell, name) else {
+        let around = std::mem::replace(&mut shell.standard_path, standard);
+        let kind = classify(shell, name);
+        shell.standard_path = around;
+        let Some(kind) = kind else {
             if verbose {
                 shell.report(format_args!("command: {}: not found", lossy(name)));
             }
@@ -2338,22 +2352,30 @@ enum FunctionListing {
 }
 
 /// `declare -f`, `declare -F`, `export -f` and `readonly -f`: lists functions, or changes
-/// whether the named ones are handed to other shells.
+/// whether the named ones are handed to other shells and whether they can be replaced.
 fn declare_functions(
     shell: &mut Shell,
     command: &[u8],
     names: &[&[u8]],
     listing: FunctionListing,
     export: Export,
+    set: &Attributes,
 ) -> i32 {
     let mut status = 0;
     let mut text = Bytes::new();
     if names.is_empty() {
         let mut all: Vec<Bytes> = shell.functions.keys().cloned().collect();
         all.sort_unstable();
+        let plain = posix_listing(shell, command);
         for name in all {
             let exported = shell.exported_functions.contains(&name);
-            if export == Export::Grant && !exported {
+            let readonly = shell.readonly_functions.contains(&name);
+            if export == Export::Grant && !exported || set.readonly && !readonly {
+                continue;
+            }
+            if let Some(command) = plain {
+                let line = format!("{command} -f {}\n", lossy(&name));
+                text.extend_from_slice(line.as_bytes());
                 continue;
             }
             if listing == FunctionListing::Definitions
@@ -2361,9 +2383,10 @@ fn declare_functions(
             {
                 text.extend_from_slice(&definition);
             }
-            if listing == FunctionListing::Names || export == Export::Grant {
-                let flags = if exported { "-fx" } else { "-f" };
-                let line = format!("declare {flags} {}\n", lossy(&name));
+            if listing == FunctionListing::Names || exported || readonly {
+                let readonly = if readonly { "r" } else { "" };
+                let exported = if exported { "x" } else { "" };
+                let line = format!("declare -f{readonly}{exported} {}\n", lossy(&name));
                 text.extend_from_slice(line.as_bytes());
             }
         }
@@ -2377,6 +2400,9 @@ fn declare_functions(
             status = 1;
             continue;
         }
+        if set.readonly {
+            shell.readonly_functions.insert(name.to_vec());
+        }
         match export {
             Export::Withdraw => {
                 shell.exported_functions.remove(name);
@@ -2384,9 +2410,7 @@ fn declare_functions(
             Export::Grant => {
                 shell.exported_functions.insert(name.to_vec());
             }
-            Export::Keep if command == b"readonly" => {
-                shell.readonly_functions.insert(name.to_vec());
-            }
+            Export::Keep if set.readonly => {}
             Export::Keep if listing == FunctionListing::Names => {
                 text.extend_from_slice(name);
                 text.push(b'\n');
@@ -2401,13 +2425,38 @@ fn declare_functions(
     print(shell, &text).max(status)
 }
 
+/// The word that a listing by `export` or `readonly` begins its lines with in POSIX mode,
+/// where these do not write `declare` and the attributes. `None` in every other case.
+fn posix_listing(shell: &Shell, command: &[u8]) -> Option<&'static str> {
+    match command {
+        b"export" if shell.is_posix() => Some("export"),
+        b"readonly" if shell.is_posix() => Some("readonly"),
+        _ => None,
+    }
+}
+
 /// The line `declare -p` prints for a variable.
 pub(crate) fn declaration(name: &str, var: &Var) -> Bytes {
     let mut flags = lossy(&var.letters()).into_owned();
     if flags.is_empty() {
         flags.push('-');
     }
-    let mut line = format!("declare -{flags} {name}").into_bytes();
+    declaration_after(&format!("declare -{flags}"), name, var)
+}
+
+/// The line that `command`, which is `export` or `readonly`, prints for a variable in POSIX
+/// mode. Of the attributes it only names what kind of array the variable is.
+fn posix_declaration(command: &str, name: &str, var: &Var) -> Bytes {
+    match &var.value {
+        Some(Value::Indexed(_)) => declaration_after(&format!("{command} -a"), name, var),
+        Some(Value::Assoc(_)) => declaration_after(&format!("{command} -A"), name, var),
+        Some(Value::Scalar(_)) | None => declaration_after(command, name, var),
+    }
+}
+
+/// `start`, the name of a variable and its value as a declaration takes it.
+fn declaration_after(start: &str, name: &str, var: &Var) -> Bytes {
+    let mut line = format!("{start} {name}").into_bytes();
     match &var.value {
         None => {}
         Some(Value::Scalar(text)) => {
@@ -2574,13 +2623,16 @@ pub(crate) fn declare(
         } else {
             FunctionListing::Definitions
         };
-        return Ok(declare_functions(shell, command, &written, listing, export));
+        return Ok(declare_functions(
+            shell, command, &written, listing, export, &set,
+        ));
     }
     if operands.is_empty() || set.global {
         // Neither a listing nor `-g` is about what is there for this command only.
         shell.pop_temporary(std::mem::take(hidden));
     }
-    if operands.is_empty() || set.print {
+    // As in bash, `-p` does nothing for `export` and `readonly` if there are names.
+    if operands.is_empty() || set.print && !matches!(command, b"export" | b"readonly") {
         let mut lines: Vec<Bytes> = Vec::new();
         let mut status = 0;
         if operands.is_empty() {
@@ -2591,7 +2643,11 @@ pub(crate) fn declare(
                 .vars
                 .iter()
                 .filter(|(name, var)| wanted(var) && (!only_local || shell.vars.is_local(name)));
-            lines.extend(shown.map(|(name, var)| declaration(name, var)));
+            let plain = posix_listing(shell, command);
+            lines.extend(shown.map(|(name, var)| match plain {
+                Some(command) => posix_declaration(command, name, var),
+                None => declaration(name, var),
+            }));
             lines.sort_unstable();
         } else {
             for operand in &operands {
@@ -2901,7 +2957,11 @@ impl Shell {
             self.status = builtin(self, args)?;
             return Ok(());
         }
-        let Some(path) = self.find_command(&args[0]) else {
+        let path = self.find_command(&args[0]);
+        // Only this program is looked for there, and not what a trap runs, which may be the
+        // last thing that the shell does.
+        self.standard_path = false;
+        let Some(path) = path else {
             self.report(format_args!("{}: command not found", lossy(&args[0])));
             self.status = 127;
             return Ok(());

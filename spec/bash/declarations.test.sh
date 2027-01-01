@@ -122,3 +122,82 @@ echo $( ! a[-1]=y ) $?
 1
 1
 ## END
+
+#### export -p and readonly -p in POSIX mode
+set -o posix; export A='x y' B; declare -ix I=3; readonly R=$'a\nb' S; readonly -a L=(1 2); declare -A H=([k]=v); readonly H
+export -p | grep -e ' A=' -e ' B$' -e ' I='
+readonly -p | grep -A1 -e ' R=' -e ' S$' -e ' L=' -e ' H=' | grep -v -e BASH -e SHELLOPTS -e UID -e PPID -e '^--'
+declare -p A I L
+f() { local -x M=1; export; }; f | grep ' M='
+eval "$(export -p)"; echo "$A"
+## STDOUT:
+export A="x y"
+export B
+export I="3"
+readonly -A H=([k]="v" )
+readonly -a L=([0]="1" [1]="2")
+readonly R=$'a\nb'
+readonly S
+declare -x A="x y"
+declare -ix I="3"
+declare -ar L=([0]="1" [1]="2")
+export M="1"
+x y
+## END
+
+#### export -p and readonly -p with names print nothing
+export A=1; readonly B=2
+export -p A; echo $?
+readonly -p B; echo $?
+## STDOUT:
+0
+0
+## END
+
+#### the attributes of functions in listings
+f() { :; }; g() { :; }; h() { :; }; readonly -f f; export -f f g
+declare -F; export -f; readonly -f; declare -f
+declare -fr h; readonly -pf | grep declare
+(h() { echo no; }; h) 2> /dev/null; echo $?
+set -o posix; export -f; readonly -f
+## STDOUT:
+declare -frx f
+declare -fx g
+declare -f h
+f () 
+{ 
+    :
+}
+declare -frx f
+g () 
+{ 
+    :
+}
+declare -fx g
+f () 
+{ 
+    :
+}
+declare -frx f
+f () 
+{ 
+    :
+}
+declare -frx f
+g () 
+{ 
+    :
+}
+declare -fx g
+h () 
+{ 
+    :
+}
+declare -frx f
+declare -fr h
+0
+export -f f
+export -f g
+readonly -f f
+readonly -f h
+## END

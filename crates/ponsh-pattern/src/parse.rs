@@ -175,12 +175,24 @@ pub fn has_special(pattern: &[u8], options: MatchOptions) -> bool {
     false
 }
 
-/// Appends `text` to `pattern` so that every character of it matches only itself.
+/// Appends `text` to `pattern` so that every character of it matches only itself, between
+/// brackets too, where `-` and `^` have a meaning.
 pub fn escape(text: &[u8], pattern: &mut Vec<u8>) {
     for &byte in text {
         if matches!(
             byte,
-            b'*' | b'?' | b'[' | b']' | b'\\' | b'(' | b')' | b'|' | b'+' | b'@' | b'!'
+            b'*' | b'?'
+                | b'['
+                | b']'
+                | b'\\'
+                | b'('
+                | b')'
+                | b'|'
+                | b'+'
+                | b'@'
+                | b'!'
+                | b'^'
+                | b'-'
         ) {
             pattern.push(b'\\');
         }

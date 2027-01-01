@@ -155,6 +155,18 @@ proptest! {
     }
 
     #[test]
+    fn escaped_text_between_brackets_stands_for_its_characters(
+        text in "[-!^a-e:.\\\\\\[\\]]{1,5}",
+        other in "[-!^a-e:.\\\\\\[\\]]",
+    ) {
+        let mut pattern = b"[".to_vec();
+        escape(text.as_bytes(), &mut pattern);
+        pattern.push(b']');
+        let pattern = Pattern::new(&pattern, extended());
+        prop_assert_eq!(pattern.matches(other.as_bytes()), text.contains(&other));
+    }
+
+    #[test]
     fn any_bytes_are_a_pattern_and_a_text(pattern in prop::collection::vec(any::<u8>(), 0..24), text in prop::collection::vec(any::<u8>(), 0..24)) {
         let _ = Pattern::new(&pattern, extended()).matches(&text);
     }

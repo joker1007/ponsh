@@ -65,3 +65,49 @@ echo "[$(select x in a; do echo no; done </dev/null 2>/dev/null; echo .)]"
 [
 .]
 ## END
+
+#### select reads the answer as read does
+t() { printf "$1" | { v=old; REPLY=before; select v in a b; do echo "<$REPLY> $v"; done 2> /dev/null; echo "$? [$REPLY] [$v]"; }; }
+t ''
+t '1\n2'
+t '\n1\n'
+t '1\n9\nx\n'
+t ' 2 \n'
+t 'a\\\\b\n'
+t '1\\\\\n2\n'
+unset REPLY; select v in a; do :; done < /dev/null 2> /dev/null; echo "${REPLY-unset}"
+unset REPLY; select v in a; do :; done <&- 2> /dev/null; echo "${REPLY-unset}"
+(readonly REPLY=k; select v in a b; do echo in; break; done <<< 1 2> /dev/null; echo "$? $REPLY")
+IFS=1; select v in a b; do echo "<$REPLY> $v"; break; done <<< 1 2> /dev/null
+## STDOUT:
+
+1 [] [old]
+<1> a
+
+1 [2] [a]
+<1> a
+
+1 [] [a]
+<1> a
+<9> 
+<x> 
+
+1 [] []
+< 2 > b
+
+1 [] [b]
+<a\b> 
+
+1 [] []
+<1\> 
+<2> b
+
+1 [] [b]
+
+
+
+unset
+
+1 k
+<1> a
+## END

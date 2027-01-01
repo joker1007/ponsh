@@ -363,13 +363,15 @@ impl<'a> Printer<'a> {
                 &line[tabs..]
             }
         };
-        for line in heredoc
-            .body
-            .span
-            .bytes(self.source)
-            .split_inclusive(|&byte| byte == b'\n')
-        {
-            self.out.extend_from_slice(stripped(line));
+        let body = heredoc.body.span.bytes(self.source);
+        let mut continues = false;
+        for line in body.split_inclusive(|&byte| byte == b'\n') {
+            // The tabs are within a line if the one before goes on in this one.
+            self.out
+                .extend_from_slice(if continues { line } else { stripped(line) });
+            let text = line.strip_suffix(b"\n").unwrap_or(line);
+            let backslashes = text.iter().rev().take_while(|&&byte| byte == b'\\');
+            continues = !heredoc.quoted && backslashes.count() % 2 == 1;
         }
         self.out
             .extend_from_slice(stripped(heredoc.terminator.bytes(self.source)));
