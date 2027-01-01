@@ -1,8 +1,9 @@
 //! Arithmetic expressions, by example and against values computed another way.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use ponsh_expand::arith::{ArithError, Env, Expr, eval_text};
+use ponsh_expand::arith::{ArithError, Element, Env, Expr, eval_text};
 use proptest::prelude::*;
 
 #[derive(Default)]
@@ -21,6 +22,18 @@ impl Env for Vars {
     fn get(&mut self, name: &str, subscript: Option<&[u8]>) -> Result<Option<Vec<u8>>, ArithError> {
         let key = self.key(name, subscript)?;
         Ok(self.0.get(&key).cloned())
+    }
+
+    fn get_to_update<'s>(
+        &mut self,
+        name: &str,
+        subscript: &'s [u8],
+    ) -> Result<Element<'s>, ArithError> {
+        let index = eval_text(subscript, self)?.to_string().into_bytes();
+        Ok(Element {
+            value: self.get(name, Some(&index))?,
+            subscript: Cow::Owned(index),
+        })
     }
 
     fn set(&mut self, name: &str, subscript: Option<&[u8]>, value: i64) -> Result<(), ArithError> {
@@ -85,6 +98,11 @@ fn expressions_evaluate_as_in_bash() {
         ("x = y = 3, x + y", 6),
         ("a[1] = 4, a[0 + 1] * 2", 8),
         ("x = 7, x <<= 2, x", 28),
+        ("a[i++] += 5, a[0] * 10 + i", 51),
+        ("a[i++]++, a[0] * 10 + i", 11),
+        ("--a[i++], a[0] * 10 + i", -9),
+        ("a[i] += i = 2, a[0] * 10 + a[2]", 20),
+        ("a[i] = i = 2, a[0] * 10 + a[2]", 2),
         ("1 || (x = 9), x", 0),
         ("0 && (x = 9), x", 0),
         ("1 ? 2 : (x = 9), x", 0),

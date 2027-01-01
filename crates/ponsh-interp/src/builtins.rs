@@ -16,6 +16,7 @@ use crate::shell::{Exec, Flow, Shell, TrapStatus};
 use crate::targets::{Assigned, Referent, Target, invalid_name, no_variable};
 use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int};
 use crate::vars::{Hidden, Value, Var};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 mod complete;
@@ -1169,12 +1170,17 @@ fn unset_referent(
             };
             // The subscript may run commands, so it is left alone if there is nothing to remove.
             let var = shell.vars.get(&array);
-            let removes = var.is_some_and(|var| var.value.is_some() && !var.readonly);
-            if !removes || shell.expands_once() {
-                return shell.unset(&array, Some(&subscript));
+            let removes = var.is_some_and(|var| !var.readonly);
+            let key = if !removes || shell.expands_once() {
+                Cow::Borrowed(subscript.as_slice())
+            } else {
+                shell.expand_subscript(&subscript)?
+            };
+            match shell.unset(&array, Some(&key)) {
+                // As in bash, it is no error here that the variable is no array.
+                Err(error) if error.is_name() => Ok(()),
+                result => result,
             }
-            let key = shell.expand_subscript(&subscript)?;
-            shell.unset(&array, Some(&key))
         }
         Referent::Unbound(reference) => shell.unset(&reference, None),
         Referent::Circle => shell.unset(name, None),

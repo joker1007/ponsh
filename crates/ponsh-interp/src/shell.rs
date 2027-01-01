@@ -9,7 +9,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::rc::Rc;
 use std::time::Instant;
 
-use ponsh_expand::arith::{self, ArithError, Expr};
+use ponsh_expand::arith::{self, ArithError, Element, Expr};
 use ponsh_expand::split::Ifs;
 use ponsh_pattern::Charset;
 use ponsh_syntax::ast::{CaseChange, Command, HereDoc, ListItem, RedirectTarget};
@@ -457,6 +457,24 @@ pub(crate) struct Shopts {
 pub(crate) enum Key {
     Index(i64),
     Text(Bytes),
+}
+
+/// What [`Shell::find_element`] found for a name and a subscript.
+struct FoundElement {
+    /// The value; `None` if the element is not set.
+    value: Option<Bytes>,
+    place: Place,
+}
+
+/// Where a subscript leads.
+#[derive(Clone, Copy)]
+enum Place {
+    /// The subscript was evaluated, to this index.
+    Index(i64),
+    /// The subscript is itself the key of an associative array.
+    Key,
+    /// The name is a reference that leads to no variable, so the subscript was not looked at.
+    Nowhere,
 }
 
 /// A shell: its variables, functions, options and what it is doing.
@@ -1299,18 +1317,11 @@ impl Shell {
         subscript: &[u8],
         top: Option<i64>,
     ) -> Result<Key, ArithError> {
-        let (associative, top) = match self.vars.get(name) {
-            Some(var) => match &var.value {
-                Some(Value::Assoc(_)) => (true, None),
-                Some(Value::Indexed(elements)) => (false, elements.keys().next_back().copied()),
-                // One that is only declared is taken for an empty string.
-                Some(Value::Scalar(_)) | None => (false, top),
-            },
-            None => (false, None),
-        };
-        if associative {
+        let var = self.vars.get(name);
+        if matches!(var, Some(var) if matches!(var.value, Some(Value::Assoc(_)))) {
             return Ok(Key::Text(subscript.to_vec()));
         }
+        let exists = var.is_some();
         if matches!(subscript, b"@" | b"*") {
             return Err(ArithError::refused(format!(
                 "{name}[{}]: bad array subscript",
@@ -1321,7 +1332,15 @@ impl Shell {
         if index >= 0 {
             return Ok(Key::Index(index));
         }
-        // A negative index counts back from one past the last element.
+        // A negative index counts back from one past the last element, which the subscript may
+        // have added. As in bash, it does not make a variable that was not there.
+        let var = self.vars.get(name).filter(|_| exists);
+        let top = var.and_then(|var| match &var.value {
+            Some(Value::Indexed(elements)) => elements.keys().next_back().copied(),
+            // One that is only declared is taken for an empty string.
+            Some(Value::Scalar(_)) | None => top,
+            Some(Value::Assoc(_)) => None,
+        });
         match top.and_then(|top| top.checked_add(index + 1)) {
             Some(index) if index >= 0 => Ok(Key::Index(index)),
             _ => Err(ArithError::refused(format!(
@@ -1337,6 +1356,11 @@ impl Shell {
         name: &str,
         subscript: &[u8],
     ) -> Result<Option<Bytes>, ArithError> {
+        Ok(self.find_element(name, subscript)?.value)
+    }
+
+    /// The element of `name` that `subscript` names, and what the subscript turned out to be.
+    fn find_element(&mut self, name: &str, subscript: &[u8]) -> Result<FoundElement, ArithError> {
         if let Some(items) = self.dynamic_array(name) {
             let index = self.index(subscript)?;
             let found = usize::try_from(index)
@@ -1346,24 +1370,37 @@ impl Shell {
                     let back = usize::try_from(index.unsigned_abs()).ok()?;
                     items.len().checked_sub(back)
                 });
-            return Ok(found.and_then(|index| items.into_iter().nth(index)));
+            let place = found.and_then(|found| i64::try_from(found).ok());
+            let value = found.and_then(|found| items.into_iter().nth(found));
+            let place = Place::Index(place.unwrap_or(index));
+            return Ok(FoundElement { value, place });
         }
-        if self.vars.is_reference(name) {
-            return match self.referred(name) {
-                Some(target) => self.element(&target, subscript),
-                None => Ok(None),
-            };
-        }
-        let key = self.key(name, subscript)?;
-        let Some(value) = self.vars.get(name).and_then(|var| var.value.as_ref()) else {
-            return Ok(None);
+        let exists = match self.vars.get(name) {
+            Some(var) if var.nameref => {
+                return match self.referred(name) {
+                    Some(target) => self.find_element(&target, subscript),
+                    None => Ok(FoundElement {
+                        value: None,
+                        place: Place::Nowhere,
+                    }),
+                };
+            }
+            var => var.is_some(),
         };
-        Ok(match (value, key) {
-            (Value::Scalar(text), Key::Index(0)) => Some(text.clone()),
-            (Value::Indexed(elements), Key::Index(index)) => elements.get(&index).cloned(),
-            (Value::Assoc(elements), Key::Text(key)) => elements.get(&key).cloned(),
+        let key = self.key(name, subscript)?;
+        let place = match key {
+            Key::Index(index) => Place::Index(index),
+            Key::Text(_) => Place::Key,
+        };
+        // As in bash, a variable that the subscript has created is not seen yet.
+        let var = self.vars.get(name).filter(|_| exists);
+        let value = match (var.and_then(|var| var.value.as_ref()), key) {
+            (Some(Value::Scalar(text)), Key::Index(0)) => Some(text.clone()),
+            (Some(Value::Indexed(elements)), Key::Index(index)) => elements.get(&index).cloned(),
+            (Some(Value::Assoc(elements)), Key::Text(key)) => elements.get(&key).cloned(),
             _ => None,
-        })
+        };
+        Ok(FoundElement { value, place })
     }
 
     /// Applies the attributes of `var` to a value about to be assigned to it.
@@ -1417,6 +1454,10 @@ impl Shell {
     ) -> Result<(), ArithError> {
         match self.vars.get(name) {
             Some(var) if var.readonly => {
+                if let Some(subscript) = subscript {
+                    // As in bash, the subscript has its effects, and its errors, before that.
+                    self.key_in(name, subscript, Some(0))?;
+                }
                 return Err(ArithError::refused(format!("{name}: readonly variable")));
             }
             Some(_) => {}
@@ -1614,7 +1655,8 @@ impl Shell {
     }
 
     /// Removes the variable `name`, or its element `subscript`. An error is that the variable is
-    /// read-only, or one in the expression of the subscript.
+    /// read-only, or one in the expression of the subscript. It is one of a name if the variable
+    /// is no array and the element is another than the first.
     pub(crate) fn unset(&mut self, name: &str, subscript: Option<&[u8]>) -> Result<(), ArithError> {
         if self.vars.get(name).is_some_and(|var| var.readonly) {
             return Err(ArithError::new(format!(
@@ -1630,8 +1672,20 @@ impl Shell {
             self.vars.unset(name);
             return Ok(());
         }
-        if self.vars.get(name).is_none_or(|var| var.value.is_none()) {
+        let Some(var) = self.vars.get(name) else {
             // There is nothing that the subscript would be one of.
+            return Ok(());
+        };
+        if !matches!(var.value, Some(Value::Indexed(_) | Value::Assoc(_))) {
+            if subscript.is_empty() {
+                return Ok(());
+            }
+            // As in bash, element 0 of a variable that is no array is the variable. This is so
+            // even if the subscript has made it an array, and then nothing else can be removed.
+            if self.index(subscript)? != 0 {
+                return Err(ArithError::name(format!("{name}: not an array variable")));
+            }
+            self.vars.unset(name);
             return Ok(());
         }
         let key = self.key(name, subscript)?;
@@ -1641,9 +1695,6 @@ impl Shell {
             }
             (Some(Value::Assoc(elements)), Key::Text(key)) => {
                 elements.remove(&key);
-            }
-            (Some(Value::Scalar(_)), Key::Index(0)) => {
-                self.vars.unset(name);
             }
             _ => {}
         }
@@ -1716,6 +1767,27 @@ impl arith::Env for Shell {
             return Err(ArithError::unset(name));
         }
         Ok(value)
+    }
+
+    fn get_to_update<'s>(
+        &mut self,
+        name: &str,
+        subscript: &'s [u8],
+    ) -> Result<Element<'s>, ArithError> {
+        // Found before the subscript runs any commands.
+        if self.options.nounset && !self.has_value(name) {
+            return Err(ArithError::unset(name));
+        }
+        let FoundElement { value, place } = self.find_element(name, subscript)?;
+        let subscript = match place {
+            // A constant stands for the same element every time.
+            Place::Index(index) if !subscript.iter().all(u8::is_ascii_digit) => {
+                Cow::Owned(int_bytes(index))
+            }
+            // Nothing was evaluated for the last two.
+            Place::Index(_) | Place::Key | Place::Nowhere => Cow::Borrowed(subscript),
+        };
+        Ok(Element { value, subscript })
     }
 
     fn set(&mut self, name: &str, subscript: Option<&[u8]>, value: i64) -> Result<(), ArithError> {

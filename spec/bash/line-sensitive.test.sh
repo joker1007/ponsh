@@ -545,3 +545,18 @@ eval "[[ $'\\u00e9' == é ]]"; echo "$?"
 0
 1
 ## END
+
+#### an error in the subscript of a read-only array ends the line
+x=(1 2 3); readonly x
+x[-9]=5; echo not reached
+echo $?
+x[@]=5; echo not reached
+echo $?
+read 'x[-9]' <<< 5; echo $?
+echo "${x[*]}"
+## STDOUT:
+1
+1
+1
+1 2 3
+## END
