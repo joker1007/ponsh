@@ -9,6 +9,7 @@ use ponsh_sys::{
     Wait, WaitStatus,
 };
 
+use crate::exec::read_to_end;
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Exec, Flow, Shell};
 use crate::util::describe;
@@ -31,6 +32,27 @@ const SHELL_SIGNALS: [i32; 6] = [
     ponsh_sys::SIGTTIN,
     ponsh_sys::SIGTTOU,
 ];
+
+/// How a process ends that dies of the interrupt key.
+const INTERRUPTED: WaitStatus = WaitStatus::Signaled(ponsh_sys::SIGINT);
+
+/// What the processes of a command in the foreground made of the interrupt key. It is known in
+/// which order they ended only as far as the shell had to wait for them.
+#[derive(Debug, Default)]
+struct Ends {
+    /// The status of the last one that the shell had to wait for after the key was hit.
+    last: Option<WaitStatus>,
+    /// Whether any died of the key.
+    any: bool,
+}
+
+impl Ends {
+    /// Whether the command as a whole counts as ended by the key. If nothing is known of the
+    /// order, one process is enough: a loop that cannot be stopped is worse than one that ends.
+    fn by_interrupt(&self) -> bool {
+        self.last.map_or(self.any, |last| last == INTERRUPTED)
+    }
+}
 
 /// One process of a job.
 #[derive(Debug, Clone, Copy)]
@@ -683,6 +705,7 @@ impl Shell {
         );
         let _ = match signal {
             ponsh_sys::SIGINT if self.interactive => ponsh_sys::catch_signal(signal),
+            ponsh_sys::SIGINT => ponsh_sys::set_disposition(signal, Disposition::Held),
             ponsh_sys::SIGQUIT | ponsh_sys::SIGTERM if self.interactive => {
                 ponsh_sys::set_disposition(signal, Disposition::Ignore)
             }
@@ -824,25 +847,82 @@ impl Shell {
         &mut self,
         processes: impl IntoIterator<Item = Process>,
     ) -> Vec<i32> {
-        let mut interrupted = false;
-        let statuses = processes
-            .into_iter()
-            .map(|process| {
-                let status = process
-                    .status
-                    .unwrap_or_else(|| self.wait_process(process.pid));
-                interrupted |= status == WaitStatus::Signaled(ponsh_sys::SIGINT);
-                status.code()
-            })
-            .collect();
-        // As in bash the interrupt key is for the programs that run: one that made something
-        // else of it and went on keeps the shell from dying of it too. A job in a group of its
-        // own is no such program: the key reaches it alone.
-        if self.ending_armed && !interrupted && ponsh_sys::is_ending(ponsh_sys::SIGINT) {
+        // Without an `EXIT` trap the key has ended the shell already if it came before this: a
+        // program that was not there yet has not got it, and would be waited for to its end.
+        self.end_if_told();
+        let mut ends = Ends::default();
+        let (statuses, interrupted) = self.hold_interrupt(|shell| {
+            let wait = |process| shell.wait_in_order(process, &mut ends).code();
+            processes.into_iter().map(wait).collect()
+        });
+        // As in bash the interrupt key is for the programs that run: if the one that ends last
+        // makes something else of it, the shell does not die of it either. A job in a group of
+        // its own is no such program: the key reaches it alone.
+        if ends.by_interrupt() {
+            if interrupted {
+                ponsh_sys::die_of(ponsh_sys::SIGINT);
+            }
+        } else if self.ending_armed && ponsh_sys::is_ending(ponsh_sys::SIGINT) {
             ponsh_sys::forget_pending(ponsh_sys::SIGINT);
         }
         self.end_if_told();
         statuses
+    }
+
+    /// Waits for `process` if its status is not known yet, and returns that. Notes in `ends` what
+    /// it says about the interrupt key.
+    fn wait_in_order(&mut self, process: Process, ends: &mut Ends) -> WaitStatus {
+        let interrupted = self.is_interrupt_held();
+        let ended = match process.status {
+            None if interrupted => ponsh_sys::poll(process.pid).ok().flatten(),
+            known => known,
+        };
+        let status = ended.unwrap_or_else(|| self.wait_process(process.pid));
+        ends.any |= status == INTERRUPTED;
+        // One that had ended by the time the process before it did is not the last. Nor is one
+        // that ended before the key was hit.
+        if ended.is_none() && self.is_interrupt_held() {
+            ends.last = Some(status);
+        }
+        status
+    }
+
+    /// Whether the interrupt key was hit while a script waits for what it runs in its own group,
+    /// and is to be looked at when that has ended.
+    fn is_interrupt_held(&self) -> bool {
+        if self.ending_armed {
+            ponsh_sys::is_ending(ponsh_sys::SIGINT) && ponsh_sys::is_pending(ponsh_sys::SIGINT)
+        } else {
+            ponsh_sys::is_interrupt_held()
+        }
+    }
+
+    /// Runs `wait`, during which the interrupt key does not end a script at once. Returns whether
+    /// it came, which is for the caller to judge. With an `EXIT` trap that is not told here: the
+    /// shell takes note of the key all the time then, as [`Shell::is_told_to_end`] has it.
+    fn hold_interrupt<T>(&mut self, wait: impl FnOnce(&mut Self) -> T) -> (T, bool) {
+        if self.ending_armed {
+            // A signal may run the trap in the middle of the wait, which the key has to end.
+            return (wait(self), false);
+        }
+        ponsh_sys::hold_interrupt(|| wait(self))
+    }
+
+    /// Reads all that `pid`, the process of a command substitution, writes to the pipe `read`,
+    /// and waits for it to end. Returns its exit status too.
+    ///
+    /// As in bash, the interrupt key ends the shell once the process has ended, whatever that made
+    /// of it, but does not wait for others that still have the pipe. Only if the process has closed
+    /// its output before, it is as with any other.
+    pub(crate) fn collect_output(&mut self, read: Fd, pid: Pid) -> (Vec<u8>, i32) {
+        let output = ponsh_sys::read_from_child(read, pid, || read_to_end(read));
+        if self.is_told_to_end() {
+            ponsh_sys::discard_until_end(read, pid);
+            self.end_if_told();
+        }
+        ponsh_sys::close(read);
+        let statuses = self.wait_foreground([Process::new(pid)]);
+        (output, statuses.last().copied().unwrap_or(0))
     }
 
     /// Waits for the child `pid` to end. A signal that ends the shell does so at once, but for
@@ -894,7 +974,7 @@ impl Shell {
             && job
                 .processes
                 .iter()
-                .any(|process| process.status == Some(WaitStatus::Signaled(ponsh_sys::SIGINT)));
+                .any(|process| process.status == Some(INTERRUPTED));
         match job.state() {
             State::Stopped(_) => {
                 if self.interactive

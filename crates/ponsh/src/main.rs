@@ -403,6 +403,13 @@ fn read_script(name: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Failure> {
 }
 
 fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
+    let interactive = matches!(
+        invocation.origin,
+        Origin::Terminal | Origin::InteractiveCommandString
+    );
+    if !interactive {
+        let _ = ponsh_sys::set_unless_ignored(ponsh_sys::SIGINT, ponsh_sys::Disposition::Held);
+    }
     // The main thread keeps every signal blocked, so that they all arrive here. What the
     // shell's parent had blocked stays blocked, for the shell and for what it starts.
     ponsh_sys::restore_signals(inherited);
@@ -416,10 +423,6 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
         shell.set_login();
     }
     // What such a shell turns on by itself can be turned off on the command line.
-    let interactive = matches!(
-        invocation.origin,
-        Origin::Terminal | Origin::InteractiveCommandString
-    );
     if interactive {
         shell.set_interactive();
     }
