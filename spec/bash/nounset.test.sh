@@ -257,3 +257,16 @@ echo "${a-unset} $b"
 1
 unset 3
 ## END
+
+#### set -u and compound assignments to elements
+try() { (set -u; x=(1 2 3); i=0; trap 'echo "$i ${x[*]}"' EXIT; (($1))) 2> /dev/null; }
+for e in 'x[i++] += 1' 'x[i++]++' 'x[9]++' 'x[u] += 1' 'x[i++] += u' 'y[i++]++' 'y[i++] += 1'; do try "$e"; done; true
+## STDOUT:
+1 2 2 3
+1 2 2 3
+0 1 2 3 1
+0 1 2 3
+1 1 2 3
+0 1 2 3
+0 1 2 3
+## END

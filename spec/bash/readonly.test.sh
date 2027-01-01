@@ -501,3 +501,50 @@ in
 3
 3
 ## END
+
+#### the subscript of a read-only array is evaluated before the assignment is refused
+a=(1 2); readonly a; i=0
+eval 'a[i++]=5' 2> /dev/null; echo $i
+{ ((a[i++] = i)); echo $i; read 'a[i++]' <<< 5; echo $i; printf -v 'a[i++]' 5; echo $i; } 2> /dev/null
+declare 'a[i++]=5' 2> /dev/null; echo $i; unset 'a[i++]' 2> /dev/null; echo $i
+{ declare -n r='a[i++]'; ((r = 5)); echo "$i ${a[*]}"; } 2> /dev/null
+## STDOUT:
+1
+2
+3
+4
+4
+4
+5 1 2
+## END
+
+#### an error in the subscript of a read-only array
+x=(1 2 3); readonly x
+for e in -9 @ '*'; do
+  eval "x[$e]=5" 2> /dev/null; echo $?
+  read "x[$e]" 2> /dev/null <<< 5; echo $?
+  printf -v "x[$e]" 5 2> /dev/null; echo $?
+done
+for e in 1/0 -9 @; do
+  (eval "x[$e]=5"; exit 9) 2> /dev/null; echo $?
+done
+(read 'x[1/0]' <<< 5; echo not reached) 2> /dev/null; echo $?
+(printf -v 'x[1/0]' 5; echo not reached) 2> /dev/null; echo $?
+declare 'x[1/0]=5' 2> /dev/null; echo "$? ${x[*]}"
+## STDOUT:
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1 1 2 3
+## END

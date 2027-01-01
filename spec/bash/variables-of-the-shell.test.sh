@@ -242,3 +242,17 @@ d
 + DIRSTACK=1
 + true
 ## END
+
+#### the arrays of the shell in compound assignments evaluate the subscript once
+i=0; ((PIPESTATUS[i++] += 1)); echo $i; ((PIPESTATUS[i++ + 9]++)); echo $i
+pushd / > /dev/null; i=0; ((DIRSTACK[1] = 5)); ((DIRSTACK[++i] += 2)); echo "$i ${DIRSTACK[1]}"
+((DIRSTACK[-1]++)); echo "${DIRSTACK[1]}"; ((DIRSTACK[i++ + 9]++)); echo "$i"
+true | false; ((PIPESTATUS[-1] += 1)); echo $?
+## STDOUT:
+1
+2
+1 7
+8
+2
+0
+## END

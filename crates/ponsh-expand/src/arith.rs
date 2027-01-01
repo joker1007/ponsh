@@ -2,6 +2,7 @@
 //!
 //! Values are 64-bit signed integers and overflow wraps, as in bash.
 
+use std::borrow::Cow;
 use std::fmt;
 
 /// An error in an arithmetic expression.
@@ -110,6 +111,16 @@ impl std::error::Error for ArithError {}
 
 type Result<T> = std::result::Result<T, ArithError>;
 
+/// An element of an array that an expression is about to assign.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Element<'s> {
+    /// The value it has now; `None` when unset.
+    pub value: Option<Vec<u8>>,
+    /// A subscript that names this element, whatever the expression does before it assigns, and
+    /// that has no effects.
+    pub subscript: Cow<'s, [u8]>,
+}
+
 /// The variables an expression reads and assigns.
 pub trait Env {
     /// The value of `name`, or of its element `subscript`; `None` when unset.
@@ -121,6 +132,14 @@ pub trait Env {
     ///
     /// Returns an error when the shell forbids the read, as with `set -u`.
     fn get(&mut self, name: &str, subscript: Option<&[u8]>) -> Result<Option<Vec<u8>>>;
+
+    /// Reads the element `subscript` of `name` as [`Env::get`] does, for an expression that then
+    /// assigns to it with the subscript that is returned. So the effects of `subscript` come once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the shell forbids the read, or the subscript cannot be evaluated.
+    fn get_to_update<'s>(&mut self, name: &str, subscript: &'s [u8]) -> Result<Element<'s>>;
 
     /// Assigns `value` to `name`, or to its element `subscript`.
     ///
@@ -280,17 +299,34 @@ fn plain_decimal(text: &[u8]) -> Option<i64> {
 }
 
 fn read(variable: &Variable, env: &mut dyn Env, depth: u32) -> Result<i64> {
-    let Some(text) = env.get(&variable.name, variable.subscript.as_deref())? else {
+    let text = env.get(&variable.name, variable.subscript.as_deref())?;
+    value_of(text, env, depth)
+}
+
+/// Reads `variable`, which is to be assigned next. Returns its value, and the subscript to assign
+/// with if it is an element.
+fn read_to_update<'v>(
+    variable: &'v Variable,
+    env: &mut dyn Env,
+    depth: u32,
+) -> Result<(i64, Option<Cow<'v, [u8]>>)> {
+    let Some(subscript) = &variable.subscript else {
+        return Ok((read(variable, env, depth)?, None));
+    };
+    let element = env.get_to_update(&variable.name, subscript)?;
+    let value = value_of(element.value, env, depth)?;
+    Ok((value, Some(element.subscript)))
+}
+
+/// The value of a variable that holds `text`.
+fn value_of(text: Option<Vec<u8>>, env: &mut dyn Env, depth: u32) -> Result<i64> {
+    let Some(text) = text else {
         return Ok(0);
     };
     if depth >= MAX_REFERENCE_DEPTH {
         return Err(ArithError::new("expression recursion level exceeded"));
     }
     eval_text_at(&text, env, depth + 1)
-}
-
-fn write(variable: &Variable, value: i64, env: &mut dyn Env) -> Result<()> {
-    env.set(&variable.name, variable.subscript.as_deref(), value)
 }
 
 fn eval(node: &Node, env: &mut dyn Env, depth: u32) -> Result<i64> {
@@ -324,24 +360,26 @@ fn eval(node: &Node, env: &mut dyn Env, depth: u32) -> Result<i64> {
             }
         }
         Node::Assign(operator, variable, value) => {
-            let value = match operator {
-                None => eval(value, env, depth)?,
-                Some(operator) => {
-                    let current = read(variable, env, depth)?;
-                    apply(*operator, current, eval(value, env, depth)?)?
-                }
-            };
-            write(variable, value, env)?;
-            value
+            if let Some(operator) = operator {
+                let (current, subscript) = read_to_update(variable, env, depth)?;
+                let value = apply(*operator, current, eval(value, env, depth)?)?;
+                env.set(&variable.name, subscript.as_deref(), value)?;
+                value
+            } else {
+                // The subscript comes after the value here, as in bash.
+                let value = eval(value, env, depth)?;
+                env.set(&variable.name, variable.subscript.as_deref(), value)?;
+                value
+            }
         }
         Node::Step {
             variable,
             delta,
             prefix,
         } => {
-            let old = read(variable, env, depth)?;
+            let (old, subscript) = read_to_update(variable, env, depth)?;
             let new = old.wrapping_add(*delta);
-            write(variable, new, env)?;
+            env.set(&variable.name, subscript.as_deref(), new)?;
             if *prefix { new } else { old }
         }
         Node::Comma(left, right) => {

@@ -250,6 +250,17 @@ ran
 7
 ## END
 
+#### a reference to an element evaluates its subscript for each read and write of an expression
+a=(1 2 3); i=0; declare -n r='a[i++]'; ((r += 5)); echo "$i ${a[*]}"
+declare -n r='a[$(echo ran >&2; echo 1)]'; { ((r++)); ((r = 9)); } 2>&1; echo "${a[*]}"
+## STDOUT:
+2 1 6 3
+ran
+ran
+ran
+1 9 3
+## END
+
 #### a reference to an element is no array
 a=(1 2 3); declare -n r='a[1]'
 (r[0]=9; echo not reached) 2> /dev/null; echo $?

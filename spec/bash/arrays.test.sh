@@ -54,6 +54,161 @@ a=(1 2 3)
 echo "${a[1]} $(( a[0] + a[2] ))"
 ## stdout: 12 4
 
+#### a compound assignment in an expression evaluates the subscript once
+for operator in += -= '*=' /= %= '<<=' '>>=' '&=' ^= '|='; do
+  x=(7 2 3); i=0; echo "$operator $((x[i++] $operator 5)) $i ${x[*]}"
+done
+for w in a b a; do ((count[j++] += 1)); done; echo "$j ${count[*]}"
+declare -i n=5; i=0; ((n[i++] += 2)); declare -p n
+declare -a none; i=0; ((none[i++] += 2)); declare -p none
+declare -n r=x; x=(1 2 3); i=0; ((r[i++] += 5)); echo "$i ${x[*]}"
+## STDOUT:
++= 12 1 12 2 3
+-= 2 1 2 2 3
+*= 35 1 35 2 3
+/= 1 1 1 2 3
+%= 2 1 2 2 3
+<<= 224 1 224 2 3
+>>= 0 1 0 2 3
+&= 5 1 5 2 3
+^= 2 1 2 2 3
+|= 7 1 7 2 3
+3 1 1 1
+declare -ai n=([0]="7")
+declare -a none=([0]="2")
+1 6 2 3
+## END
+
+#### an increment in an expression evaluates the subscript once
+try() { x=(1 2 3); y=(2 1 0); i=0; echo "$1: $(($1)) $i ${x[*]}"; }
+for e in 'x[i++]++' '++x[i++]' 'x[i++]--' '--x[i++]' 'x[i+=1]++' 'x[y[i++]]++' 'x[x[i++]]++' \
+  'x[-i++ - 1]++' 'x[i++]++ + x[i++]' 'x[i++]++, x[i++]++' '1 ? x[i++]++ : x[i++]--' \
+  '0 ? x[i++]++ : x[i++]--' '0 && x[i++]++' '1 || x[i++]++' '1 && x[i++]++' 'x[9 + i++]++'
+do
+  try "$e"
+done
+x=(1 2 3); i=0; let 'x[i++]++'; echo "$i ${x[*]}"
+for ((x[i++]++; x[i++]++ < 0; )); do :; done; echo "$i ${x[*]}"
+[[ x[i=0,i++]++ -eq 2 ]]; echo "$? $i ${x[*]}"
+s=abcdef; i=0; echo "${s:x[i++]++:x[i++]--} $i ${x[*]}"
+i=0; echo "${x[y[i++]++]} $i ${y[*]}"
+i=0; declare -i n='x[i++]++'; echo "$n $i ${x[*]}"
+## STDOUT:
+x[i++]++: 1 1 2 2 3
+++x[i++]: 2 1 2 2 3
+x[i++]--: 1 1 0 2 3
+--x[i++]: 0 1 0 2 3
+x[i+=1]++: 2 1 1 3 3
+x[y[i++]]++: 3 1 1 2 4
+x[x[i++]]++: 2 1 1 3 3
+x[-i++ - 1]++: 3 1 1 2 4
+x[i++]++ + x[i++]: 3 2 2 2 3
+x[i++]++, x[i++]++: 2 2 2 3 3
+1 ? x[i++]++ : x[i++]--: 1 1 2 2 3
+0 ? x[i++]++ : x[i++]--: 1 1 0 2 3
+0 && x[i++]++: 0 0 1 2 3
+1 || x[i++]++: 1 0 1 2 3
+1 && x[i++]++: 1 1 2 2 3
+x[9 + i++]++: 0 1 1 2 3 1
+1 2 2 3
+3 2 3 4
+0 1 3 3 4
+def 2 4 2 4
+4 1 3 1 0
+4 1 5 2 4
+## END
+
+#### the subscript of a compound assignment comes before the value
+try() { x=(1 2 3); i=0; echo "$1: $(($1)) $i ${x[*]}"; }
+for e in 'x[i++] += i' 'x[i] += i++' 'x[i++] = i' 'x[i] = i++' 'x[i] = (i = 2)' 'x[i] += (i = 2)' \
+  'x[i++] += x[i++]' 'x[i++] += x[i++] += x[i++]' 'x[i++] = x[i++] = x[i++]' 'x[0] += x[0] = 9' \
+  'x[x[0]] += x[0] = 7' 'x[-1] += x[5] = 1' 'x[-1] = x[5] = 1'
+do
+  try "$e"
+done
+## STDOUT:
+x[i++] += i: 2 1 2 2 3
+x[i] += i++: 1 1 1 2 3
+x[i++] = i: 0 1 0 2 3
+x[i] = i++: 0 1 1 0 3
+x[i] = (i = 2): 2 2 1 2 2
+x[i] += (i = 2): 3 2 3 2 3
+x[i++] += x[i++]: 3 2 3 2 3
+x[i++] += x[i++] += x[i++]: 6 3 6 5 3
+x[i++] = x[i++] = x[i++]: 1 3 1 1 1
+x[0] += x[0] = 9: 10 0 10 2 3
+x[x[0]] += x[0] = 7: 9 0 7 9 3
+x[-1] += x[5] = 1: 4 0 1 2 4 1
+x[-1] = x[5] = 1: 1 0 1 2 3 1
+## END
+
+#### what an expression changed before its error stays
+x=(1 2 3); i=0
+for e in 'x[i++] += 1 / 0' 'x[i++] /= 0' 'x[i++] %= 0' 'x[0]++, x[i++] += 1 / 0'; do
+  let "$e" 2> /dev/null; echo "$? $i ${x[*]}"
+done
+readonly x; ((x[i++] += 1)) 2> /dev/null; echo "$? $i ${x[*]}"
+## STDOUT:
+1 1 1 2 3
+1 2 1 2 3
+1 3 1 2 3
+1 4 2 2 3
+1 5 2 2 3
+## END
+
+#### keys of an associative array in compound assignments
+declare -A h=([a b]=1); k='a b'; i=0
+((h[$k]++, h[a b] += 2)); echo "${h[a b]}"
+((h[i++]++, h[i++] += 5)); echo "${h[i++]} $i"
+for k in '$x' '$(echo ran >&2)' "'" '"' '`' '\' @ '*'; do ((h[$k] += 2, h[$k]++)); echo "$k ${h[$k]}"; done
+((h[$(echo ran >&2; echo c)] += 1)) 2>&1; ((h[$(echo ran >&2; echo c)]++)) 2>&1; echo "${h[c]}"
+((h[a] += h[b] = 3)); echo "${h[a]} ${h[b]}"
+declare -n r=h; ((r[i++] += 1)); echo "${h[i++]}"
+## STDOUT:
+4
+6 0
+$x 3
+$(echo ran >&2) 3
+' 3
+" 3
+` 3
+\ 3
+@ 3
+* 3
+ran
+ran
+2
+3 3
+7
+## END
+
+#### a subscript does not make the variable that it is for
+echo "$((a[(a[1] = 5) && 1])) ${a[*]}"
+echo "$((b[(b[1] = 5) && 1] += 2)) ${b[*]}"
+echo "${c[c[1] = 5, 1]-unset} ${c[*]}"
+[[ -v d[d[1]=5,1] ]]; echo "$? ${d[*]}"
+declare -a e; echo "$((e[(e[1] = 5) && 1]))"; f=7; echo "$((f[(f[1] = 5) && 1]))"
+## STDOUT:
+0 5
+2 2
+unset 5
+1 5
+5
+5
+## END
+
+#### a negative index counts from the last element when the subscript has been evaluated
+a=(1 2); echo "${a[a[5] = 5, -1]}"; a[a[7]=7,-1]=x; echo "${a[*]}"
+a=(1 2); ((a[a[5] = 5, -1]++)); echo "${a[*]}"; unset "a[a[9]=9,-1]"; echo "${a[*]}"
+a=7; echo "$((a[a[5] = 5, -1] += 1)) ${a[*]}"
+## STDOUT:
+5
+1 2 5 x
+1 2 6
+1 2 6
+6 7 2 6
+## END
+
 #### read into an array
 read -ra words <<< 'a b  c'
 echo "${#words[@]}:${words[2]}"
@@ -63,3 +218,77 @@ echo "${#words[@]}:${words[2]}"
 mapfile -t lines < <(printf 'x\ny\n')
 echo "${#lines[@]} ${lines[1]}"
 ## stdout: 2 y
+
+#### unset takes only element 0 of a variable that is no array
+try() { unset "s[$1]" 2> /dev/null; echo "$1: $? $(declare -p s 2> /dev/null || echo gone)"; }
+for e in 0 1 -1 -2 's=9' 's[3]=2,-1' 's[3]=2,-4' 's[3]=2,3' 's[3]=2,1' 's[3]=2,0' 's[0]=4,0'; do
+  unset s; s=7; try "$e"
+  unset s; declare -i s; try "$e"
+done
+f() { local s=7; try 's[3]=2,-1'; }; unset s; s=global; f; echo "$s"
+unset s; s=7; declare -n r=s; unset 'r[s[3]=2,-1]' 2> /dev/null; echo "$? ${s[*]}"
+## STDOUT:
+0: 0 gone
+0: 0 gone
+1: 1 declare -- s="7"
+1: 1 declare -i s
+-1: 1 declare -- s="7"
+-1: 1 declare -i s
+-2: 1 declare -- s="7"
+-2: 1 declare -i s
+s=9: 1 declare -- s="9"
+s=9: 1 declare -i s="9"
+s[3]=2,-1: 1 declare -a s=([0]="7" [3]="2")
+s[3]=2,-1: 1 declare -ai s=([3]="2")
+s[3]=2,-4: 1 declare -a s=([0]="7" [3]="2")
+s[3]=2,-4: 1 declare -ai s=([3]="2")
+s[3]=2,3: 1 declare -a s=([0]="7" [3]="2")
+s[3]=2,3: 1 declare -ai s=([3]="2")
+s[3]=2,1: 1 declare -a s=([0]="7" [3]="2")
+s[3]=2,1: 1 declare -ai s=([3]="2")
+s[3]=2,0: 0 gone
+s[3]=2,0: 0 gone
+s[0]=4,0: 0 gone
+s[0]=4,0: 0 gone
+s[3]=2,-1: 1 declare -a s=([0]="7" [3]="2")
+global
+1 7 2
+## END
+
+#### unset with an empty subscript leaves a variable that is no array
+s=7; unset 's[]'; echo "$? $(declare -p s)"
+declare t; unset 't[]'; echo "$? $(declare -p t)"
+## STDOUT:
+0 declare -- s="7"
+0 declare -- t
+## END
+
+#### unset of a reference to an element of a variable that is no array
+for e in 0 1 -1 's[3]=2,-1' 's[3]=2,3' 's[3]=2,0' '$(echo ran >&2; echo 1)' '$(echo ran >&2; echo 0)'; do
+  for with in =7 ''; do
+    unset -n r; unset s; declare "s$with"; declare -n r="s[$e]"
+    unset r 2>&1; echo "$e: $? $(declare -p s 2> /dev/null || echo gone)"
+  done
+done
+## STDOUT:
+0: 0 gone
+0: 0 gone
+1: 0 declare -- s="7"
+1: 0 declare -- s
+-1: 0 declare -- s="7"
+-1: 0 declare -- s
+s[3]=2,-1: 0 declare -a s=([0]="7" [3]="2")
+s[3]=2,-1: 0 declare -a s=([3]="2")
+s[3]=2,3: 0 declare -a s=([0]="7" [3]="2")
+s[3]=2,3: 0 declare -a s=([3]="2")
+s[3]=2,0: 0 gone
+s[3]=2,0: 0 gone
+ran
+$(echo ran >&2; echo 1): 0 declare -- s="7"
+ran
+$(echo ran >&2; echo 1): 0 declare -- s
+ran
+$(echo ran >&2; echo 0): 0 gone
+ran
+$(echo ran >&2; echo 0): 0 gone
+## END
