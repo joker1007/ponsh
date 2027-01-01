@@ -2,7 +2,7 @@
 
 use ponsh_expand::split::Ifs;
 use ponsh_pattern::Charset;
-use ponsh_sys::{Fd, InputKind};
+use ponsh_sys::{Disposition, Fd, InputKind};
 
 use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant};
@@ -564,8 +564,8 @@ const DEADLY: [&str; 9] = [
 struct Typing {
     fd: Fd,
     modes: ponsh_sys::TerminalModes,
-    /// The signals that are held off meanwhile.
-    held: Vec<i32>,
+    /// The signals that are held off meanwhile, and what they did before.
+    held: Vec<(i32, Disposition)>,
 }
 
 impl Typing {
@@ -598,16 +598,18 @@ impl Typing {
     fn hold(&mut self) {
         let signals = DEADLY.into_iter().filter_map(ponsh_sys::signal_number);
         self.held = signals
-            .filter(|&signal| {
-                ponsh_sys::has_default_action(signal) && ponsh_sys::catch_signal(signal).is_ok()
+            .filter_map(|signal| {
+                let before = ponsh_sys::disposition(signal)?;
+                let deadly = matches!(before, Disposition::Default | Disposition::Held);
+                (deadly && ponsh_sys::catch_signal(signal).is_ok()).then_some((signal, before))
             })
             .collect();
     }
 
     /// Lets the signals act again. One that has come meanwhile ends the shell now.
     fn release(&mut self) {
-        for signal in std::mem::take(&mut self.held) {
-            let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Default);
+        for (signal, before) in std::mem::take(&mut self.held) {
+            let _ = ponsh_sys::set_disposition(signal, before);
             if ponsh_sys::is_pending(signal) {
                 let _ = ponsh_sys::set_terminal_modes(self.fd, &self.modes);
                 let _ = ponsh_sys::kill(ponsh_sys::pid(), signal);
@@ -619,7 +621,7 @@ impl Typing {
     fn is_over(&self) -> bool {
         self.held
             .iter()
-            .any(|&signal| ponsh_sys::is_pending(signal))
+            .any(|&(signal, _)| ponsh_sys::is_pending(signal))
     }
 }
 

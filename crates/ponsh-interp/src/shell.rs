@@ -581,6 +581,11 @@ pub struct Shell {
     pub(crate) traps_armed: bool,
     /// Whether signals that would end the shell are caught, for the `EXIT` trap to run first.
     pub(crate) ending_armed: bool,
+    /// Whether this process was made to run something in the background, and began by ignoring the
+    /// keys that end what is in the foreground. Traps of the shell it came from do not change that.
+    pub(crate) ignores_keys: bool,
+    /// Whether this process runs a command substitution of a shell with job control.
+    pub(crate) substitutes_with_jobs: bool,
     /// Whether this is an interactive shell that runs commands, which the interrupt key ends.
     /// [`Shell::interruptible`] says so.
     pub(crate) line_runs: bool,
@@ -757,6 +762,8 @@ impl Shell {
             call_stack: Vec::new(),
             traps_armed: false,
             ending_armed: false,
+            ignores_keys: false,
+            substitutes_with_jobs: false,
             line_runs: false,
             getopts_state: crate::builtins::GetoptsState::default(),
             loop_depth: 0,

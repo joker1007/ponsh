@@ -129,7 +129,10 @@ pub fn fork() -> io::Result<Fork> {
     // uses channels that the child never touches.
     let pid = unsafe { libc::fork() };
     match check(pid)? {
-        0 => Ok(Fork::Child),
+        0 => {
+            UNHEEDED.store(false, Ordering::Relaxed);
+            Ok(Fork::Child)
+        }
         pid => Ok(Fork::Parent(pid)),
     }
 }
@@ -307,6 +310,15 @@ pub fn wait_any() -> io::Result<(Pid, WaitStatus)> {
 /// Returns the system's error, such as `ECHILD` when there is no child.
 pub fn poll_any() -> io::Result<Option<(Pid, WaitStatus)>> {
     wait_with(-1, libc::WNOHANG)
+}
+
+/// Collects the child `pid` if it has already exited or been killed, without waiting for it.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `ECHILD` when `pid` is not a child of this process.
+pub fn poll(pid: Pid) -> io::Result<Option<WaitStatus>> {
+    wait_with(pid, libc::WNOHANG).map(|change| change.map(|(_, status)| status))
 }
 
 fn wait_with(pid: Pid, options: c_int) -> io::Result<Option<(Pid, WaitStatus)>> {
@@ -781,6 +793,24 @@ pub enum Disposition {
     Default,
     /// Nothing.
     Ignore,
+    /// It ends the process as by default, but one that comes during [`hold_interrupt`] is only
+    /// noted. For `SIGINT` alone.
+    Held,
+    /// Nothing, but it ends a child, and a program that the process starts or becomes. Calls that
+    /// it interrupts go on where the system can do that. For `SIGQUIT` alone.
+    Unheeded,
+}
+
+impl Disposition {
+    fn handler(self) -> libc::sighandler_t {
+        let handler: extern "C" fn(c_int) = match self {
+            Disposition::Default => return libc::SIG_DFL,
+            Disposition::Ignore => return libc::SIG_IGN,
+            Disposition::Held => end_unless_held,
+            Disposition::Unheeded => end_unless_unheeded,
+        };
+        handler as libc::sighandler_t
+    }
 }
 
 /// Sets what happens when `signal` arrives.
@@ -789,16 +819,167 @@ pub enum Disposition {
 ///
 /// Returns the system's error, such as `EINVAL` for a signal that cannot be changed.
 pub fn set_disposition(signal: i32, disposition: Disposition) -> io::Result<()> {
-    let handler = match disposition {
-        Disposition::Default => libc::SIG_DFL,
-        Disposition::Ignore => libc::SIG_IGN,
-    };
-    // SAFETY: SIG_DFL and SIG_IGN are valid handlers for any signal; no Rust code runs in
-    // signal context.
-    if unsafe { libc::signal(signal, handler) } == libc::SIG_ERR {
-        return Err(io::Error::last_os_error());
+    replace_disposition(signal, disposition).map(drop)
+}
+
+/// Does what [`set_disposition`] does, unless `signal` is ignored: then whoever started the
+/// process wants that. Signals have to be blocked, as by [`block_signals`], so that none comes
+/// before this is known.
+///
+/// # Errors
+///
+/// Returns the system's error, such as `EINVAL` for a signal that cannot be changed.
+pub fn set_unless_ignored(signal: i32, disposition: Disposition) -> io::Result<()> {
+    if replace_disposition(signal, disposition)? == libc::SIG_IGN {
+        set_disposition(signal, Disposition::Ignore)?;
     }
     Ok(())
+}
+
+/// Sets what happens when `signal` arrives, and returns the handler from before.
+fn replace_disposition(signal: i32, disposition: Disposition) -> io::Result<libc::sighandler_t> {
+    if disposition == Disposition::Unheeded {
+        UNHEEDED.store(true, Ordering::Relaxed);
+    }
+    // SAFETY: all-zero values are valid for sigaction to read or to overwrite, and the pointers
+    // are valid for the call. SIG_DFL and SIG_IGN are handlers for any signal; the others only use
+    // atomics and make system calls, which is async-signal-safe. With SA_RESTART a call that such
+    // a signal interrupts goes on.
+    unsafe {
+        let mut before: libc::sigaction = std::mem::zeroed();
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = disposition.handler();
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        check(libc::sigaction(signal, &raw const action, &raw mut before))?;
+        Ok(before.sa_sigaction)
+    }
+}
+
+/// What happens when `signal` arrives; `None` if it is caught by [`catch_signal`].
+#[must_use]
+pub fn disposition(signal: i32) -> Option<Disposition> {
+    // SAFETY: an all-zero sigaction is a valid value for the call to overwrite, and without
+    // a new action the call changes nothing.
+    let (asked, action) = unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        let asked = libc::sigaction(signal, std::ptr::null(), &raw mut action);
+        (asked, action)
+    };
+    let all = [
+        Disposition::Default,
+        Disposition::Ignore,
+        Disposition::Held,
+        Disposition::Unheeded,
+    ];
+    all.into_iter()
+        .find(|disposition| asked == 0 && disposition.handler() == action.sa_sigaction)
+}
+
+/// Whether [`hold_interrupt`] runs.
+static HOLDS_INTERRUPT: AtomicBool = AtomicBool::new(false);
+
+/// Whether an interrupt came while it did.
+static INTERRUPT_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The child whose output [`read_from_child`] reads, or 0, and where it reads that.
+static READ_CHILD: AtomicI32 = AtomicI32::new(0);
+static READ_FROM: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn end_unless_held(signal: c_int) {
+    if HOLDS_INTERRUPT.load(Ordering::Relaxed) {
+        INTERRUPT_HELD.store(true, Ordering::Relaxed);
+        return;
+    }
+    let child = READ_CHILD.load(Ordering::Relaxed);
+    if child != 0 {
+        discard_until_end(READ_FROM.load(Ordering::Relaxed), child);
+    }
+    end_in_handler(signal);
+}
+
+/// Whether this process has itself asked for [`Disposition::Unheeded`], and is not a child that
+/// has the handler from who did.
+static UNHEEDED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn end_unless_unheeded(signal: c_int) {
+    if !UNHEEDED.load(Ordering::Relaxed) {
+        end_in_handler(signal);
+    }
+}
+
+/// Has `signal` end the process as soon as the handler for it, which calls this, returns.
+fn end_in_handler(signal: c_int) {
+    // SAFETY: the functions take integers, SIG_DFL is a handler for any signal, and a handler may
+    // call them all.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::kill(libc::getpid(), signal);
+    }
+}
+
+/// Runs `read`, which reads what the child `pid` writes to the pipe `fd`. A `SIGINT` that is
+/// [`Disposition::Held`] and comes meanwhile ends the process as [`discard_until_end`] returns.
+pub fn read_from_child<T>(fd: Fd, pid: Pid, read: impl FnOnce() -> T) -> T {
+    READ_FROM.store(fd, Ordering::Relaxed);
+    // The handler runs on this thread: only the compiler could change the order.
+    compiler_fence(Ordering::SeqCst);
+    READ_CHILD.store(pid, Ordering::Relaxed);
+    compiler_fence(Ordering::SeqCst);
+    let result = read();
+    compiler_fence(Ordering::SeqCst);
+    READ_CHILD.store(0, Ordering::Relaxed);
+    result
+}
+
+/// Waits for the child `pid` to end, and meanwhile throws away what comes from `fd`, so that the
+/// child can write. Others may keep the pipe open for longer, which does not matter here. Returns
+/// early for a signal other than `SIGINT` that is caught by [`catch_ending`].
+///
+/// A signal handler may call this.
+pub fn discard_until_end(fd: Fd, pid: Pid) {
+    /// How many milliseconds may pass before it is seen that the child has ended.
+    const PATIENCE: c_int = 20;
+    let mut buffer = [0_u8; 4096];
+    let mut polled = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    while ending_signal_except(Some(libc::SIGINT)).is_none() {
+        // SAFETY: a null pointer for the status is allowed.
+        if unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } != 0 {
+            return;
+        }
+        // SAFETY: the pointers describe `polled`, which is one entry, and `buffer`.
+        unsafe {
+            if libc::poll(&raw mut polled, 1, PATIENCE) > 0
+                && libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) <= 0
+            {
+                // Nobody writes any more. A negative number is not looked at.
+                polled.fd = -1;
+            }
+        }
+    }
+}
+
+/// Whether a `SIGINT` has come since [`hold_interrupt`] began, which still runs.
+#[must_use]
+pub fn is_interrupt_held() -> bool {
+    INTERRUPT_HELD.load(Ordering::Relaxed)
+}
+
+/// Runs `wait`, during which a `SIGINT` that is [`Disposition::Held`] does not end the process.
+/// Returns whether one came. This is not for a `wait` that does so again.
+pub fn hold_interrupt<T>(wait: impl FnOnce() -> T) -> (T, bool) {
+    HOLDS_INTERRUPT.store(true, Ordering::Relaxed);
+    // The handler runs on this thread: only the compiler could change the order.
+    compiler_fence(Ordering::SeqCst);
+    let result = wait();
+    compiler_fence(Ordering::SeqCst);
+    HOLDS_INTERRUPT.store(false, Ordering::Relaxed);
+    compiler_fence(Ordering::SeqCst);
+    (result, INTERRUPT_HELD.swap(false, Ordering::Relaxed))
 }
 
 /// Returns whether the C library's `fnmatch` matches `text` against `pattern`, with the
@@ -1627,20 +1808,6 @@ pub fn forget_pending(signal: i32) {
     if let Some(flag) = flag {
         flag.store(false, Ordering::Relaxed);
     }
-}
-
-/// Whether `signal` does what the system has it do by default: it is neither caught nor
-/// ignored.
-#[must_use]
-pub fn has_default_action(signal: i32) -> bool {
-    // SAFETY: an all-zero sigaction is a valid value for the call to overwrite, and without
-    // a new action the call changes nothing.
-    let (asked, action) = unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        let asked = libc::sigaction(signal, std::ptr::null(), &raw mut action);
-        (asked, action)
-    };
-    asked == 0 && action.sa_sigaction == libc::SIG_DFL
 }
 
 /// The number of the signal of an alarm clock.

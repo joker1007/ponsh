@@ -17,7 +17,7 @@ use ponsh_syntax::ast::{
 use ponsh_sys::{Fd, Strings};
 
 use crate::builtins;
-use crate::exec::{read_stored_until_error, read_to_end};
+use crate::exec::read_stored_until_error;
 use crate::expand::bare_name;
 use crate::jobs::Launch;
 use crate::redirect::FIRST_PRIVATE_FD;
@@ -514,13 +514,11 @@ impl Shell {
         ponsh_sys::close(write);
         let output = match started {
             Ok(Started::Program) => {
-                let output = read_to_end(read);
-                self.end_if_told();
-                let statuses = self.wait_launch(launch, String::new);
-                statuses.map(|statuses| {
-                    self.status = statuses.last().copied().unwrap_or(0);
-                    Some(output)
-                })
+                let pid = launch.pids.last().copied();
+                let pid = pid.expect("the program is part of the launch");
+                let (output, status) = self.collect_output(read, pid);
+                self.status = status;
+                return Ok(Some(output));
             }
             Ok(Started::Refused) => {
                 self.status = 1;

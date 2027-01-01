@@ -11,8 +11,8 @@ use std::io;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::{
-    Fd, Handover, NotStarted, Pid, Setup, SignalMask, Strings, block_signals, check, kill,
-    restore_signals,
+    Fd, Handover, NotStarted, Pid, Setup, SignalMask, Strings, UNHEEDED, block_signals, check,
+    kill, restore_signals,
 };
 
 /// How long a program may take to start before the shell looks whether it was stopped. Most
@@ -49,8 +49,11 @@ pub(crate) fn spawn(
 ) -> Result<Pid, NotStarted> {
     let (arguments, environment) = (args.pointers(), env.pointers());
     let mut stack = Vec::<u8>::with_capacity(STACK);
-    // No handler of the shell may run in the new process, which has the same memory.
+    // No handler of the shell may run in the new process, which has the same memory, but for
+    // those that end the process. For this flag that one does, and the shell has no use for it
+    // while it blocks signals.
     let mask = block_signals();
+    let unheeded = UNHEEDED.swap(false, Ordering::Relaxed);
     let plan = Plan {
         path,
         arguments: &arguments,
@@ -101,6 +104,7 @@ pub(crate) fn spawn(
             }
         }
     });
+    UNHEEDED.store(unheeded, Ordering::Relaxed);
     restore_signals(&mask);
     result
 }

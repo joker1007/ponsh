@@ -219,6 +219,31 @@ fn the_interrupt_key_abandons_the_line_and_ends_programs() {
 }
 
 #[test]
+fn the_interrupt_key_ends_the_line_if_it_ends_any_part_of_a_pipeline() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("while true; do printf '<%s>' up; sleep 30 | :; done; echo not reached\r");
+    terminal.expect("<up>");
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    terminal.run("echo status:$?", "status:130");
+
+    // What makes nothing of the key, as a pager does, is waited for.
+    terminal.send(
+        "sleep 30 | sh -c 'trap \"\" INT; printf \"<%s>\" on; read x < /dev/tty; echo got:$x'; \
+         echo not:$((1))\r",
+    );
+    terminal.expect("<on>");
+    terminal.send(CTRL_C);
+    terminal.expect("^C");
+    terminal.send("line\r");
+    terminal.expect("got:line");
+    terminal.expect(PROMPT);
+    terminal.run("echo status:$?", "status:130");
+    assert!(!terminal.unseen().contains("not:1"));
+}
+
+#[test]
 fn a_program_is_stopped_and_continued() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

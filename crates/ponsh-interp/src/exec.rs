@@ -20,7 +20,7 @@ use ponsh_syntax::ast::{
     WordPartKind,
 };
 use ponsh_syntax::{Aliases, Lines, ParseError, ParseOptions, ReservedWords, Script, Span};
-use ponsh_sys::{Fd, Fork, Strings, Who};
+use ponsh_sys::{Disposition, Fd, Fork, Strings, Who};
 
 use crate::builtins;
 use crate::capture::Started;
@@ -120,6 +120,14 @@ fn assignment_text(assign: &Assign, text: &mut Bytes) {
 enum ErrTrap {
     Set,
     Unset,
+}
+
+/// Where a list is in what the shell runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// At the end of the argument of `-c`, where nothing comes after it.
+    End,
+    Amid,
 }
 
 /// Where a process that is made for one command gets its standard input from.
@@ -377,22 +385,43 @@ impl Shell {
     }
 
     /// Runs `items`, the last line of the argument of `-c`. As in bash, a program at its very end
-    /// takes the place of a shell with job control that has nothing left to do: in a group of
-    /// its own it would outlive a signal to the group of the shell, as `timeout` sends it.
+    /// takes the place of a shell that has nothing left to do: a signal for the process is then
+    /// one for the program.
     fn run_last_line(&mut self, chunk: &Chunk, items: &[ListItem]) -> Exec {
         let Some((last, before)) = items.split_last() else {
             return Ok(());
         };
         self.run_list(chunk, before)?;
-        self.replace_next = self.options.monitor
+        // As in bash, it does not do so right after a `&`, nor at the end of an `&&` or `||` with
+        // something before it on the line.
+        let given_up = match before.last() {
+            Some(before) => !before.background && last.list.rest.is_empty(),
+            None => true,
+        };
+        if last.background || !given_up {
+            return self.run_list(chunk, std::slice::from_ref(last));
+        }
+        self.run_and_or_at(chunk, &last.list, Place::End)?;
+        if self.traps_armed {
+            self.run_pending_traps()?;
+        }
+        Ok(())
+    }
+
+    /// Whether `pipeline`, with which the argument of `-c` ends, is a program for which the shell
+    /// has to do nothing any more.
+    fn gives_way_to(&self, pipeline: &Pipeline) -> bool {
+        let alone = if self.options.monitor {
+            // The program would not see to the jobs.
+            self.jobs.iter().all(|job| job.alive().is_empty())
+        } else {
+            pipeline.first.redirects.is_empty()
+        };
+        alone
             && !self.interactive
             && !self.subshell
-            && !last.background
-            && last.list.rest.is_empty()
-            && is_plain(&last.list.first)
+            && is_plain(pipeline)
             && self.traps.values().all(Vec::is_empty)
-            && self.jobs.iter().all(|job| job.alive().is_empty());
-        self.run_list(chunk, std::slice::from_ref(last))
     }
 
     /// Writes the lines of `source` up to `read` to standard error under `set -v`, but for those
@@ -552,7 +581,10 @@ impl Shell {
             let free =
                 ponsh_sys::signal_name(signal).is_some_and(|name| !self.traps.contains_key(name));
             if wanted && free {
-                if ponsh_sys::has_default_action(signal) {
+                if matches!(
+                    ponsh_sys::disposition(signal),
+                    Some(Disposition::Default | Disposition::Held)
+                ) {
                     let _ = ponsh_sys::catch_ending(signal);
                 }
             } else if ponsh_sys::is_ending(signal) {
@@ -560,7 +592,7 @@ impl Shell {
                 if free && came {
                     ponsh_sys::die_of(signal);
                 } else if free {
-                    let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Default);
+                    self.reset_signal(signal);
                 }
             }
         }
@@ -577,7 +609,7 @@ impl Shell {
         let mut found = None;
         for signal in ponsh_sys::ENDING_SIGNALS {
             if ponsh_sys::is_ending(signal) {
-                let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Default);
+                self.reset_signal(signal);
                 if ponsh_sys::release_ending(signal) {
                     ponsh_sys::forget_pending(signal);
                     found = found.or(Some(signal));
@@ -779,7 +811,14 @@ impl Shell {
         for name in caught {
             self.traps.remove(&name);
             if let Some(signal) = ponsh_sys::signal_number(&name) {
-                let _ = ponsh_sys::set_disposition(signal, ponsh_sys::Disposition::Default);
+                match signal {
+                    ponsh_sys::SIGINT | ponsh_sys::SIGQUIT if self.ignores_keys => {}
+                    // Only the shell itself pays no heed to this.
+                    ponsh_sys::SIGQUIT => {
+                        let _ = ponsh_sys::set_disposition(signal, Disposition::Default);
+                    }
+                    _ => self.reset_signal(signal),
+                }
                 // One that came before was for the shell, whose trap runs for it.
                 ponsh_sys::forget_pending(signal);
             }
@@ -873,8 +912,15 @@ impl Shell {
     }
 
     fn run_and_or(&mut self, chunk: &Chunk, list: &AndOrList) -> Exec {
+        self.run_and_or_at(chunk, list, Place::Amid)
+    }
+
+    fn run_and_or_at(&mut self, chunk: &Chunk, list: &AndOrList, place: Place) -> Exec {
         self.reap();
         let Some(final_index) = list.rest.len().checked_sub(1) else {
+            if place == Place::End && self.gives_way_to(&list.first) {
+                self.replace_next = true;
+            }
             return self.run_pipeline(chunk, &list.first);
         };
         self.tested(|shell| shell.run_pipeline(chunk, &list.first))?;
@@ -892,6 +938,9 @@ impl Shell {
             if index < final_index {
                 self.tested(|shell| shell.run_pipeline(chunk, pipeline))?;
             } else {
+                if place == Place::End && self.gives_way_to(pipeline) {
+                    self.replace_next = true;
+                }
                 self.run_pipeline(chunk, pipeline)?;
             }
         }
@@ -2857,6 +2906,7 @@ impl Shell {
                 ponsh_sys::close(read);
                 let _ = ponsh_sys::dup2(write, ponsh_sys::STDOUT);
                 ponsh_sys::close(write);
+                self.substitutes_with_jobs = self.background_takes_keys();
                 self.enter_subshell();
                 if !self.shopts.inherit_errexit {
                     self.options.errexit = false;
@@ -2871,10 +2921,7 @@ impl Shell {
             }
             Fork::Parent(pid) => {
                 ponsh_sys::close(write);
-                let mut output = read_to_end(read);
-                ponsh_sys::close(read);
-                let status = self.wait_process(pid).code();
-                self.end_if_told();
+                let (mut output, status) = self.collect_output(read, pid);
                 self.status = status;
                 self.substitution_status = Some(status);
                 finish_substitution(&mut output);
@@ -2975,6 +3022,10 @@ impl Shell {
         })?;
         match fork {
             Fork::Child => {
+                if !self.background_takes_keys() {
+                    self.ignore_keys();
+                }
+                self.substitutes_with_jobs = false;
                 ponsh_sys::close(ours);
                 let _ = ponsh_sys::dup2(theirs, their_target);
                 ponsh_sys::close(theirs);
