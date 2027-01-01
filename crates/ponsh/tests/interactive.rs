@@ -1264,6 +1264,63 @@ fn functions_become_widgets_and_keys_run_them() {
 }
 
 #[test]
+fn the_line_is_edited_by_characters_in_the_locale_c() {
+    let home = home();
+    let mut terminal = Terminal::start_with(home.path(), &[("LC_ALL", "C")], PROMPT);
+    // What is typed is shown as it is, and a key goes over one character.
+    terminal.send("echo あいう\x7f");
+    terminal.send(LEFT);
+    terminal.run("-", "あ-い");
+    // For a function the cursor is where `${BUFFER:0:CURSOR}` ends, which are bytes here.
+    terminal.send("cut() { BUFFER=${BUFFER:0:CURSOR}; }; zle -N cut; bindkey '^Xc' cut\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo あい");
+    terminal.send(LEFT);
+    terminal.send("\x18c");
+    terminal.run("", "あ");
+    // It cannot be put inside a character.
+    terminal.send("back() { CURSOR=$((CURSOR - 1)); }; zle -N back; bindkey '^Xb' back\r");
+    terminal.expect(PROMPT);
+    terminal.send("echo あい");
+    terminal.send("\x18b");
+    terminal.run("-", "あ-い");
+}
+
+#[test]
+fn a_cursor_set_inside_a_character_goes_on_the_way_it_went() {
+    let home = home();
+    let mut terminal = Terminal::start_with(home.path(), &[("LC_ALL", "C")], PROMPT);
+    // Each puts the cursor of a line somewhere, and what is typed then shows where it is.
+    for (key, commands) in [
+        ("f", "CURSOR=$((CURSOR + 1))"),
+        ("b", "CURSOR=$((CURSOR - 1))"),
+        ("e", "CURSOR=999"),
+        ("n", "CURSOR=-1"),
+        // The place it had in another text says nothing, so it goes to the start of う.
+        ("t", "BUFFER='echo うえ' CURSOR=6"),
+    ] {
+        terminal.send(&format!(
+            "w{key}() {{ {commands}; }}; zle -N w{key}; bindkey '^X{key}' w{key}\r"
+        ));
+        terminal.expect(PROMPT);
+    }
+    let cases = [
+        ("\x18f", "あ-いう"),
+        ("\x18f\x18f", "あい-う"),
+        ("\x18f\x18f\x18b", "あ-いう"),
+        ("\x18e", "あいう-"),
+        ("\x18f\x18n", "あ-いう"),
+        ("\x01\x18t", "-うえ"),
+    ];
+    for (keys, expected) in cases {
+        terminal.send("echo あいう");
+        terminal.send(&LEFT.repeat(3));
+        terminal.send(keys);
+        terminal.run("-", expected);
+    }
+}
+
+#[test]
 fn a_function_takes_the_place_of_typing_a_character() {
     let home = home();
     let mut terminal = Terminal::start(home.path());

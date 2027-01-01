@@ -717,7 +717,9 @@ impl Shell {
             words.extend(names.into_iter().filter(|name| name.starts_with(plain)));
         }
         if let Some(pattern) = &spec.glob {
-            words.extend(ponsh_pattern::glob(pattern, GlobOptions::default()));
+            let mut options = GlobOptions::default();
+            options.matching.charset = self.vars.charset();
+            words.extend(ponsh_pattern::glob(pattern, options));
         }
         if let Some(list) = &spec.words {
             let listed = self.word_list(list)?;

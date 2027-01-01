@@ -1,6 +1,7 @@
 //! The builtins that read input: `read` and `mapfile`.
 
 use ponsh_expand::split::Ifs;
+use ponsh_pattern::Charset;
 use ponsh_sys::{Fd, InputKind};
 
 use std::io::{self, ErrorKind};
@@ -580,6 +581,7 @@ impl Drop for Typing {
 /// What `read` has taken of its line.
 #[derive(Default)]
 struct Line {
+    charset: Charset,
     bytes: Bytes,
     /// For each byte, whether a backslash protected it.
     escaped: Vec<bool>,
@@ -600,7 +602,7 @@ impl Line {
     fn count(&mut self, byte: u8) {
         if self.owed == 0 {
             self.chars += 1;
-            self.owed = char_width(byte) - 1;
+            self.owed = char_width(byte, self.charset) - 1;
         } else if matches!(byte, 0x80..=0xbf) {
             self.owed -= 1;
         } else {
@@ -742,7 +744,10 @@ fn read_line(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         .timeout
         .and_then(|timeout| Instant::now().checked_add(timeout));
     let mut input = Input::of(options.fd, options.delimiter, deadline);
-    let mut line = Line::default();
+    let mut line = Line {
+        charset: shell.vars.charset(),
+        ..Line::default()
+    };
     let mut status = 1;
     let exact = options.limit.is_some_and(|(_, exact)| exact);
     input.exact = exact;

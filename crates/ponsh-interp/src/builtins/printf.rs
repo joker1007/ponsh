@@ -1,9 +1,11 @@
 //! The `printf` builtin.
 
+use ponsh_pattern::Charset;
+
 use super::{print_added, printed, usage};
 use crate::escape::{self, Dialect};
 use crate::shell::{Exec, Shell};
-use crate::util::{Bytes, char_len, lossy};
+use crate::util::{Bytes, char_count, char_len, chars, lossy};
 
 /// The flags, width and precision of one conversion.
 #[derive(Debug, Default, Clone, Copy)]
@@ -72,12 +74,12 @@ fn positive_sign(spec: Spec) -> &'static str {
 
 /// Reads an integer argument the way `printf` does: decimal, octal with a leading zero,
 /// hexadecimal with `0x`, or a quote followed by a character, which stands for its code.
-fn integer(text: &[u8]) -> Result<i64, i64> {
+fn integer(text: &[u8], charset: Charset) -> Result<i64, i64> {
     if let [b'\'' | b'"', rest @ ..] = text {
         let Some(&first) = rest.first() else {
             return Ok(0);
         };
-        let character = std::str::from_utf8(&rest[..char_len(rest)])
+        let character = std::str::from_utf8(&rest[..char_len(rest, charset)])
             .ok()
             .and_then(|text| text.chars().next());
         return Ok(character.map_or(i64::from(first), |character| {
@@ -129,20 +131,23 @@ fn integer(text: &[u8]) -> Result<i64, i64> {
     }
 }
 
-fn float(text: &[u8]) -> Result<f64, f64> {
-    let text = lossy(text);
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(0.0);
-    }
-    if let Ok(value) = text.parse::<f64>() {
-        return Ok(value);
+fn float(text: &[u8], charset: Charset) -> Result<f64, f64> {
+    // After a quote each byte counts, also one that is not text.
+    if !matches!(text, [b'\'' | b'"', ..]) {
+        let text = lossy(text);
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(0.0);
+        }
+        if let Ok(value) = text.parse::<f64>() {
+            return Ok(value);
+        }
     }
     #[expect(
         clippy::cast_precision_loss,
         reason = "printf converts integers to floating point this way"
     )]
-    integer(text.as_bytes())
+    integer(text, charset)
         .map(|value| value as f64)
         .map_err(|value| value as f64)
 }
@@ -193,6 +198,7 @@ fn general(value: f64, spec: Spec, upper: bool) -> String {
 /// One pass over the format.
 struct Formatter<'a> {
     shell: &'a Shell,
+    charset: Charset,
     args: std::slice::Iter<'a, Bytes>,
     out: Bytes,
     /// Whether an argument was not a valid number.
@@ -216,7 +222,7 @@ impl Formatter<'_> {
 
     fn next_integer(&mut self) -> i64 {
         let text = self.next().to_vec();
-        match integer(&text) {
+        match integer(&text, self.charset) {
             Ok(value) => value,
             Err(value) => {
                 self.shell
@@ -229,7 +235,7 @@ impl Formatter<'_> {
 
     fn next_float(&mut self) -> f64 {
         let text = self.next().to_vec();
-        match float(&text) {
+        match float(&text, self.charset) {
             Ok(value) => value,
             Err(value) => {
                 self.shell
@@ -320,10 +326,10 @@ impl Formatter<'_> {
             let precision = self.number(format, pos).unwrap_or(0);
             spec.precision = usize::try_from(precision).ok();
         }
-        while format
-            .get(*pos)
-            .is_some_and(|byte| b"hlLjzt".contains(byte))
-        {
+        // With an `l`, the width and the precision of a text are in characters and not in bytes.
+        let mut wide = false;
+        while let Some(&size) = format.get(*pos).filter(|byte| b"hlLjzt".contains(byte)) {
+            wide |= size == b'l';
             *pos += 1;
         }
         if format.get(*pos) == Some(&b'(') {
@@ -333,28 +339,30 @@ impl Formatter<'_> {
             return false;
         };
         *pos += 1;
-        let truncated = |text: &[u8]| -> Bytes {
-            match spec.precision {
-                Some(precision) => crate::util::chars(text)
-                    .take(precision)
-                    .collect::<Vec<&[u8]>>()
-                    .concat(),
-                None => text.to_vec(),
-            }
-        };
+        let charset = self.charset;
+        let most = spec.precision.unwrap_or(usize::MAX);
+        let truncated = |text: &[u8]| text[..text.len().min(most)].to_vec();
         match conversion {
             b'%' => self.out.push(b'%'),
+            b's' | b'c' if wide => {
+                let most = if conversion == b'c' { 1 } else { most };
+                let text = chars(self.next(), charset).take(most);
+                let text = text.collect::<Vec<&[u8]>>().concat();
+                // What is padded is a number of bytes.
+                spec.width += text.len() - char_count(&text, charset);
+                pad(&mut self.out, &text, spec, 0, false);
+            }
             b's' => {
                 let text = truncated(self.next());
                 pad(&mut self.out, &text, spec, 0, false);
             }
             b'b' => {
-                let (text, stopped) = escape::unescape(self.next(), Dialect::Echo);
+                let (text, stopped) = escape::unescape(self.next(), Dialect::Echo, charset);
                 pad(&mut self.out, &truncated(&text), spec, 0, false);
                 self.stopped = stopped;
             }
             b'q' => {
-                let text = escape::quote_backslash(self.next());
+                let text = escape::quote_backslash(self.next(), charset);
                 pad(&mut self.out, &text, spec, 0, false);
             }
             b'c' => {
@@ -467,7 +475,7 @@ impl Formatter<'_> {
                 .position(|&byte| byte == b'%')
                 .map_or(format.len(), |at| pos + at);
             if next > pos {
-                let (text, _) = escape::unescape(&format[pos..next], Dialect::Format);
+                let (text, _) = escape::unescape(&format[pos..next], Dialect::Format, self.charset);
                 self.out.extend_from_slice(&text);
             }
             pos = next;
@@ -507,6 +515,7 @@ pub(super) fn printf(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     };
     let mut formatter = Formatter {
         shell,
+        charset: shell.vars.charset(),
         args: values.iter(),
         out,
         failed: false,

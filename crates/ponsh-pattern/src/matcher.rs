@@ -1,13 +1,15 @@
 //! Matching text against compiled patterns.
 
-use crate::parse::{Class, ClassItem, GroupKind, NamedClass, Node, boundaries, decode};
+use crate::parse::{
+    Class, ClassItem, GroupKind, MatchOptions, NamedClass, Node, boundaries, decode,
+};
 
 /// Returns whether the whole of `text` matches `nodes`.
-pub(crate) fn matches(nodes: &[Node], text: &[u8], ignore_case: bool) -> bool {
+pub(crate) fn matches(nodes: &[Node], text: &[u8], options: MatchOptions) -> bool {
     if nodes.iter().any(|node| matches!(node, Node::Group(..))) {
-        with_groups(nodes, text, ignore_case)
+        with_groups(nodes, text, options)
     } else {
-        without_groups(nodes, text, ignore_case)
+        without_groups(nodes, text, options)
     }
 }
 
@@ -15,7 +17,7 @@ pub(crate) fn matches(nodes: &[Node], text: &[u8], ignore_case: bool) -> bool {
 ///
 /// When a `*` fails to match the rest, only the latest `*` needs to take one more character:
 /// an earlier one taking more could not help, because the latest can take anything it left.
-fn without_groups(nodes: &[Node], text: &[u8], ignore_case: bool) -> bool {
+fn without_groups(nodes: &[Node], text: &[u8], options: MatchOptions) -> bool {
     let (mut node, mut offset) = (0, 0);
     // The node after the latest `*` and the offset it was last tried at.
     let mut retry: Option<(usize, usize)> = None;
@@ -30,8 +32,8 @@ fn without_groups(nodes: &[Node], text: &[u8], ignore_case: bool) -> bool {
                 continue;
             }
             Some(single) if offset < text.len() => {
-                let (character, length) = decode(&text[offset..]);
-                if matches_char(single, character, ignore_case) {
+                let (character, length) = decode(&text[offset..], options.charset);
+                if matches_char(single, character, options.ignore_case) {
                     node += 1;
                     offset += length;
                     continue;
@@ -42,7 +44,7 @@ fn without_groups(nodes: &[Node], text: &[u8], ignore_case: bool) -> bool {
         }
         match retry {
             Some((after_star, tried)) if tried < text.len() => {
-                let next = tried + decode(&text[tried..]).1;
+                let next = tried + decode(&text[tried..], options.charset).1;
                 retry = Some((after_star, next));
                 node = after_star;
                 offset = next;
@@ -72,7 +74,7 @@ pub(crate) const MOST_PLACES: usize = 127;
 pub(crate) fn prefix(
     nodes: &[Node],
     text: &[u8],
-    ignore_case: bool,
+    options: MatchOptions,
     extent: Extent,
 ) -> Option<usize> {
     debug_assert!(nodes.len() <= MOST_PLACES, "{} nodes", nodes.len());
@@ -112,14 +114,14 @@ pub(crate) fn prefix(
         if places & stars & (end >> 1) != 0 {
             return Some(text.len());
         }
-        let (character, length) = decode(&text[offset..]);
+        let (character, length) = decode(&text[offset..], options.charset);
         // A `*` takes the character and stays; anything else takes it and moves on.
         let mut next = places & stars;
         let mut single = places & !stars & !end;
         while single != 0 {
             let index = single.trailing_zeros() as usize;
             single &= single - 1;
-            if matches_char(&nodes[index], character, ignore_case) {
+            if matches_char(&nodes[index], character, options.ignore_case) {
                 next |= place(index + 1);
             }
         }
@@ -129,51 +131,46 @@ pub(crate) fn prefix(
 }
 
 /// Matches a pattern with groups by trying every way to divide the text.
-fn with_groups(nodes: &[Node], text: &[u8], ignore_case: bool) -> bool {
+fn with_groups(nodes: &[Node], text: &[u8], options: MatchOptions) -> bool {
     let Some((first, rest)) = nodes.split_first() else {
         return text.is_empty();
     };
-    let rest_matches = |from: usize| with_groups(rest, &text[from..], ignore_case);
+    let rest_matches = |from: usize| with_groups(rest, &text[from..], options);
+    let ends = || boundaries(text, options.charset);
     match first {
-        Node::AnyString => boundaries(text).any(rest_matches),
+        Node::AnyString => ends().any(rest_matches),
         Node::Group(kind, alternatives) => {
             let one = |part: &[u8]| {
                 alternatives
                     .iter()
-                    .any(|alternative| with_groups(alternative, part, ignore_case))
+                    .any(|alternative| with_groups(alternative, part, options))
             };
             // The group again, followed by the rest: for the kinds that repeat.
             let again = |from: usize| {
                 let repeat = Node::Group(GroupKind::ZeroOrMore, alternatives.clone());
                 let mut repeated = vec![repeat];
                 repeated.extend_from_slice(rest);
-                with_groups(&repeated, &text[from..], ignore_case)
+                with_groups(&repeated, &text[from..], options)
             };
             match kind {
-                GroupKind::One => {
-                    boundaries(text).any(|end| one(&text[..end]) && rest_matches(end))
-                }
+                GroupKind::One => ends().any(|end| one(&text[..end]) && rest_matches(end)),
                 GroupKind::Optional => {
-                    rest_matches(0)
-                        || boundaries(text).any(|end| one(&text[..end]) && rest_matches(end))
+                    rest_matches(0) || ends().any(|end| one(&text[..end]) && rest_matches(end))
                 }
                 GroupKind::ZeroOrMore => {
-                    rest_matches(0)
-                        || boundaries(text).any(|end| end > 0 && one(&text[..end]) && again(end))
+                    rest_matches(0) || ends().any(|end| end > 0 && one(&text[..end]) && again(end))
                 }
-                GroupKind::OneOrMore => boundaries(text)
+                GroupKind::OneOrMore => ends()
                     .any(|end| one(&text[..end]) && (rest_matches(end) || end > 0 && again(end))),
-                GroupKind::Not => {
-                    boundaries(text).any(|end| !one(&text[..end]) && rest_matches(end))
-                }
+                GroupKind::Not => ends().any(|end| !one(&text[..end]) && rest_matches(end)),
             }
         }
         single => {
             if text.is_empty() {
                 return false;
             }
-            let (character, length) = decode(text);
-            matches_char(single, character, ignore_case) && rest_matches(length)
+            let (character, length) = decode(text, options.charset);
+            matches_char(single, character, options.ignore_case) && rest_matches(length)
         }
     }
 }

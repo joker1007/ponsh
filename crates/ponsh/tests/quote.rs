@@ -166,7 +166,7 @@ fn the_shell_quotes_as_the_model_does() {
     let texts = texts();
     let questions: Vec<(char, &[u8])> = texts
         .iter()
-        .flat_map(|text| [('q', text.as_slice()), ('b', text.as_slice())])
+        .flat_map(|text| ['q', 'b', 'Q', 'B'].map(|letter| (letter, text.as_slice())))
         .collect();
     let Some(expected) = model(&questions) else {
         return;
@@ -174,7 +174,13 @@ fn the_shell_quotes_as_the_model_does() {
     let mut script = String::new();
     for text in &texts {
         script.push_str(&assignment(text));
-        script.push_str("printf '%s\\0%q\\0' \"${x@Q}\" \"$x\"\n");
+        for locale in ["C.UTF-8", "C"] {
+            writeln!(
+                script,
+                "LC_ALL={locale}; printf '%s\\0%q\\0' \"${{x@Q}}\" \"$x\""
+            )
+            .expect("a string can be written to");
+        }
     }
     let written = output(script.as_bytes());
     let written = nul_ended(&written);

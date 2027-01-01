@@ -7,7 +7,9 @@ the commands that the shell puts together itself, `quote_backslash` for `printf 
 proves that the reading gives the text back, so that nothing in it can become a command, an
 expansion or a second word.
 
-Characters are bytes here, as numbers. The reader covers what the two functions write:
+Text is a list of bytes here, as numbers. What is written depends on the locale: where
+characters are bytes, in the locale C, those that are not ASCII are written as octal numbers.
+The reader covers what the two functions write:
 text that stands for itself, backslashes, `'...'` and `$'...'`. It answers `none` for anything
 else that could mean something to the shell, so that a proof that it gives the text also says
 that nothing of the kind was written.
@@ -21,8 +23,18 @@ namespace Ponsh.Quote
 
 /-! ## Writing -/
 
-/-- Control characters make the text be written as `$'...'`. -/
+/-- What the characters of the locale are, as `Charset` in `crates/ponsh-pattern`. -/
+inductive Charset where
+  | utf8
+  | bytes
+
 def isControl (b : Nat) : Bool := b < 0x20 || b == 0x7f
+
+/-- The bytes that make the text be written as `$'...'`: control characters, and what is not
+ASCII where characters are bytes. -/
+def isHidden : Charset → Nat → Bool
+  | .utf8, b => isControl b
+  | .bytes, b => isControl b || (0x80 ≤ b && b < 0x100)
 
 def isAlnum (b : Nat) : Bool :=
   (48 ≤ b && b ≤ 57) || (65 ≤ b && b ≤ 90) || (97 ≤ b && b ≤ 122)
@@ -38,7 +50,7 @@ def isPlain (prev : Option Nat) (b : Nat) : Bool :=
     || (b == 126 && !tildeActs prev) || (b == 35 && prev != none)
 
 /-- How a byte is written between `$'` and `'`. -/
-def ansiByte (b : Nat) : List Nat :=
+def ansiByte (c : Charset) (b : Nat) : List Nat :=
   if b = 7 then [92, 97]
   else if b = 8 then [92, 98]
   else if b = 11 then [92, 118]
@@ -48,18 +60,19 @@ def ansiByte (b : Nat) : List Nat :=
   else if b = 13 then [92, 114]
   else if b = 27 then [92, 69]
   else if b = 39 ∨ b = 92 then [92, b]
-  else if isControl b then [92, 48 + b / 64, 48 + b / 8 % 8, 48 + b % 8]
+  else if isHidden c b then [92, 48 + b / 64, 48 + b / 8 % 8, 48 + b % 8]
   else [b]
 
-/-- `quote_ansi_c` -/
-def quoteAnsiC (t : List Nat) : List Nat := 36 :: 39 :: (t.flatMap ansiByte ++ [39])
+/-- `quote_ansi_c`, and `quote_bytes` where characters are bytes -/
+def quoteAnsiC (c : Charset) (t : List Nat) : List Nat :=
+  36 :: 39 :: (t.flatMap (ansiByte c) ++ [39])
 
 /-- How a byte is written between `'` and `'`: a quote ends the string and starts another. -/
 def singleByte (b : Nat) : List Nat := if b = 39 then [39, 92, 39, 39] else [b]
 
-/-- `quote_single`. A quote alone gets a backslash. -/
-def quoteSingle (t : List Nat) : List Nat :=
-  if t.any isControl then quoteAnsiC t
+/-- `quote_value`, which is `quote_single` in UTF-8. A quote alone gets a backslash. -/
+def quoteSingle (c : Charset) (t : List Nat) : List Nat :=
+  if t.any (isHidden c) then quoteAnsiC c t
   else if t = [39] then [92, 39]
   else 39 :: (t.flatMap singleByte ++ [39])
 
@@ -68,9 +81,9 @@ def backslashFrom (prev : Option Nat) : List Nat → List Nat
   | b :: t => (if isPlain prev b then [b] else [92, b]) ++ backslashFrom (some b) t
 
 /-- `quote_backslash` -/
-def quoteBackslash (t : List Nat) : List Nat :=
+def quoteBackslash (c : Charset) (t : List Nat) : List Nat :=
   if t = [] then [39, 39]
-  else if t.any isControl then quoteAnsiC t
+  else if t.any (isHidden c) then quoteAnsiC c t
   else backslashFrom none t
 
 /-! ## Reading -/
@@ -188,6 +201,8 @@ termination_by t.length
 
 /-! ## What is written is read back -/
 
+variable {c : Charset}
+
 /-- Text that a word ends before. -/
 def Ends (rest : List Nat) : Prop := ∀ b, rest.head? = some b → isMeta b = true
 
@@ -253,19 +268,21 @@ theorem readRest_singles (n : Nat) : ∀ (t : List Nat) (prev : Option Nat) (res
       simp
 
 /-- The three ways a byte is written between `$'` and `'`. -/
-theorem ansiByte_cases (b : Nat) :
-    (ansiByte b = [b] ∧ b ≠ 39 ∧ b ≠ 92) ∨ (∃ e, ansiByte b = [92, e] ∧ escapes.lookup e = some b) ∨
-      (ansiByte b = [92, 48 + b / 64, 48 + b / 8 % 8, 48 + b % 8] ∧ b < 128) := by
+theorem ansiByte_cases (c : Charset) (b : Nat) :
+    (ansiByte c b = [b] ∧ b ≠ 39 ∧ b ≠ 92) ∨
+      (∃ e, ansiByte c b = [92, e] ∧ escapes.lookup e = some b) ∨
+      (ansiByte c b = [92, 48 + b / 64, 48 + b / 8 % 8, 48 + b % 8] ∧ b < 256) := by
   by_cases h : b ∈ [7, 8, 11, 12, 10, 9, 13, 27, 39, 92]
   · simp only [List.mem_cons, List.not_mem_nil, or_false] at h
     rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
       exact .inr (.inl ⟨_, rfl, rfl⟩)
   · simp only [List.mem_cons, List.not_mem_nil, or_false, not_or] at h
-    cases hc : isControl b with
+    cases hc : isHidden c b with
     | true =>
       refine .inr (.inr ⟨by simp [ansiByte, h, hc], ?_⟩)
-      simp only [isControl, Bool.or_eq_true, decide_eq_true_iff, beq_iff_eq] at hc
-      omega
+      cases c <;>
+        simp only [isHidden, isControl, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_iff,
+          beq_iff_eq] at hc <;> omega
     | false => exact .inl ⟨by simp [ansiByte, h, hc], by omega, by omega⟩
 
 theorem toAnsiEnd_other {b : Nat} (h1 : b ≠ 39) (h2 : b ≠ 92) (s : List Nat) :
@@ -274,8 +291,8 @@ theorem toAnsiEnd_other {b : Nat} (h1 : b ≠ 39) (h2 : b ≠ 92) (s : List Nat)
   split <;> simp_all
 
 theorem toAnsiEnd_ansiByte (b : Nat) (s : List Nat) :
-    toAnsiEnd (ansiByte b ++ s) = (toAnsiEnd s).map fun r => (ansiByte b ++ r.1, r.2) := by
-  rcases ansiByte_cases b with ⟨h, h1, h2⟩ | ⟨e, h, _⟩ | ⟨h, _⟩
+    toAnsiEnd (ansiByte c b ++ s) = (toAnsiEnd s).map fun r => (ansiByte c b ++ r.1, r.2) := by
+  rcases ansiByte_cases c b with ⟨h, h1, h2⟩ | ⟨e, h, _⟩ | ⟨h, _⟩
   · rw [h]; exact toAnsiEnd_other h1 h2 s
   · rw [h]; simp [toAnsiEnd]
   · rw [h]
@@ -289,42 +306,42 @@ theorem unescape_other {b : Nat} (h : b ≠ 92) (s : List Nat) :
   split <;> simp_all
 
 /-- Three octal digits are read as one byte, whatever follows them. -/
-theorem octal_three {b : Nat} (hb : b < 128) (s : List Nat) :
+theorem octal_three {b : Nat} (hb : b < 256) (s : List Nat) :
     octal 2 (48 + b / 64 - 48) ((48 + b / 8 % 8) :: (48 + b % 8) :: s) = (b, s) := by
   rw [octal, ite_eq_left (by omega), octal, ite_eq_left (by omega), octal]
   simp only [Prod.mk.injEq, and_true]
   omega
 
 theorem unescape_ansiByte (b : Nat) (s : List Nat) :
-    unescape (ansiByte b ++ s) = (unescape s).map (b :: ·) := by
-  rcases ansiByte_cases b with ⟨h, _, h2⟩ | ⟨e, h, he⟩ | ⟨h, hb⟩
+    unescape (ansiByte c b ++ s) = (unescape s).map (b :: ·) := by
+  rcases ansiByte_cases c b with ⟨h, _, h2⟩ | ⟨e, h, he⟩ | ⟨h, hb⟩
   · rw [h]; exact unescape_other h2 s
   · rw [h]
     simp only [List.cons_append, List.nil_append]
     rw [unescape, he]
   · rw [h]
     have hn : escapes.lookup (48 + b / 64) = none := by
-      have : b / 64 = 0 ∨ b / 64 = 1 := by omega
-      rcases this with h | h <;> rw [h] <;> rfl
+      have : b / 64 = 0 ∨ b / 64 = 1 ∨ b / 64 = 2 ∨ b / 64 = 3 := by omega
+      rcases this with h | h | h | h <;> rw [h] <;> rfl
     simp only [List.cons_append, List.nil_append]
     rw [unescape, hn]
     simp only
     rw [ite_eq_left (by omega), octal_three hb, Nat.mod_eq_of_lt (show b < 256 by omega)]
 
 theorem toAnsiEnd_text (t rest : List Nat) :
-    toAnsiEnd (t.flatMap ansiByte ++ 39 :: rest) = some (t.flatMap ansiByte, rest) := by
+    toAnsiEnd (t.flatMap (ansiByte c) ++ 39 :: rest) = some (t.flatMap (ansiByte c), rest) := by
   induction t with
   | nil => simp [toAnsiEnd]
   | cons b t ih => simp [toAnsiEnd_ansiByte, ih]
 
-theorem unescape_text (t : List Nat) : unescape (t.flatMap ansiByte) = some t := by
+theorem unescape_text (t : List Nat) : unescape (t.flatMap (ansiByte c)) = some t := by
   induction t with
   | nil => simp [unescape]
   | cons b t ih => simp [unescape_ansiByte, ih]
 
 theorem readRest_ansiC {prev : Option Nat} {t rest : List Nat} (h0 : 0 ∉ t) (hr : Ends rest) :
-    readRest prev (quoteAnsiC t ++ rest) = some (t, rest) := by
-  have : quoteAnsiC t ++ rest = 36 :: 39 :: (t.flatMap ansiByte ++ 39 :: rest) := by
+    readRest prev (quoteAnsiC c t ++ rest) = some (t, rest) := by
+  have : quoteAnsiC c t ++ rest = 36 :: 39 :: (t.flatMap (ansiByte c) ++ 39 :: rest) := by
     simp [quoteAnsiC]
   rw [this, readRest, toAnsiEnd_text]
   simp only [unescape_text]
@@ -332,7 +349,7 @@ theorem readRest_ansiC {prev : Option Nat} {t rest : List Nat} (h0 : 0 ∉ t) (h
   simp
 
 theorem readRest_quoteSingle {prev : Option Nat} {t rest : List Nat} (h0 : 0 ∉ t) (hr : Ends rest) :
-    readRest prev (quoteSingle t ++ rest) = some (t, rest) := by
+    readRest prev (quoteSingle c t ++ rest) = some (t, rest) := by
   unfold quoteSingle
   split
   · exact readRest_ansiC h0 hr
@@ -375,7 +392,7 @@ theorem plain_inert {written before : Option Nat} {b : Nat} (hw : written = none
 
 theorem readRest_backslashFrom {t rest : List Nat} (hr : Ends rest) :
     ∀ {written before : Option Nat}, (written = none ∨ before = written) →
-      t.any isControl = false →
+      t.any (isHidden c) = false →
       readRest before (backslashFrom written t ++ rest) = some (t, rest) := by
   induction t with
   | nil => intro _ _ _ _; exact readRest_ends hr
@@ -389,7 +406,7 @@ theorem readRest_backslashFrom {t rest : List Nat} (hr : Ends rest) :
       obtain ⟨hm, ha⟩ := plain_inert hw h
       simp [readRest_plain hm ha, ih]
     · next h =>
-      have h10 : b ≠ 10 := by rintro rfl; exact absurd hc.1 (by decide)
+      have h10 : b ≠ 10 := by rintro rfl; exact absurd hc.1 (by cases c <;> decide)
       have h80 : b < 0x80 := by
         apply Classical.byContradiction
         intro hn
@@ -399,7 +416,7 @@ theorem readRest_backslashFrom {t rest : List Nat} (hr : Ends rest) :
 /-- Text that `printf %q` wrote is read back also within a word, after text that was read as
 it stands and whose last byte is `prev`, such as `name=`. -/
 theorem readRest_quoteBackslash {prev : Option Nat} {t rest : List Nat} (h0 : 0 ∉ t)
-    (hr : Ends rest) : readRest prev (quoteBackslash t ++ rest) = some (t, rest) := by
+    (hr : Ends rest) : readRest prev (quoteBackslash c t ++ rest) = some (t, rest) := by
   unfold quoteBackslash
   split
   · next h => subst h; exact readRest_singles 0 [] prev rest (by simp) hr
@@ -410,7 +427,7 @@ theorem readRest_quoteBackslash {prev : Option Nat} {t rest : List Nat} (h0 : 0 
 /-- How a word starts: with something that is part of it. -/
 def Starts (written : List Nat) : Prop := ∃ b u, written = b :: u ∧ isMeta b = false
 
-theorem quoteSingle_starts (t : List Nat) : Starts (quoteSingle t) := by
+theorem quoteSingle_starts (t : List Nat) : Starts (quoteSingle c t) := by
   unfold quoteSingle
   split
   · exact ⟨36, _, rfl, by decide⟩
@@ -418,7 +435,7 @@ theorem quoteSingle_starts (t : List Nat) : Starts (quoteSingle t) := by
     · exact ⟨92, _, rfl, by decide⟩
     · exact ⟨39, _, rfl, by decide⟩
 
-theorem quoteBackslash_starts (t : List Nat) : Starts (quoteBackslash t) := by
+theorem quoteBackslash_starts (t : List Nat) : Starts (quoteBackslash c t) := by
   unfold quoteBackslash
   split
   · exact ⟨39, _, rfl, by decide⟩
@@ -439,13 +456,13 @@ theorem readWord_eq {written rest : List Nat} (h : Starts written) :
 
 /-- The word that `quote_single` writes says the text it was given, and ends where it ends. -/
 theorem readWord_quoteSingle {t rest : List Nat} (h0 : 0 ∉ t) (hr : Ends rest) :
-    readWord (quoteSingle t ++ rest) = some (t, rest) := by
+    readWord (quoteSingle c t ++ rest) = some (t, rest) := by
   rw [readWord_eq (quoteSingle_starts t), readRest_quoteSingle h0 hr]
 
 /-- The word that `quote_backslash` writes says the text it was given, and ends where it
 ends. -/
 theorem readWord_quoteBackslash {t rest : List Nat} (h0 : 0 ∉ t) (hr : Ends rest) :
-    readWord (quoteBackslash t ++ rest) = some (t, rest) := by
+    readWord (quoteBackslash c t ++ rest) = some (t, rest) := by
   rw [readWord_eq (quoteBackslash_starts t), readRest_quoteBackslash h0 hr]
 
 /-- Words with a blank between them, each written by `quote`. -/
@@ -490,11 +507,11 @@ theorem readWords_joined {quote : List Nat → List Nat} (hs : ∀ t, Starts (qu
 /-- However many words are written, the shell reads just these: nothing in one of them ends
 it, starts another or is more than text. -/
 theorem readWords_quoteSingle {ts : List (List Nat)} (h : ∀ t ∈ ts, 0 ∉ t) :
-    readWords (joined quoteSingle ts) = some ts :=
+    readWords (joined (quoteSingle c) ts) = some ts :=
   readWords_joined quoteSingle_starts readWord_quoteSingle h
 
 theorem readWords_quoteBackslash {ts : List (List Nat)} (h : ∀ t ∈ ts, 0 ∉ t) :
-    readWords (joined quoteBackslash ts) = some ts :=
+    readWords (joined (quoteBackslash c) ts) = some ts :=
   readWords_joined quoteBackslash_starts readWord_quoteBackslash h
 
 end Ponsh.Quote

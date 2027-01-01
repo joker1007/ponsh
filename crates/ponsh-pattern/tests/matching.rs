@@ -2,7 +2,7 @@
 
 use std::ffi::CString;
 
-use ponsh_pattern::{MatchOptions, Pattern, escape};
+use ponsh_pattern::{Charset, MatchOptions, Pattern, escape};
 use proptest::prelude::*;
 
 fn extended() -> MatchOptions {
@@ -86,6 +86,39 @@ fn case_can_be_ignored() {
     assert!(pattern.matches(b"ACe"));
     assert!(pattern.matches(b"abEXY"));
     assert!(!pattern.matches(b"aze"));
+}
+
+#[test]
+fn characters_can_be_bytes() {
+    let of_bytes = |ignore_case: bool| {
+        let mut options = extended();
+        options.charset = Charset::Bytes;
+        options.ignore_case = ignore_case;
+        options
+    };
+    let cases: &[(&str, &[u8], bool)] = &[
+        ("?", "日".as_bytes(), false),
+        ("???", "日".as_bytes(), true),
+        ("日", "日".as_bytes(), true),
+        ("[日]", "日".as_bytes(), false),
+        ("[日][日][日]", "日".as_bytes(), true),
+        ("[[:alpha:]]*", "é".as_bytes(), false),
+        ("[![:alpha:]]*", "é".as_bytes(), true),
+        ("@(??|???)", "日".as_bytes(), true),
+        ("[a-é]", b"\xc3", true),
+        ("É", "é".as_bytes(), false),
+        ("É", "É".as_bytes(), true),
+        ("A", b"a", true),
+    ];
+    for &(pattern, text, expected) in cases {
+        let pattern = Pattern::new(pattern.as_bytes(), of_bytes(true));
+        assert_eq!(pattern.matches(text), expected, "{pattern:?}, {text:?}");
+    }
+    // A byte is found within a character of UTF-8.
+    let middle = Pattern::new(b"*\x97", of_bytes(false));
+    assert_eq!(middle.shortest_prefix("日本".as_bytes()), Some(2));
+    let middle = Pattern::new(b"*\x97", extended());
+    assert_eq!(middle.shortest_prefix("日本".as_bytes()), None);
 }
 
 #[test]
@@ -179,15 +212,18 @@ proptest! {
     fn prefixes_and_suffixes_of_simple_patterns_agree_with_the_general_matcher(
         literal in "[ab/.日]{0,3}",
         text in "[ab/.日]{0,8}",
+        charset in prop::sample::select(vec![Charset::Utf8, Charset::Bytes]),
     ) {
+        let mut options = extended();
+        options.charset = charset;
         let pairs = [
             (format!("*{literal}"), format!("*@({literal})")),
             (format!("{literal}*"), format!("@({literal})*")),
             (literal.clone(), format!("@({literal})")),
         ];
         for (simple, grouped) in pairs {
-            let simple = Pattern::new(simple.as_bytes(), extended());
-            let grouped = Pattern::new(grouped.as_bytes(), extended());
+            let simple = Pattern::new(simple.as_bytes(), options);
+            let grouped = Pattern::new(grouped.as_bytes(), options);
             let text = text.as_bytes();
             prop_assert_eq!(simple.shortest_prefix(text), grouped.shortest_prefix(text));
             prop_assert_eq!(simple.longest_prefix(text), grouped.longest_prefix(text));
@@ -231,6 +267,7 @@ proptest! {
         bad in prop::collection::vec(prop::sample::select(vec![0xff_u8, 0xe3, 0x81]), 0..3),
         at in any::<prop::sample::Index>(),
         ignore_case in any::<bool>(),
+        charset in prop::sample::select(vec![Charset::Utf8, Charset::Bytes]),
     ) {
         let text = if ignore_case { text.to_uppercase() } else { text };
         // Bytes that are no characters, somewhere in the text.
@@ -239,6 +276,7 @@ proptest! {
         text.splice(at..at, bad);
         let mut options = extended();
         options.ignore_case = ignore_case;
+        options.charset = charset;
         let ask = |pattern: &str| {
             let pattern = Pattern::new(pattern.as_bytes(), options);
             let text = text.as_slice();

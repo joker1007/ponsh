@@ -11,11 +11,13 @@ use std::time::Instant;
 
 use ponsh_expand::arith::{self, ArithError, Expr};
 use ponsh_expand::split::Ifs;
-use ponsh_syntax::ast::{Command, HereDoc, ListItem, RedirectTarget};
+use ponsh_pattern::Charset;
+use ponsh_syntax::ast::{CaseChange, Command, HereDoc, ListItem, RedirectTarget};
 use ponsh_syntax::{AliasTable, Expanded, ParseOptions, Replacements, Script, Span};
 use ponsh_sys::Pid;
 
 use crate::computed::Computed;
+use crate::expand::{CaseScope, change_case};
 use crate::jobs::Jobs;
 use crate::util::{Bytes, FastMap, int_bytes, is_name, lossy, parse_int};
 use crate::vars::{Temporary, Value, Var, Vars};
@@ -80,6 +82,8 @@ pub(crate) struct Chunk {
     pub(crate) heredocs: Rc<[HereDoc]>,
     /// How many lines come before its first one, for `LINENO`.
     pub(crate) lines_before: i64,
+    /// What the characters were when it was read, which `$'\u...'` in it is a matter of.
+    pub(crate) charset: Charset,
     /// What the source was read from, if aliases were to be replaced in it.
     pub(crate) written: Option<Rc<Written>>,
 }
@@ -254,11 +258,17 @@ impl<'a> Commands<'a> {
 
 impl Chunk {
     /// The chunk of `script`, which was parsed from `source`. Takes its here-documents.
-    pub(crate) fn new(source: Rc<[u8]>, script: &mut Script, lines_before: i64) -> Self {
+    pub(crate) fn new(
+        source: Rc<[u8]>,
+        script: &mut Script,
+        lines_before: i64,
+        charset: Charset,
+    ) -> Self {
         Chunk {
             source,
             heredocs: Rc::from(std::mem::take(&mut script.heredocs)),
             lines_before,
+            charset,
             written: None,
         }
     }
@@ -268,13 +278,14 @@ impl Chunk {
         expanded: Expanded,
         text: &Rc<[u8]>,
         lines_before: i64,
+        charset: Charset,
     ) -> (Self, Script) {
         let mut script = expanded.script;
         let written = Written {
             text: Rc::clone(text),
             replacements: expanded.replacements,
         };
-        let mut chunk = Chunk::new(expanded.text, &mut script, lines_before);
+        let mut chunk = Chunk::new(expanded.text, &mut script, lines_before, charset);
         chunk.written = Some(Rc::new(written));
         (chunk, script)
     }
@@ -1258,13 +1269,13 @@ impl Shell {
             return Ok(int_bytes(number));
         }
         if lower || upper {
-            let text = lossy(&value);
-            let text = if lower {
-                text.to_lowercase()
+            let change = if lower {
+                CaseChange::Lower
             } else {
-                text.to_uppercase()
+                CaseChange::Upper
             };
-            return Ok(text.into_bytes());
+            let charset = self.vars.charset();
+            return Ok(change_case(&value, change, CaseScope::All, None, charset));
         }
         Ok(value)
     }
