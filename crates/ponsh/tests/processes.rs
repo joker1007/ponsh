@@ -78,6 +78,27 @@ fn a_line_of_a_pipe_is_read_with_a_few_calls_however_long_it_is() {
     assert!(reads < 2000, "{reads} calls for 102 lines");
 }
 
+#[test]
+fn a_script_from_the_standard_input_is_read_with_few_calls() {
+    let home = home();
+    let lines = "n=0; while [ $((n += 1)) -le 1000 ]; do echo \": a line of a script, $n\"; done";
+    let calls = "read,preadv2,tee,lseek,fstat,fcntl";
+    // The position of a file is put right only for what may see it.
+    let script = format!("{lines} >script; /proc/$$/exe <script");
+    let Some(log) = traced(home.path(), calls, &script) else {
+        return;
+    };
+    let count = log.lines().count();
+    assert!(count < 300, "{count} calls for 1000 lines of a file");
+    // Read one at a time, the bytes would take about 28000.
+    let script = format!("{{ {lines}; }} | /proc/$$/exe");
+    let Some(log) = traced(home.path(), calls, &script) else {
+        return;
+    };
+    let count = log.lines().count();
+    assert!(count < 7000, "{count} calls for 1000 lines of a pipe");
+}
+
 /// The time between a look into a pipe and the read is made long, so that others come first.
 const SLOW_LOOKS: &[&str] = &["-e", "trace=tee", "-e", "inject=tee:delay_exit=3000"];
 

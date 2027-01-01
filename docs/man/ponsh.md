@@ -26,6 +26,8 @@ ponsh --version
 `ponsh` is a command language interpreter. It runs scripts written for bash and for the
 POSIX shell, and has a line editor of its own for the terminal, in the manner of zsh. It
 reads commands from *script*, from the argument of `-c`, or from the standard input.
+Commands that come from the standard input run as soon as their last line is there, and can
+read what follows that line themselves.
 A *script* without a slash in its name that is not in the current directory is looked for
 in `PATH`.
 

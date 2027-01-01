@@ -12,7 +12,7 @@ use proptest::prelude::*;
 use proptest::sample::select;
 
 mod common;
-use common::{fragment_soup, script};
+use common::{fragment_soup, many_lines, script};
 
 type Table = AliasTable;
 
@@ -680,6 +680,57 @@ fn aliases() -> impl Strategy<Value = Table> {
     })
 }
 
+#[test]
+fn words_that_go_on_take_only_the_lines_they_are_on() {
+    for source in [
+        "${x:-\n'}'\n}",
+        "${x:-\n\"}\"\n$'}\\'\n'}",
+        "\"${x:-\n'}\"",
+        "\"${x:-\n\"a }\"\n}\"",
+        "\"${x#\n'}'\n\"}\"\n}\"",
+        "${x:-$(echo ')'\n}\n)\n}",
+        "${x:-\n${y:-\n}\n}",
+        "${x/\n'}'/\n\"a\n\"}",
+        "\"${x[1 +\n'2'\n]#\n'}'\n}\"",
+        "\"${x[1 +\n'2'\n]:-\n'}\"",
+        "$((1 +\n(2)\n))",
+        "$[1\n+ x[1]\n]",
+        "$( (a\n) )",
+        "$( # '\n)",
+        "'a\n'\"'\n'\"$'\n\\'\n'",
+        "`a\n\\`\n'`",
+        "@(a|\n')'\n|(b)\n)",
+        "[[ x =~ (\n')'|\n(a)) ]]",
+        "[[ x =~ 'a\n'|b ]]",
+        "((1 +\n(2)\n))",
+        "((a\n); b\n)",
+        "a[1 +\n']'\n]=\"\n\"",
+        "declare a[ # it's",
+        "declare a[1 \\\n# it's",
+        "declare a[1 \\\n\\\n# it's",
+        "v=(a[1\t\\\n# it's\n2)",
+        "declare a[' \n'",
+        "v=(a[ # it's\n[1\n]=2)",
+        "for ((i = 0;\ni < (1);\n)); do :\ndone",
+        "cat <<E 'a\nb'\nit's\nE",
+        "a\\\n\\\nb",
+    ] {
+        let mut rest = source.split('\n');
+        let mut taken = 0;
+        let mut options = ParseOptions::default();
+        options.extglob = true;
+        let mut more = || {
+            taken += 1;
+            let line = rest.next().or((taken < 100).then_some("behind it"));
+            line.map_or(Vec::new(), |line| format!("{line}\n").into_bytes())
+        };
+        let read = Lines::new("", 0).read_growing(options, Aliases::NONE, &mut more);
+        let read = read.unwrap_or_else(|error| panic!("{source:?}: {error}"));
+        assert_eq!(*read.text, *format!("{source}\n").as_bytes());
+        assert_eq!(taken, source.split('\n').count(), "{source:?}");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(4000))]
 
@@ -714,6 +765,91 @@ proptest! {
             (Ok(line), found) if line.2 < source.len() => prop_assert_eq!(found, Ok(line)),
             (Err(error), found) if !error.is_incomplete() => prop_assert!(found.is_err()),
             _ => {}
+        }
+    }
+
+    #[test]
+    fn a_source_that_comes_line_by_line_is_read_no_further_than_needed(
+        source in prop_oneof![fragment_soup(), script(), many_lines(), many_lines()],
+        table in aliases(),
+    ) {
+        for (table, extglob) in [(&table, false), (&table, true), (&Table::new(), false), (&Table::new(), true)] {
+            let aliases = Aliases::new(table, ReservedWords::Replaceable);
+            let mut options = ParseOptions::default();
+            options.extglob = extglob;
+            let mut whole = Lines::new(&source, 0);
+            let mut rest = source.as_bytes();
+            let mut growing = Lines::new("", 0);
+            while !whole.is_at_end() {
+                let start = whole.offset();
+                let before = whole.clone();
+                let found = growing.read_growing(options, aliases, &mut || {
+                    let end = rest.iter().position(|&byte| byte == b'\n');
+                    let (line, behind) = rest.split_at(end.map_or(rest.len(), |end| end + 1));
+                    rest = behind;
+                    line.to_vec()
+                });
+                let taken = source.len() - rest.len();
+                let mut expected = whole.read(options, aliases);
+                let same = match (&found, &expected) {
+                    (Ok(found), Ok(expected)) => found.text == expected.text,
+                    _ => found.is_err() && expected.is_err(),
+                };
+                if !same && source[start..].contains("${") {
+                    // Quotes far behind can decide where the subscript in an expansion ends. What
+                    // came is then read as if there were no more.
+                    whole = Lines::new(&source[..taken], 0);
+                    while !whole.is_at_end()
+                        && (whole.offset() < before.offset()
+                            || before.is_within_value() && !whole.is_within_value())
+                    {
+                        if whole.read(options, aliases).is_err() {
+                            break;
+                        }
+                    }
+                    expected = whole.read(options, aliases);
+                }
+                let expected = match expected {
+                    Ok(expected) => expected,
+                    Err(error) => {
+                        // Where it ends can be where the text does, as far as that was read.
+                        let place = |error: ParseError| (error.span().start, error.kind());
+                        prop_assert_eq!(found.err().map(place), Some(place(error)));
+                        break;
+                    }
+                };
+                let found = found.map_err(|error| TestCaseError::fail(error.to_string()))?;
+                prop_assert_eq!(&found.text, &expected.text);
+                prop_assert_eq!(&found.script, &expected.script);
+                prop_assert_eq!(&found.replacements, &expected.replacements);
+                if !same {
+                    break;
+                }
+                // A value with a line break ends the command in the middle of a line.
+                let (before, behind) = source.split_at(whole.offset());
+                let left = match behind.find('\n') {
+                    // Only the next line shows that a name which goes on there is over.
+                    _ if before.ends_with('\n')
+                        && !(whole.is_within_value() && before.ends_with("\\\n")) =>
+                    {
+                        0
+                    }
+                    Some(end) => end + 1,
+                    None => behind.len(),
+                };
+                // The scan for the brace that closes an expansion knows less of the language than
+                // what reads the expansion then. Quotes and parentheses in it can make it miss the
+                // brace and look on to the end. Those that do not are in a test of their own.
+                let needed = &source[start..whole.offset()];
+                let scanned_on = taken > whole.offset() + left
+                    && needed
+                        .split_once("${")
+                        .is_some_and(|(_, behind)| behind.contains(['\'', '"', '(', '`']));
+                if scanned_on {
+                    break;
+                }
+                prop_assert_eq!(taken, whole.offset() + left);
+            }
         }
     }
 

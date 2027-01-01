@@ -202,6 +202,15 @@ pub(crate) enum Stop {
     LaterSlash,
 }
 
+/// What a scan for the end of something does where the text ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtEnd {
+    /// It waits for more of the text, since nothing can be read without what it looks for.
+    Wait,
+    /// It stops, since the end may be one that does not matter.
+    Stop,
+}
+
 /// Where the subscript of a parameter expansion ends.
 enum SubscriptEnd {
     /// At the bracket at this offset.
@@ -325,6 +334,17 @@ impl<S: Text> Parser<S> {
         (index < self.end).then(|| self.text.byte(index))
     }
 
+    /// The byte at `index`. Where the text ends, this does what `at_end` says.
+    #[inline]
+    fn byte_or(&mut self, index: usize, at_end: AtEnd) -> Option<u8> {
+        while index >= self.end {
+            if at_end == AtEnd::Stop || !self.grow(None) {
+                return None;
+            }
+        }
+        Some(self.text.byte(index))
+    }
+
     pub(crate) fn fail<T>(&self, span: Span, kind: ParseErrorKind) -> Result<T> {
         let at_end = span.start as usize >= self.text.len();
         Err(ParseError { span, kind, at_end })
@@ -379,12 +399,21 @@ impl<S: Text> Parser<S> {
         Ok(value)
     }
 
+    /// Skips the backslash and the line break at the current position, and waits for the line that
+    /// is joined there.
+    fn skip_continuation(&mut self) {
+        self.pos += 2;
+        if self.pos == self.end {
+            self.grow(None);
+        }
+    }
+
     /// Skips blanks, line continuations and a comment.
     pub(crate) fn skip_blanks(&mut self) {
         loop {
             match self.cur() {
                 Some(b' ' | b'\t') => self.pos += 1,
-                Some(b'\\') if self.at(1) == Some(b'\n') => self.pos += 2,
+                Some(b'\\') if self.at(1) == Some(b'\n') => self.skip_continuation(),
                 Some(b'#') => {
                     let rest = self.text.slice(self.pos..self.end);
                     self.pos += memchr(b'\n', rest).unwrap_or(rest.len());
@@ -395,9 +424,28 @@ impl<S: Text> Parser<S> {
     }
 
     pub(crate) fn lex_token(&mut self) -> Result<Token> {
+        if self.text.can_grow() {
+            self.skip_blanks();
+            while self.cur().is_none() && self.grow(None) {
+                self.skip_blanks();
+            }
+        }
         let token = S::lex(self)?;
         self.track_position(&token);
         Ok(token)
+    }
+
+    /// Waits for more of the text, as [`Text::grow`] does, if it may go on where the input ends. It
+    /// does not go on within a part of it. Returns whether there was any.
+    ///
+    /// Whoever needs what follows calls this where it is, and goes on from there. Nothing is read
+    /// again, so a word that is quoted over many lines takes no more time than many words.
+    pub(crate) fn grow(&mut self, closer: Option<u8>) -> bool {
+        let grown = self.text.can_grow() && self.end == self.text.len() && self.text.grow(closer);
+        if grown {
+            self.end = self.text.len();
+        }
+        grown
     }
 
     /// Updates what the lexer knows about where the next word stands in its command.
@@ -763,10 +811,10 @@ impl<S: Text> Parser<S> {
     }
 
     /// Returns the index of the quote that closes a `$'` string whose content starts at `from`.
-    fn skip_ansi_c(&self, from: usize) -> Option<usize> {
+    fn skip_ansi_c(&mut self, from: usize, at_end: AtEnd) -> Option<usize> {
         let mut index = from;
         loop {
-            match self.byte(index)? {
+            match self.byte_or(index, at_end)? {
                 b'\'' => return Some(index),
                 b'\\' => index += 2,
                 _ => index += 1,
@@ -775,19 +823,21 @@ impl<S: Text> Parser<S> {
     }
 
     /// Returns the index of the parenthesis that closes one opened just before `from`.
-    fn skip_parens(&self, from: usize) -> Option<usize> {
+    fn skip_parens(&mut self, from: usize, at_end: AtEnd) -> Option<usize> {
         let mut depth = 0_u32;
         let mut index = from;
         loop {
-            match self.byte(index)? {
+            match self.byte_or(index, at_end)? {
                 b'(' => depth += 1,
                 b')' if depth == 0 => return Some(index),
                 b')' => depth -= 1,
                 b'\\' => index += 1,
                 b'$' if self.byte(index + 1) == Some(b'\'') => {
-                    index = self.skip_ansi_c(index + 2)?;
+                    index = self.skip_ansi_c(index + 2, at_end)?;
                 }
-                quote @ (b'\'' | b'"' | b'`') => index = self.skip_quoted(index + 1, quote)?,
+                quote @ (b'\'' | b'"' | b'`') => {
+                    index = self.skip_quoted(index + 1, quote, at_end)?;
+                }
                 _ => {}
             }
             index += 1;
@@ -795,10 +845,10 @@ impl<S: Text> Parser<S> {
     }
 
     /// Returns the index of the `quote` that closes a string whose content starts at `from`.
-    fn skip_quoted(&self, from: usize, quote: u8) -> Option<usize> {
+    fn skip_quoted(&mut self, from: usize, quote: u8, at_end: AtEnd) -> Option<usize> {
         let mut index = from;
         loop {
-            match self.byte(index)? {
+            match self.byte_or(index, at_end)? {
                 byte if byte == quote => return Some(index),
                 b'\\' if quote != b'\'' => index += 1,
                 _ => {}
@@ -810,11 +860,11 @@ impl<S: Text> Parser<S> {
     /// Decides whether the text at `from`, which follows `((`, is an arithmetic expression.
     ///
     /// The answer depends only on the text up to the offset it returns, and one byte more.
-    pub(crate) fn arith_scan(&self, from: usize) -> ArithScan {
+    pub(crate) fn arith_scan(&mut self, from: usize) -> ArithScan {
         let mut depth = 0_u32;
         let mut index = from;
         loop {
-            let Some(byte) = self.byte(index) else {
+            let Some(byte) = self.byte_or(index, AtEnd::Wait) else {
                 return ArithScan::Open;
             };
             match byte {
@@ -825,11 +875,13 @@ impl<S: Text> Parser<S> {
                 b')' if depth == 0 => return ArithScan::Command(index),
                 b')' => depth -= 1,
                 b'\\' => index += 1,
-                b'$' if self.byte(index + 1) == Some(b'\'') => match self.skip_ansi_c(index + 2) {
-                    Some(close) => index = close,
-                    None => return ArithScan::Open,
-                },
-                quote @ (b'\'' | b'"') => match self.skip_quoted(index + 1, quote) {
+                b'$' if self.byte(index + 1) == Some(b'\'') => {
+                    match self.skip_ansi_c(index + 2, AtEnd::Wait) {
+                        Some(close) => index = close,
+                        None => return ArithScan::Open,
+                    }
+                }
+                quote @ (b'\'' | b'"') => match self.skip_quoted(index + 1, quote, AtEnd::Wait) {
                     Some(close) => index = close,
                     None => return ArithScan::Open,
                 },
@@ -892,7 +944,19 @@ impl<S: Text> Parser<S> {
 
         // Whether an odd number of single quotes that stand for themselves came before.
         let mut single = false;
-        while let Some(byte) = self.cur() {
+        loop {
+            let Some(byte) = self.cur() else {
+                // Nothing but what closes them ends these.
+                let goes_on = match mode {
+                    Mode::DoubleQuote | Mode::Arith(_) => true,
+                    Mode::Normal | Mode::Regex => depth > 0,
+                    Mode::Param { .. } | Mode::Prompt | Mode::HereDoc => false,
+                };
+                if goes_on && self.grow(None) {
+                    continue;
+                }
+                break;
+            };
             let start = self.pos;
             match mode {
                 Mode::Normal if depth > 0 => match byte {
@@ -968,7 +1032,9 @@ impl<S: Text> Parser<S> {
                     let ends = match end {
                         ArithEnd::Assign(SubscriptText::Word) => is_meta(byte),
                         ArithEnd::Assign(SubscriptText::Spaced) => {
+                            // The quotes in a comment are none.
                             matches!(byte, b'\n' | b';' | b'&' | b'|')
+                                || byte == b'#' && self.is_behind_blank(word_start, start)
                         }
                         _ => false,
                     };
@@ -1021,7 +1087,7 @@ impl<S: Text> Parser<S> {
                 b'\\' => match self.backslash(mode) {
                     Backslash::Continuation => {
                         flush(parts, literal, start);
-                        self.pos += 2;
+                        self.skip_continuation();
                         literal = self.pos;
                         continue;
                     }
@@ -1032,10 +1098,17 @@ impl<S: Text> Parser<S> {
                     Backslash::Literal => None,
                 },
                 b'\'' if quotes => {
-                    let Some(close) = memchr(b'\'', self.text.slice(start + 1..self.end)) else {
-                        return self.unterminated(start, "single quote");
+                    let mut from = start + 1;
+                    let close = loop {
+                        if let Some(found) = memchr(b'\'', self.text.slice(from..self.end)) {
+                            break from + found;
+                        }
+                        from = self.end;
+                        if !self.grow(Some(b'\'')) {
+                            return self.unterminated(start, "single quote");
+                        }
                     };
-                    self.pos = start + close + 2;
+                    self.pos = close + 1;
                     Some(WordPartKind::SingleQuoted)
                 }
                 b'"' if !matches!(mode, Mode::Prompt | Mode::HereDoc) => {
@@ -1078,7 +1151,12 @@ impl<S: Text> Parser<S> {
                     let mut index = start + 1;
                     loop {
                         match memchr2(b'`', b'\\', self.text.slice(index.min(self.end)..self.end)) {
-                            None => return self.unterminated(start, "backquote"),
+                            None => {
+                                index = index.max(self.end);
+                                if !self.grow(Some(b'`')) {
+                                    return self.unterminated(start, "backquote");
+                                }
+                            }
                             Some(found) if self.text.byte(index + found) == b'`' => {
                                 self.pos = index + found + 1;
                                 break;
@@ -1108,6 +1186,16 @@ impl<S: Text> Parser<S> {
         }
         flush(parts, literal, self.pos);
         Ok(())
+    }
+
+    /// Whether a blank is before `index`, in text that starts at `start`. Line breaks that join
+    /// two lines are as good as not there.
+    fn is_behind_blank(&self, start: usize, index: usize) -> bool {
+        let mut end = index;
+        while end >= start + 2 && self.text.slice(end - 2..end) == b"\\\n" {
+            end -= 2;
+        }
+        end > start && matches!(self.text.byte(end - 1), b' ' | b'\t')
     }
 
     fn backslash(&self, mode: Mode) -> Backslash {
@@ -1182,7 +1270,12 @@ impl<S: Text> Parser<S> {
                 let mut index = start + 2;
                 loop {
                     match memchr2(b'\'', b'\\', self.text.slice(index.min(self.end)..self.end)) {
-                        None => return self.unterminated(start, "single quote"),
+                        None => {
+                            index = index.max(self.end);
+                            if !self.grow(Some(b'\'')) {
+                                return self.unterminated(start, "single quote");
+                            }
+                        }
                         Some(found) if self.text.byte(index + found) == b'\'' => {
                             self.pos = index + found + 1;
                             break;
@@ -1265,15 +1358,34 @@ impl<S: Text> Parser<S> {
     /// Finds the end of a `${...}` whose content starts at `from` without interpreting it.
     ///
     /// Returns the offset after the closing brace.
-    fn closing_brace(&self, from: usize, quoting: Quoting) -> Option<usize> {
+    fn closing_brace(&mut self, from: usize, quoting: Quoting) -> Option<usize> {
+        loop {
+            let mut endless = false;
+            let close = self.scan_for_brace(from, quoting, &mut endless);
+            // Where a subscript ends decides what quotes mean, so all of it is looked at again with
+            // more of the text.
+            if close.is_some() || !endless || !self.grow(Some(b'}')) {
+                return close;
+            }
+        }
+    }
+
+    /// Does the work of [`Parser::closing_brace`]. This does not wait for more of the text once a
+    /// subscript sets `endless`.
+    fn scan_for_brace(
+        &mut self,
+        from: usize,
+        quoting: Quoting,
+        endless: &mut bool,
+    ) -> Option<usize> {
         // The expansions around the one being read, and what quotes mean in each. Between two
         // single quotes that stand for themselves, `Double` is `Text` for the time being.
         let mut outer = Vec::new();
-        let mut endless = false;
-        let mut current = (self.operand_quoting(from, quoting, &mut endless), false);
+        let mut current = (self.operand_quoting(from, quoting, endless), false);
         let mut index = from;
         loop {
-            match self.byte(index)? {
+            let at_end = if *endless { AtEnd::Stop } else { AtEnd::Wait };
+            match self.byte_or(index, at_end)? {
                 b'}' => match outer.pop() {
                     Some(around) => current = around,
                     None => return Some(index + 1),
@@ -1282,27 +1394,24 @@ impl<S: Text> Parser<S> {
                     outer.push(current);
                     let (quoting, single) = current;
                     let quoting = if single { quoting.in_single() } else { quoting };
-                    current = (
-                        self.operand_quoting(index + 2, quoting, &mut endless),
-                        false,
-                    );
+                    current = (self.operand_quoting(index + 2, quoting, endless), false);
                     index += 1;
                 }
                 b'\\' => index += 1,
                 b'$' if self.byte(index + 1) == Some(b'(') => {
-                    index = self.skip_parens(index + 2)?;
+                    index = self.skip_parens(index + 2, at_end)?;
                 }
                 b'$' if self.byte(index + 1) == Some(b'$') => index += 1,
                 b'$' if matches!(current, (Quoting::Open | Quoting::Double, false))
                     && self.byte(index + 1) == Some(b'\'') =>
                 {
-                    index = self.skip_ansi_c(index + 2)?;
+                    index = self.skip_ansi_c(index + 2, at_end)?;
                 }
                 b'\'' if current.0 == Quoting::Open => {
-                    index = self.skip_quoted(index + 1, b'\'')?;
+                    index = self.skip_quoted(index + 1, b'\'', at_end)?;
                 }
                 b'\'' => current.1 = !current.1,
-                quote @ (b'"' | b'`') => index = self.skip_quoted(index + 1, quote)?,
+                quote @ (b'"' | b'`') => index = self.skip_quoted(index + 1, quote, at_end)?,
                 _ => {}
             }
             index += 1;
@@ -1316,7 +1425,7 @@ impl<S: Text> Parser<S> {
     ///
     /// Sets `endless` when a subscript goes on to the end of the input. Those within it are
     /// then not looked at: with many of them, that would take time without bound.
-    fn operand_quoting(&self, from: usize, quoting: Quoting, endless: &mut bool) -> Quoting {
+    fn operand_quoting(&mut self, from: usize, quoting: Quoting, endless: &mut bool) -> Quoting {
         if quoting == Quoting::Open {
             return quoting;
         }
@@ -1347,7 +1456,7 @@ impl<S: Text> Parser<S> {
     }
 
     /// Looks for the end of the subscript of a `${...}` whose content starts at `from`.
-    fn subscript_end(&self, from: usize) -> SubscriptEnd {
+    fn subscript_end(&mut self, from: usize) -> SubscriptEnd {
         let mut brackets = 0_u32;
         let mut braces = 0_u32;
         let mut index = from;
@@ -1367,11 +1476,11 @@ impl<S: Text> Parser<S> {
                 b'}' if braces == 0 => return SubscriptEnd::Missing,
                 b'}' => braces -= 1,
                 b'\\' => index += 1,
-                b'$' if next == Some(b'(') => match self.skip_parens(index + 2) {
+                b'$' if next == Some(b'(') => match self.skip_parens(index + 2, AtEnd::Stop) {
                     Some(close) => index = close,
                     None => return SubscriptEnd::Endless,
                 },
-                b'\'' | b'"' | b'`' => match self.skip_quoted(index + 1, byte) {
+                b'\'' | b'"' | b'`' => match self.skip_quoted(index + 1, byte, AtEnd::Stop) {
                     Some(close) => index = close,
                     None => return SubscriptEnd::Endless,
                 },
@@ -1618,20 +1727,25 @@ impl<S: Text> Parser<S> {
             let body_start = self.pos;
             let mut line_start = self.pos;
             let (body_end, terminator, next) = loop {
-                if line_start >= self.end {
+                if line_start >= self.end && !self.grow(None) {
                     let delimiter = self.heredocs[pending.index].delimiter.span;
                     return self.fail(
                         Span::new(delimiter.start as usize, self.end),
                         ParseErrorKind::Unterminated("here-document"),
                     );
                 }
-                let rest = self.text.slice(line_start..self.end);
+                let mut rest = self.text.slice(line_start..self.end);
                 let mut length = memchr(b'\n', rest).unwrap_or(rest.len());
                 // The next line belongs to this one after a backslash at its end, so it is
                 // not the end of the document. Both together may be.
                 let mut joined = Vec::new();
                 while !quoted && length < rest.len() && ends_in_continuation(&rest[..length]) {
                     let from = length + 1;
+                    if from == rest.len() {
+                        // The next line may not be here yet.
+                        self.grow(None);
+                        rest = self.text.slice(line_start..self.end);
+                    }
                     let next = memchr(b'\n', &rest[from..]).unwrap_or(rest.len() - from);
                     if joined.is_empty() {
                         joined.extend_from_slice(&rest[..length]);

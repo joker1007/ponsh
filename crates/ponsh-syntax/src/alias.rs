@@ -30,6 +30,12 @@ const MAX_GROWTH: usize = 64 << 20;
 /// the tree.
 const MAX_NESTED_GROWTH: usize = 1 << 20;
 
+/// How long the text of one command may get that is waited for line by line.
+const MAX_AWAITED: usize = 1 << 30;
+
+/// What returns the next line of a source with its line break, and nothing at the end of it.
+type More<'a> = &'a mut dyn FnMut() -> Vec<u8>;
+
 /// Whether an alias can take the place of a reserved word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReservedWords {
@@ -202,6 +208,12 @@ impl Replacements {
         }
     }
 
+    /// Whether the text is what was written, from the start of the source on.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.start == 0 && self.places.is_empty()
+    }
+
     /// Those of the text behind its first `length` bytes, behind which nothing was replaced.
     fn behind(&self, length: usize) -> Self {
         match self.places.last() {
@@ -288,7 +300,37 @@ impl Lines {
         options: ParseOptions,
         aliases: Aliases<'_>,
     ) -> std::result::Result<Expanded, ParseError> {
-        self.parse(options, aliases, Extent::Line)
+        self.parse(options, aliases, Extent::Line, None)
+    }
+
+    /// Does what [`Lines::read`] does with a source of which only the start may be here. Calls
+    /// `more` for each line that the command goes on in, and not for one behind it, which may be
+    /// for somebody else. At the end of the source `more` returns nothing.
+    ///
+    /// What is here has to end at the end of a line.
+    ///
+    /// ```
+    /// use ponsh_syntax::{Aliases, Lines, ParseOptions};
+    ///
+    /// let mut rest = ["echo yes\n", "fi\n", "echo not read\n"].into_iter();
+    /// let mut more = || rest.next().unwrap_or_default().as_bytes().to_vec();
+    /// let mut lines = Lines::new("if true; then\n", 0);
+    /// let command = lines.read_growing(ParseOptions::default(), Aliases::NONE, &mut more)?;
+    /// assert_eq!(*command.text, *b"if true; then\necho yes\nfi\n");
+    /// assert!(lines.is_at_end());
+    /// # Ok::<(), ponsh_syntax::ParseError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command is not valid, as [`Lines::read`] does.
+    pub fn read_growing(
+        &mut self,
+        options: ParseOptions,
+        aliases: Aliases<'_>,
+        more: &mut dyn FnMut() -> Vec<u8>,
+    ) -> std::result::Result<Expanded, ParseError> {
+        self.parse(options, aliases, Extent::Line, Some(more))
     }
 
     /// Reads all that is left.
@@ -297,7 +339,7 @@ impl Lines {
         options: ParseOptions,
         aliases: Aliases<'_>,
     ) -> Result<Expanded> {
-        self.parse(options, aliases, Extent::Whole)
+        self.parse(options, aliases, Extent::Whole, None)
     }
 
     fn parse(
@@ -305,9 +347,10 @@ impl Lines {
         options: ParseOptions,
         aliases: Aliases<'_>,
         extent: Extent,
+        more: Option<More<'_>>,
     ) -> Result<Expanded> {
         check_length(self.replacements.start + self.buffer.len() + MAX_GROWTH)?;
-        let mut parser = Parser::new(Expansion::new(aliases, self), options);
+        let mut parser = Parser::new(Expansion::new(aliases, self, more), options);
         let result = parser.script(extent);
         self.buffer = parser.text.buffer;
         let (script, end) = result.map_err(|error| self.replacements.error(&error))?;
@@ -359,8 +402,7 @@ struct Value {
 }
 
 /// The replacements in one parse, and the text they are made in.
-#[derive(Debug)]
-pub(crate) struct Expansion<'a> {
+pub(crate) struct Expansion<'a, 'm> {
     aliases: Aliases<'a>,
     lines: &'a mut Lines,
     /// The text of the lines, which is here during the parse.
@@ -376,10 +418,12 @@ pub(crate) struct Expansion<'a> {
     marks: Vec<usize>,
     /// How many groups in braces are open.
     open_braces: usize,
+    /// Where more of the text comes from, unless all of it is here.
+    more: Option<More<'m>>,
 }
 
-impl<'a> Expansion<'a> {
-    fn new(aliases: Aliases<'a>, lines: &'a mut Lines) -> Self {
+impl<'a, 'm> Expansion<'a, 'm> {
+    fn new(aliases: Aliases<'a>, lines: &'a mut Lines, more: Option<More<'m>>) -> Self {
         let buffer = mem::take(&mut lines.buffer);
         Expansion {
             aliases,
@@ -391,6 +435,7 @@ impl<'a> Expansion<'a> {
             nested_growth: 0,
             marks: Vec::new(),
             open_braces: 0,
+            more,
         }
     }
 
@@ -440,7 +485,7 @@ impl<'a> Expansion<'a> {
     }
 }
 
-impl Text for Expansion<'_> {
+impl Text for Expansion<'_, '_> {
     const REPLACES: bool = true;
 
     fn len(&self) -> usize {
@@ -449,10 +494,17 @@ impl Text for Expansion<'_> {
 
     #[inline]
     fn byte(&self, index: usize) -> u8 {
+        #[cfg(test)]
+        tests::note_look(1);
         self.buffer.byte(index)
     }
 
     fn slice(&self, range: Range<usize>) -> &[u8] {
+        #[cfg(test)]
+        if range.end == self.len() {
+            // Only what is left of the text can be looked through again when there is more of it.
+            tests::note_look(range.len());
+        }
         self.buffer.slice(range)
     }
 
@@ -525,6 +577,27 @@ impl Text for Expansion<'_> {
     fn close_brace(&mut self) {
         self.open_braces -= 1;
     }
+
+    #[inline]
+    fn can_grow(&self) -> bool {
+        self.more.is_some()
+    }
+
+    fn grow(&mut self, closer: Option<u8>) -> bool {
+        let before = self.buffer.len();
+        while let Some(more) = &mut self.more {
+            let line = more();
+            if line.is_empty() || self.buffer.len() + line.len() > MAX_AWAITED {
+                self.more = None;
+                break;
+            }
+            self.buffer.extend(&line);
+            if closer.is_none_or(|closer| line.contains(&closer)) {
+                break;
+            }
+        }
+        self.buffer.len() > before
+    }
 }
 
 /// The text of a word without any quoting or expansion, which can be the name of an alias.
@@ -541,7 +614,7 @@ fn plain_name<'t>(word: &Word, text: &'t impl Text) -> Option<Cow<'t, [u8]>> {
     }
 }
 
-impl Parser<Expansion<'_>> {
+impl Parser<Expansion<'_, '_>> {
     /// Whether the word that is lexed starts a command, where it can be an alias.
     fn is_at_command(&self) -> bool {
         self.position == Position::CommandStart
@@ -655,4 +728,77 @@ fn is_quoted(token: &Token) -> bool {
                 | WordPartKind::Locale(_)
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::{Aliases, Lines};
+    use crate::ParseOptions;
+
+    thread_local! {
+        /// How many bytes of texts were looked at.
+        static LOOKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note_look(bytes: usize) {
+        LOOKS.set(LOOKS.get() + bytes);
+    }
+
+    #[test]
+    fn what_goes_on_over_many_lines_is_read_about_once() {
+        const LINES: usize = 2000;
+        let mut slow = Vec::new();
+        for (start, line, end) in [
+            ("awk '", "'\"$x\"' { print }", "'"),
+            ("echo '", "I don'\\''t know", "'"),
+            ("echo '", "a line", "'"),
+            ("echo $'", "it\\'s", "'"),
+            ("echo $'", "'$'", "'"),
+            ("echo \"", "a $x ${y:-z} $(echo 'q')", "\""),
+            ("echo \"", "\"'a'\"", "\""),
+            ("echo `", "echo a", "`"),
+            ("echo $((", "1 + (2) +", "0))"),
+            ("echo $[", "1 + (2) +", "0]"),
+            ("((", "1 + (2) +", "0))"),
+            ("for ((i = ", "1 + (2) +", "0; i < 1; i++)); do :; done"),
+            ("echo ${x:-", "it is (a) 'q' \"d\" $(echo) `b`", "}"),
+            ("echo \"${x:-", "it is (a) 'q' $(echo) `b`", "}\""),
+            ("echo \"${x#", "it is (a) 'q' \"d\"", "}\""),
+            ("echo ${x:-", "${y:-z}", "}"),
+            ("echo @(", "a|(b)|'c'|\"d\"|", "e)"),
+            ("[[ x =~ (", "a|(b)|'c'|\"d\"|", "e) ]]"),
+            ("echo $(", "echo 'a' \"b\" # c'", ")"),
+            ("v=(", "[1]=a 'b' \"c\"", ")"),
+            ("v[", "1 + 'a' +", "0]=1"),
+            ("echo ", "a\\", "b"),
+            ("cat <<E\n", "a $x ${y} $((1))", "E"),
+            ("cat <<'E'\n", "a $x", "E"),
+            ("f() {\n", "echo 'a' \"b\" # c'", "}"),
+        ] {
+            let mut source = start.to_owned();
+            source.extend(std::iter::repeat_n(line, LINES).flat_map(|line| [line, "\n"]));
+            source.push_str(end);
+            source.push('\n');
+            let mut rest = source.split_inclusive('\n');
+            let mut more = || rest.next().unwrap_or_default().as_bytes().to_vec();
+            let options = ParseOptions { extglob: true };
+            LOOKS.set(0);
+            let read = Lines::new("", 0).read_growing(options, Aliases::NONE, &mut more);
+            let looks = LOOKS.get() / source.len();
+            assert_eq!(
+                read.map(|read| read.text.len()),
+                Ok(source.len()),
+                "{start}"
+            );
+            if looks >= 40 {
+                slow.push((start, line, looks));
+            }
+        }
+        assert!(
+            slow.is_empty(),
+            "each byte was looked at many times: {slow:?}"
+        );
+    }
 }

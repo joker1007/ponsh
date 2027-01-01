@@ -132,7 +132,7 @@ enum Origin {
     InteractiveCommandString,
     /// They are a file: the script of the invocation.
     Script,
-    /// They were read from the standard input.
+    /// They are read from the standard input, one line after the other.
     Input,
 }
 
@@ -307,13 +307,17 @@ fn request(mut args: impl Iterator<Item = OsString>) -> Result<Request, Failure>
         match args.next_if(|_| !flags.input) {
             // Without a terminal there is nobody to prompt: the commands are read as a script.
             None if at_terminal => (shell_name, Vec::new(), Origin::Terminal),
-            None => (shell_name, read_input()?, Origin::Input),
+            None => (shell_name, Vec::new(), Origin::Input),
             Some(script) if flags.interactive => {
                 return Err(format!(
                     "{}: -i takes no script\n{USAGE}\n{HINT}",
                     String::from_utf8_lossy(&script)
                 )
                 .into());
+            }
+            Some(script) if is_input(&script) => {
+                script_path = Some(script.clone());
+                (script, Vec::new(), Origin::Input)
             }
             Some(script) => {
                 let (path, source) = read_script(&script)?;
@@ -333,6 +337,23 @@ fn request(mut args: impl Iterator<Item = OsString>) -> Result<Request, Failure>
         login: flags.login,
         options: flags.options,
     })))
+}
+
+/// Whether the script `name` is the pipe that is the standard input, as `/dev/stdin` can be. The
+/// commands read from the same pipe then. A file that is opened by such a name is read from its
+/// start, whatever the commands read.
+fn is_input(name: &[u8]) -> bool {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    // Nothing is asked of the system for the scripts that there are mostly.
+    if !name.starts_with(b"/dev/") && !name.starts_with(b"/proc/") {
+        return false;
+    }
+    fs::metadata(OsStr::from_bytes(name)).is_ok_and(|file| {
+        file.file_type().is_fifo()
+            && ponsh_sys::identity(ponsh_sys::STDIN)
+                .is_ok_and(|pipe| pipe == (file.dev(), file.ino()))
+    })
 }
 
 /// The script `name`: its path and what is in it. One that is not in the current directory is
@@ -379,17 +400,6 @@ fn read_script(name: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Failure> {
         }
     }
     Err(failure(&error))
-}
-
-/// All of the standard input.
-fn read_input() -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-
-    let mut source = Vec::new();
-    io::stdin()
-        .read_to_end(&mut source)
-        .map_err(|error| format!("standard input: {error}"))?;
-    Ok(source)
 }
 
 fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
@@ -440,10 +450,10 @@ fn run(invocation: Invocation, inherited: &ponsh_sys::SignalMask) -> u8 {
     }
     if invocation.origin == Origin::CommandString {
         shell.run_command_string(&invocation.source);
+    } else if invocation.origin == Origin::Input {
+        shell.run_input(invocation.script);
     } else if let Some(script) = invocation.script {
         shell.run_file(script, &invocation.source);
-    } else {
-        shell.run(&invocation.source);
     }
     u8::try_from(shell.finish()).unwrap_or(1)
 }

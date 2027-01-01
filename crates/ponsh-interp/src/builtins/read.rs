@@ -117,6 +117,42 @@ pub(crate) struct Peeking {
     fds_to: Option<Fd>,
     /// The pipes that others may read from at the same time, the latest at the end.
     shared: Vec<SharedPipe>,
+    script: ScriptAhead,
+}
+
+/// What was read ahead of a script that is a file at the standard input. Most commands do not
+/// read from there, so the position of the file is put right only for what may see it: see
+/// [`Peeking::settle_script`].
+#[derive(Debug, Default)]
+struct ScriptAhead {
+    bytes: Bytes,
+    /// How many of them were taken.
+    taken: usize,
+}
+
+impl ScriptAhead {
+    fn rest(&self) -> &[u8] {
+        &self.bytes[self.taken..]
+    }
+
+    /// Moves what is there of the next line to `line`. Returns whether that is all of it.
+    fn take_line(&mut self, line: &mut Bytes) -> bool {
+        let rest = self.rest();
+        let end = memchr::memchr(b'\n', rest);
+        let length = end.map_or(rest.len(), |end| end + 1);
+        line.extend_from_slice(&rest[..length]);
+        self.taken += length;
+        end.is_some()
+    }
+
+    /// Reads on in the file that is the standard input. Returns whether there was anything.
+    fn fill(&mut self) -> io::Result<bool> {
+        self.bytes.resize(AHEAD, 0);
+        self.taken = 0;
+        let result = ponsh_sys::read_stored(ponsh_sys::STDIN, &mut self.bytes);
+        self.bytes.truncate(*result.as_ref().unwrap_or(&0));
+        Ok(result? > 0)
+    }
 }
 
 /// A pipe that is read a byte at a time as others may read from it: another copy of the shell
@@ -191,6 +227,18 @@ impl Peeking {
         if let Some(fds_to) = &mut self.fds_to {
             // The number may be the highest there is.
             *fds_to = (*fds_to).max(fd.min(Fd::from(SHARED_FDS_TO) - 1) + 1);
+        }
+    }
+
+    /// Moves the position of the standard input to where the script goes on, if more of it was
+    /// read. This comes before everything that may read from there, or make it something else: a
+    /// copy of the shell, a program, a builtin that reads, a redirection, and the end.
+    #[inline]
+    pub(crate) fn settle_script(&mut self) {
+        let left = self.script.rest().len();
+        if left > 0 {
+            let _ = ponsh_sys::unread(ponsh_sys::STDIN, left);
+            self.script.taken = self.script.bytes.len();
         }
     }
 
@@ -333,8 +381,11 @@ impl Input {
     /// every byte and is to stay small.
     #[inline(never)]
     fn fill(&mut self, shell: &mut Shell) -> io::Result<()> {
-        if !self.settled && self.take_rest(shell) {
-            return Ok(());
+        if !self.settled {
+            shell.peeking.settle_script();
+            if self.take_rest(shell) {
+                return Ok(());
+            }
         }
         let result = self.read_more(shell);
         if let Err(error) = &result
@@ -880,12 +931,50 @@ pub(super) fn refuse_name(shell: &Shell, builtin: &str, name: &[u8]) -> i32 {
     1
 }
 
+/// The next line of a script that comes from the standard input, and nothing at the end of it.
+/// What follows is for whoever reads there next. Calls `interrupted` when a signal comes before
+/// the line does. The inner error is that of reading.
+pub(crate) fn read_script_line(
+    shell: &mut Shell,
+    interrupted: impl Fn(&mut Shell) -> Exec,
+) -> Exec<io::Result<Bytes>> {
+    let mut line = Bytes::new();
+    while !shell.peeking.script.take_line(&mut line) {
+        let mut input = Input::of(ponsh_sys::STDIN, b'\n', None);
+        if !matches!(input.kind, InputKind::Stored) {
+            let more = next_line_or(shell, &mut input, b'\n', interrupted);
+            input.give_back(shell);
+            return Ok(more?.map(|more| {
+                line.extend(more.unwrap_or_default());
+                line
+            }));
+        }
+        match shell.peeking.script.fill() {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) if error.kind() == ErrorKind::Interrupted => interrupted(shell)?,
+            Err(error) => return Ok(Err(error)),
+        }
+    }
+    Ok(Ok(line))
+}
+
 /// The next line of `input` with the delimiter that ends it, or `None` at the end. The
 /// inner error is that of reading.
 fn next_line(
     shell: &mut Shell,
     input: &mut Input,
     delimiter: u8,
+) -> Exec<io::Result<Option<Bytes>>> {
+    next_line_or(shell, input, delimiter, Shell::run_pending_traps)
+}
+
+/// Does what [`next_line`] does, and calls `interrupted` when a signal comes.
+fn next_line_or(
+    shell: &mut Shell,
+    input: &mut Input,
+    delimiter: u8,
+    interrupted: impl Fn(&mut Shell) -> Exec,
 ) -> Exec<io::Result<Option<Bytes>>> {
     let mut line = Bytes::new();
     loop {
@@ -896,7 +985,7 @@ fn next_line(
                     break;
                 }
             }
-            Err(error) if error.kind() == ErrorKind::Interrupted => shell.run_pending_traps()?,
+            Err(error) if error.kind() == ErrorKind::Interrupted => interrupted(shell)?,
             Ok(None) => break,
             Err(error) => return Ok(Err(error)),
         }
@@ -1004,6 +1093,7 @@ fn read_lines(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
     let first = origin.unwrap_or(0);
 
     if limit == usize::MAX && callback.is_none() {
+        shell.peeking.settle_script();
         let mut input = shell.peeking.take_rest(fd);
         let status = match read_into(fd, &mut input, ponsh_sys::read_or_give_up) {
             Ok(()) => 0,

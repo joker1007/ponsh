@@ -686,6 +686,22 @@ pub fn is_writable(fd: Fd) -> bool {
     flags != -1 && flags & libc::O_ACCMODE != libc::O_RDONLY
 }
 
+/// Makes reads from `fd` wait for something to come if they do not. This is so then for everybody
+/// who has the same open file.
+///
+/// # Errors
+///
+/// Returns the system's error.
+pub fn make_waiting(fd: Fd) -> io::Result<()> {
+    // SAFETY: this command of fcntl takes no argument and no pointer.
+    let flags = check(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
+    if flags & libc::O_NONBLOCK != 0 {
+        // SAFETY: this command of fcntl takes an int and no pointer.
+        check(unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) })?;
+    }
+    Ok(())
+}
+
 /// Copies the first bytes that the pipe `fd` has into `buffer` without taking them from it,
 /// and returns how many: zero if there are none and nobody can write any. This never waits.
 ///

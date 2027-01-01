@@ -208,6 +208,14 @@ impl Position {
         }
     }
 
+    /// Whether `chunk` was read from the same text, in which aliases were to be replaced.
+    pub(crate) fn is_in_text_of(&self, chunk: &Chunk) -> bool {
+        match (&self.written, &chunk.written) {
+            (Some(own), Some(other)) => Rc::ptr_eq(&own.text, &other.text),
+            _ => false,
+        }
+    }
+
     /// Goes on to `chunk`, the next line of the text.
     pub(crate) fn enter(&mut self, chunk: &Chunk) {
         // Without aliases every line has the same source.
