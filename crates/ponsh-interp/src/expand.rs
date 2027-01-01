@@ -1,5 +1,6 @@
 //! Word expansion: from the words of the syntax tree to the strings a command gets.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use ponsh_expand::arith::{ArithError, Expr};
@@ -979,17 +980,24 @@ impl Shell {
         {
             return self.variable_into(cx, name, out);
         }
-        let counts_nothing = matches!(param.op, Some(ParamOp::Length))
-            && param.subscript.is_none()
-            && self.vars.is_reference(name)
-            && !self.has_value(name);
+        let array = self.array_of_counted(param, name);
+        let counts_nothing = array.as_deref().is_some_and(|array| {
+            if self.options.nounset {
+                // As in bash, a string has no elements then.
+                !self.holds_elements(array)
+            } else {
+                !self.has_value(name)
+            }
+        });
         let value = if counts_nothing {
-            // As in bash, the subscript of the reference is not looked at, which may run commands.
+            // As in bash, the subscript is not looked at, which may run commands.
             Val::Scalar(None)
         } else {
             self.param_value(cx, param, name)?
         };
-        if self.options.nounset && self.lacks_value(cx, param, name, &value) {
+        // The length of an element is zero if an array is without it.
+        let may_lack = array.is_some() && !counts_nothing;
+        if self.options.nounset && !may_lack && self.lacks_value(cx, param, name, &value) {
             let error = ArithError::unset(&shown_parameter(cx, param, name));
             // As in bash, this one costs the line and not the shell.
             if counts_elements(param) {
@@ -1023,19 +1031,32 @@ impl Shell {
         Ok(())
     }
 
+    /// The array of the element whose characters `param` counts, be it the one of a reference.
+    fn array_of_counted<'n>(&self, param: &Param, name: &'n str) -> Option<Cow<'n, str>> {
+        if param.indirect || !matches!(param.op, Some(ParamOp::Length)) {
+            return None;
+        }
+        match &param.subscript {
+            Some(Subscript::Index(_)) => Some(Cow::Borrowed(name)),
+            Some(_) => None,
+            None => match self.follow(name) {
+                Referent::Element { array, .. } => Some(Cow::Owned(array)),
+                _ => None,
+            },
+        }
+    }
+
+    /// Whether `name` is an array that was given a value, which may be an empty one.
+    fn holds_elements(&self, name: &str) -> bool {
+        let dynamic = || self.dynamic_array(name);
+        self.array(name).is_some_and(|var| !var.bare)
+            || dynamic().is_some_and(|items| !items.is_empty())
+    }
+
     /// Whether `set -u` makes an error of expanding `param`, which stands for `value`.
     fn lacks_value(&self, cx: Cx, param: &Param, name: &str, value: &Val) -> bool {
         match (&param.op, &param.subscript) {
             (Some(ParamOp::Test { .. } | ParamOp::PrefixNames { .. }), _) => false,
-            // The length of an array, and of an element of one, is zero if nothing is there.
-            (Some(ParamOp::Length), Some(Subscript::Index(_)))
-                if self.array(name).is_some_and(|var| !var.bare)
-                    || self
-                        .dynamic_array(name)
-                        .is_some_and(|items| !items.is_empty()) =>
-            {
-                false
-            }
             // The attributes are those of the array, also of one without an element 0.
             (Some(ParamOp::Transform(operator)), None)
                 if !param.indirect && matches!(cx.chunk.word(*operator), "a" | "A") =>

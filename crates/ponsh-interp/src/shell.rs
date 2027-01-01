@@ -32,6 +32,9 @@ const MOST_SUBSCRIPTS: u32 = 1024;
 pub(crate) struct Subscripts {
     /// How many there are, each for the one before it.
     depth: u32,
+    /// The depth of the expression of `let` in which the subscript of a reference is not
+    /// expanded, if there is one.
+    literal_at: Option<u32>,
     /// Why the last [`ArithError::stopped`] came about.
     pub(crate) stopped: Option<Flow>,
 }
@@ -1271,6 +1274,19 @@ impl Shell {
         found
     }
 
+    /// Runs `evaluate`, which reads the subscripts of references as they are, without expanding
+    /// them. This is not so for what stands in another subscript.
+    pub(crate) fn with_literal_references<T>(
+        &mut self,
+        evaluate: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let depth = self.subscripts.depth;
+        let outer = self.subscripts.literal_at.replace(depth);
+        let result = evaluate(self);
+        self.subscripts.literal_at = outer;
+        result
+    }
+
     /// Turns the text of a subscript into the key it names in `name`.
     fn key(&mut self, name: &str, subscript: &[u8]) -> Result<Key, ArithError> {
         self.key_in(name, subscript, None)
@@ -1351,7 +1367,7 @@ impl Shell {
     }
 
     /// Applies the attributes of `var` to a value about to be assigned to it.
-    fn convert(&mut self, name: &str, value: Bytes) -> Result<Bytes, ArithError> {
+    pub(crate) fn convert(&mut self, name: &str, value: Bytes) -> Result<Bytes, ArithError> {
         let (integer, lower, upper) = match self.vars.get(name) {
             Some(var) => (var.integer, var.lower, var.upper),
             None => return Ok(value),
@@ -1681,14 +1697,20 @@ impl Shell {
 impl arith::Env for Shell {
     fn get(&mut self, name: &str, subscript: Option<&[u8]>) -> Result<Option<Vec<u8>>, ArithError> {
         if self.options.nounset
-            && subscript.is_none()
-            && self.vars.is_reference(name)
+            && (subscript.is_some() || self.vars.is_reference(name))
             && !self.has_value(name)
         {
-            // Found before the subscript of the reference runs any commands.
+            // Found before the subscript, or that of the reference, runs any commands.
             return Err(ArithError::unset(name));
         }
-        let value = self.scalar_value(name, subscript)?;
+        let value = if subscript.is_none()
+            && self.subscripts.literal_at == Some(self.subscripts.depth)
+            && let Referent::Element { array, subscript } = self.follow(name)
+        {
+            self.scalar_value(&array, Some(&subscript))?
+        } else {
+            self.scalar_value(name, subscript)?
+        };
         // An element that is not set is zero, as long as the array has a value.
         if value.is_none() && self.options.nounset && !self.has_value(name) {
             return Err(ArithError::unset(name));

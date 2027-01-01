@@ -359,7 +359,9 @@ Declares variables. `-a` makes an indexed array, `-A` an associative one, `-i` a
 integer, `-l` and `-u` a value in lower or upper case, `-n` a reference to another
 variable or an element of an array, `-r` a read-only and `-x` an exported one. `+` in place of the dash takes the
 attribute away. In a function the variable is local, unless `-g` is given. An array of one
-kind does not become one of the other. `-p` prints
+kind does not become one of the other, and `+a` and `+A` are refused for an array. With
+`-a` or `-A`, an argument whose value is the text of a list, as in `declare -a 'x=(1 2)'`,
+is read as that list. `-p` prints
 declarations, `-f` functions and `-F` their names. `-c`, `-I` and `-t` are not there.
 
 ## `dirs`

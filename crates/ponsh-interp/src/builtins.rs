@@ -1895,10 +1895,16 @@ fn builtin(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 }
 
 fn let_(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
+    let literal = shell.expands_once();
     let mut last = 0;
     for expression in &args[1..] {
+        let value = if literal {
+            shell.with_literal_references(|shell| shell.try_arith(expression))
+        } else {
+            shell.try_arith(expression)
+        };
         // Those after an error are not evaluated.
-        let Some(value) = shell.try_arith(expression)? else {
+        let Some(value) = value? else {
             return Ok(1);
         };
         last = value;
@@ -2520,11 +2526,35 @@ fn declaration_after(start: &str, name: &str, var: &Var, charset: Charset) -> By
 /// One operand of a declaration: a name, with a value if one is assigned.
 struct Operand<'a> {
     name: std::borrow::Cow<'a, str>,
+    form: Form,
     subscript: Option<Bytes>,
     /// Whether the subscript is the text of a word, which still has to be expanded.
     raw_subscript: bool,
     append: bool,
     value: Option<Rhs>,
+}
+
+/// How an operand was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// The parser took it for an assignment, and its value is ready.
+    Assignment,
+    /// Any other word.
+    Word,
+    /// A word whose value is the text of a list, which still has to be read.
+    RawList,
+}
+
+impl Operand<'_> {
+    /// Takes the value of a word for a list if it is the text of one.
+    fn take_for_list(&mut self) {
+        if self.form == Form::Word
+            && matches!(&self.value, Some(Rhs::Scalar(text))
+                if text.starts_with(b"(") && text.ends_with(b")"))
+        {
+            self.form = Form::RawList;
+        }
+    }
 }
 
 /// Reads an operand that came from a word: `name`, `name=value` or `name+=value`.
@@ -2548,6 +2578,7 @@ fn word_operand(word: &[u8]) -> Operand<'static> {
     };
     Operand {
         name: std::borrow::Cow::Owned(name.to_owned()),
+        form: Form::Word,
         raw_subscript: subscript.is_some(),
         subscript: subscript.map(<[u8]>::to_vec),
         append,
@@ -2591,6 +2622,7 @@ pub(crate) fn declare(
             written.push(assign.name.as_bytes());
             operands.push(Operand {
                 name: std::borrow::Cow::Borrowed(assign.name),
+                form: Form::Assignment,
                 subscript: assign.subscript,
                 raw_subscript: false,
                 append: assign.append,
@@ -2640,6 +2672,14 @@ pub(crate) fn declare(
                     );
                 }
             }
+        }
+    }
+    for (both, letter) in [
+        (set.indexed && clear.indexed, 'a'),
+        (set.associative && clear.associative, 'A'),
+    ] {
+        if both {
+            return usage(shell, args, &format!("-{letter}: invalid option"));
         }
     }
     if set.functions {
@@ -2753,7 +2793,17 @@ pub(crate) fn declare(
             status = 1;
             continue;
         }
-        if !set.nameref && !clear.nameref {
+        if (set.indexed || set.associative) && !set.nameref {
+            operand.take_for_list();
+        }
+        // With `+n`, a value is for what the reference stands for until then.
+        let releases = clear.nameref && !local;
+        let follows = if releases {
+            operand.value.is_some() && !shell.vars.is_readonly(name)
+        } else {
+            !clear.nameref
+        };
+        if !set.nameref && follows {
             let followed = if !local {
                 follow_operand(shell, command, &mut operand, set)?
             } else if shell.vars.is_local(name) {
@@ -2767,6 +2817,11 @@ pub(crate) fn declare(
                 status = status.max(i32::from(followed == Followed::Refused));
                 continue;
             }
+        }
+        if operand.form == Form::RawList {
+            // As in bash, the list is for the whole variable, and the subscript goes unread.
+            operand.subscript = None;
+            operand.raw_subscript = false;
         }
         if unexport && operand.value.is_none() && shell.vars.get(&operand.name).is_none() {
             continue;
@@ -2797,6 +2852,11 @@ pub(crate) fn declare(
             if !local && computed.is_constant() && (set.readonly || !computed.is_array()) {
                 shell.settle_computed(name, computed);
             } else if !local {
+                if clear.indexed && computed.is_array() {
+                    shell.report(format_args!("{}: {name}: {CANNOT_DESTROY}", lossy(command)));
+                    status = 1;
+                    continue;
+                }
                 if let Some(Rhs::Scalar(value)) = operand.value {
                     if computed.takes_elements() {
                         expand_operand(shell, &mut operand.subscript, &mut operand.raw_subscript)?;
@@ -2852,11 +2912,13 @@ pub(crate) fn declare(
             let associative = set.associative
                 || var.is_some_and(|var| matches!(var.value, Some(Value::Assoc(_))));
             let takes = operand.value.is_some()
-                && var.is_none_or(|var| !var.readonly && wrong_kind(var, set).is_none());
+                && var.is_none_or(|var| !var.readonly && wrong_kind(var, set).is_none())
+                && !destroys_array(shell, &operand, set, clear);
             if takes {
                 shell.vars.swap_global(name);
                 let expanded =
-                    expand_operand(shell, &mut operand.subscript, &mut operand.raw_subscript);
+                    expand_operand(shell, &mut operand.subscript, &mut operand.raw_subscript)
+                        .and_then(|()| read_list(shell, &mut operand.value, &mut operand.form));
                 if expanded.is_ok() {
                     evaluate_operand(shell, &mut operand, integer, associative);
                 }
@@ -2870,6 +2932,12 @@ pub(crate) fn declare(
         }
         if !declared? {
             status = 1;
+        } else if releases && name != written {
+            let swapped = set.global && shell.vars.swap_global(&written);
+            shell.vars.entry(&written).nameref = false;
+            if swapped {
+                shell.vars.swap_global(&written);
+            }
         }
     }
     Ok(status)
@@ -2893,6 +2961,13 @@ fn follow_operand(
 ) -> Exec<Followed> {
     // With `-g`, a variable of a function may hide the one that is meant.
     let swapped = set.global && shell.vars.swap_global(&operand.name);
+    if operand.form == Form::RawList
+        && operand.subscript.is_some()
+        && shell.vars.is_reference(&operand.name)
+    {
+        // As in bash, the list is for the reference itself.
+        shell.stop_reference(&operand.name);
+    }
     let referent = shell
         .vars
         .is_reference(&operand.name)
@@ -2909,17 +2984,18 @@ fn follow_operand(
     let Some((target, subscript)) = target else {
         let name = &*operand.name;
         if !set.global
-            && operand.subscript.is_some()
+            && (operand.subscript.is_some() || operand.form == Form::RawList)
             && operand.value.is_some()
             && shell.vars.is_reference(name)
             && !shell.vars.is_readonly(name)
         {
-            // It becomes the array that the element is for.
+            // It becomes the array that the element or the list is for.
             shell.stop_reference(name);
         }
         return Ok(Followed::Declare);
     };
-    if let Some(subscript) = subscript {
+    let changes = !matches!(command, b"export" | b"readonly");
+    if let Some(subscript) = subscript.filter(|_| !(changes && operand.form == Form::RawList)) {
         let list = matches!(operand.value, Some(Rhs::Array(_)));
         if list || operand.subscript.is_some() {
             let error = no_variable(&target, &subscript);
@@ -3003,6 +3079,81 @@ fn wrong_kind(var: &Var, set: Attributes) -> Option<&'static str> {
         }
         Some(Value::Assoc(_)) if set.indexed => Some("cannot convert associative to indexed array"),
         _ => None,
+    }
+}
+
+/// Reads the value of an operand if it is the text of a list. As with [`expand_operand`], this is
+/// only done when it is certain that the variable gets it.
+fn read_list(shell: &mut Shell, value: &mut Option<Rhs>, form: &mut Form) -> Exec {
+    if *form == Form::RawList
+        && let Some(Rhs::Scalar(text)) = value
+    {
+        *value = Some(shell.expand_list(text)?);
+        *form = Form::Word;
+    }
+    Ok(())
+}
+
+/// Makes of the values that were read for the variable `name` what its attributes ask for.
+fn convert_list(shell: &mut Shell, name: &str, value: &mut Option<Rhs>) -> Exec {
+    let Some(Rhs::Array(items)) = value else {
+        return Ok(());
+    };
+    let var = shell.vars.get(name);
+    let associative = var.is_some_and(|var| matches!(var.value, Some(Value::Assoc(_))));
+    for (index, (key, value)) in items.iter_mut().enumerate() {
+        // Without brackets, every other word is a key.
+        if associative && key.is_none() && index % 2 == 0 {
+            continue;
+        }
+        *value = match shell.convert(name, std::mem::take(value)) {
+            Ok(value) => value,
+            Err(error) => return shell.fail_for(&error),
+        };
+    }
+    Ok(())
+}
+
+/// Gives the variable `name` the value of an operand with the subscript `subscript`.
+fn assign_operand(
+    shell: &mut Shell,
+    name: &str,
+    subscript: Option<&[u8]>,
+    value: Option<Rhs>,
+    append: bool,
+) -> Result<(), ArithError> {
+    match value {
+        None => Ok(()),
+        Some(Rhs::Scalar(value)) if shell.vars.is_reference(name) && subscript.is_none() => {
+            // The value of a name reference is the name it stands for, not a value for it.
+            shell.vars.entry(name).value = Some(Value::Scalar(value));
+            Ok(())
+        }
+        Some(Rhs::Scalar(_)) if subscript.is_some_and(<[u8]>::is_empty) => Err(
+            ArithError::refused(format!("{name}[]: bad array subscript")),
+        ),
+        Some(Rhs::Scalar(value)) => shell.try_assign(name, subscript, value, append),
+        Some(Rhs::Array(items)) => shell.assign_array(name, subscript, items, append),
+    }
+}
+
+/// What is said about `declare +a` and `declare +A` for an array.
+const CANNOT_DESTROY: &str = "cannot destroy array variables in this way";
+
+/// Whether `clear` is to take away the kind of array that the variable of `operand` is, or
+/// becomes with the operand.
+fn destroys_array(shell: &Shell, operand: &Operand, set: Attributes, clear: Attributes) -> bool {
+    let list = matches!(operand.value, Some(Rhs::Array(_)));
+    let var = shell.vars.get(&operand.name);
+    match var.and_then(|var| var.value.as_ref()) {
+        Some(Value::Indexed(_)) => clear.indexed,
+        Some(Value::Assoc(_)) => clear.associative,
+        _ if !clear.indexed || set.associative => false,
+        Some(Value::Scalar(_)) => list,
+        None => {
+            let is_new = var.is_none() || shell.vars.is_local(&operand.name);
+            list || operand.subscript.is_some() && is_new
+        }
     }
 }
 
@@ -3144,6 +3295,34 @@ fn change_kind(var: &mut Var, set: Attributes) {
     }
 }
 
+/// Gives `var` the attributes of `set` and takes those of `clear` away, but for its kind and
+/// whether it is read-only.
+fn change_attributes(var: &mut Var, set: Attributes, clear: Attributes) {
+    var.integer = (var.integer || set.integer) && !clear.integer;
+    var.lower = (var.lower || set.lower) && !clear.lower && !set.upper;
+    var.upper = (var.upper || set.upper) && !clear.upper && !set.lower;
+    var.nameref = (var.nameref || set.nameref) && !clear.nameref;
+    var.exported = (var.exported || set.exported) && !clear.exported;
+}
+
+/// Whether `kind` has an attribute that says what kind of variable it is.
+fn alters(kind: Attributes) -> bool {
+    kind.indexed || kind.associative || kind.integer || kind.lower || kind.upper || kind.nameref
+}
+
+/// Whether no attribute is for the value. As in bash, only then is an assignment to a read-only
+/// variable refused like a plain one.
+fn leaves_value(set: Attributes, clear: Attributes) -> bool {
+    !(set.indexed
+        || set.associative
+        || set.integer
+        || clear.integer
+        || set.lower
+        || clear.lower
+        || set.upper
+        || clear.upper)
+}
+
 /// Declares `operand` with the attributes of `set` and without those of `clear`, and gives it
 /// its value. Returns whether that worked. A value or a subscript with a variable that has no
 /// value ends the shell under `set -u`.
@@ -3157,23 +3336,13 @@ fn declare_variable(
     if !check_reference(shell, command, operand, set, clear) {
         return Ok(false);
     }
+    let destroys = destroys_array(shell, operand, set, clear);
     let name = &*operand.name;
     let var = shell.vars.entry(name);
     // Only `declare` and its like change what kind of variable it is.
-    let alters = |kind: Attributes| {
-        kind.indexed || kind.associative || kind.integer || kind.lower || kind.upper || kind.nameref
-    };
     let changes = !matches!(command, b"export" | b"readonly");
     let altered = changes && (alters(set) || alters(clear));
-    // As in bash, only without an attribute for the value is it refused like a plain assignment.
-    let is_plain = !(set.indexed
-        || set.associative
-        || set.integer
-        || clear.integer
-        || set.lower
-        || clear.lower
-        || set.upper
-        || clear.upper);
+    let is_plain = leaves_value(set, clear);
     if var.readonly && (operand.value.is_some() || clear.readonly || altered) {
         if matches!(operand.value, Some(Rhs::Array(_))) {
             shell.report(format_args!("{name}: readonly variable"));
@@ -3193,7 +3362,19 @@ fn declare_variable(
         }
         return Ok(false);
     }
-    let list = matches!(operand.value, Some(Rhs::Array(_)));
+    let mut list = matches!(operand.value, Some(Rhs::Array(_)));
+    let destroys = changes && destroys;
+    if destroys {
+        if operand.subscript.is_some() {
+            become_array(var);
+        }
+        shell.report(format_args!("{}: {name}: {CANNOT_DESTROY}", lossy(command)));
+        // As in bash, a list is assigned all the same.
+        if !list {
+            return Ok(false);
+        }
+    }
+    let var = shell.vars.entry(name);
     let wrong = wrong_kind(var, set);
     if let Some(wrong) = wrong
         && (changes || list)
@@ -3205,43 +3386,39 @@ fn declare_variable(
         shell.report(format_args!("{}: {name}: {wrong}", lossy(command)));
         return Ok(false);
     }
-    // `readonly` and `export` leave an array of the other kind as it is.
+    // `readonly` and `export` leave an array of the other kind as it is, and only mark it.
     if wrong.is_none() {
         change_kind(var, set);
     }
-    var.integer = (var.integer || set.integer) && !clear.integer;
-    var.lower = (var.lower || set.lower) && !clear.lower && !set.upper;
-    var.upper = (var.upper || set.upper) && !clear.upper && !set.lower;
-    var.nameref = (var.nameref || set.nameref) && !clear.nameref;
-    var.exported = (var.exported || set.exported) && !clear.exported;
-    let nameref = var.nameref;
+    change_attributes(var, set, clear);
     shell.vars.exports_changed();
     let assigned_anew = operand.value.is_some();
-    let mut assigns = true;
+    let mut assigns = !destroys;
+    if let Some(wrong) = wrong
+        && operand.value.take().is_some()
+    {
+        shell.report(format_args!("{}: {name}: {wrong}", lossy(command)));
+        assigns = false;
+    }
+    if operand.form != Form::Assignment {
+        read_list(shell, &mut operand.value, &mut operand.form)?;
+        convert_list(shell, name, &mut operand.value)?;
+        list |= matches!(operand.value, Some(Rhs::Array(_)));
+    }
     if matches!(operand.value, Some(Rhs::Scalar(_))) {
         expand_operand(shell, &mut operand.subscript, &mut operand.raw_subscript)?;
         if operand.subscript.is_some() {
             become_array(shell.vars.entry(name));
         }
     }
-    let assigned = match operand.value.take() {
-        None => Ok(()),
-        Some(Rhs::Scalar(value)) if nameref && operand.subscript.is_none() => {
-            // The value of a name reference is the name it stands for, not a value for it.
-            shell.vars.entry(name).value = Some(Value::Scalar(value));
-            Ok(())
-        }
-        Some(Rhs::Scalar(_)) if operand.subscript.as_ref().is_some_and(Vec::is_empty) => Err(
-            ArithError::refused(format!("{name}[]: bad array subscript")),
-        ),
-        Some(Rhs::Scalar(value)) => {
-            shell.try_assign(name, operand.subscript.as_deref(), value, operand.append)
-        }
-        Some(Rhs::Array(items)) => {
-            let subscript = operand.subscript.as_deref();
-            shell.assign_array(name, subscript, items, operand.append)
-        }
-    };
+    let value = operand.value.take();
+    let assigned = assign_operand(
+        shell,
+        name,
+        operand.subscript.as_deref(),
+        value,
+        operand.append,
+    );
     if let Err(error) = assigned {
         // One in a list ends the line, as without the builtin.
         if list || error.is_fatal() {
