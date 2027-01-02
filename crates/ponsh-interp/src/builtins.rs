@@ -9,12 +9,13 @@ use ponsh_expand::arith::{self, ArithError};
 use ponsh_pattern::Charset;
 
 use crate::escape::{self, Dialect};
-use crate::exec::{Assign, Extent, Rhs};
+use crate::exec::{Assign, Extent, ListKind, Rhs};
 use crate::interactive::CommandSearch;
 use crate::jobs::Ground;
 use crate::shell::{Exec, Flow, Shell, TrapStatus};
 use crate::targets::{
-    Assigned, Key, Referent, Target, invalid_name, is_subscript, no_variable, split_subscript,
+    Assigned, Key, Referent, Target, invalid_name, is_plain, is_subscript, no_variable,
+    split_subscript,
 };
 use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int};
 use crate::vars::{Hidden, Value, Var};
@@ -1181,8 +1182,19 @@ fn unset_named(
         return Ok(());
     }
     // What is read-only is refused before the subscript runs any commands.
-    let is_final = key == Key::Expanded || shell.expands_once() || !shell.is_associative(name);
+    let is_final = key == Key::Expanded || shell.expands_once();
     if is_final || shell.vars.is_readonly(name) {
+        return shell.unset(name, Some(text));
+    }
+    if !shell.is_associative(name) {
+        if !is_plain(text)
+            && shell.vars.get(name).is_some()
+            && let Some(removed) =
+                shell.without_substitutions(|shell| unset_expanded(shell, name, text))
+        {
+            return removed;
+        }
+        // With an expansion in it, this is an error in the expression.
         return shell.unset(name, Some(text));
     }
     if !is_subscript(text) {
@@ -1197,6 +1209,25 @@ fn unset_named(
         )));
     }
     shell.unset(name, Some(&key))
+}
+
+/// Expands `text`, and removes the element of `name`, which is no associative array, whose
+/// subscript this gives.
+fn unset_expanded(shell: &mut Shell, name: &str, text: &[u8]) -> Result<(), ArithError> {
+    let Some(index) = shell.expand_harmless_index(text)? else {
+        return shell.unset(name, Some(text));
+    };
+    if matches!(index.as_slice(), b"@" | b"*") {
+        // What a value brings in is an expression, and does not stand for all elements.
+        shell.index(&index)?;
+    }
+    // Unlike `a[]`, a subscript that expands to nothing is the expression 0.
+    let index = if index.is_empty() {
+        b"0"
+    } else {
+        index.as_slice()
+    };
+    shell.unset(name, Some(index))
 }
 
 /// Removes what the reference `name` stands for, or the element `subscript` of it. A
@@ -2813,12 +2844,14 @@ pub(crate) fn declare(
         return Ok(print(shell, &lines.concat()).max(status));
     }
     clear.exported |= unexport;
-    let local = command == b"local"
-        || matches!(command, b"declare" | b"typeset") && shell.vars.in_scope() && !set.global;
     if command == b"local" && !shell.vars.in_scope() {
         shell.report(format_args!("local: can only be used in a function"));
         return Ok(1);
     }
+    // As in bash, `local -g` is `declare -g`.
+    let local = matches!(command, b"declare" | b"typeset" | b"local")
+        && shell.vars.in_scope()
+        && !set.global;
     let declaration = Declaration {
         command,
         set,
@@ -3031,7 +3064,7 @@ fn declare_operand(
             shell.vars.swap_global(name);
             let expanded =
                 expand_operand(shell, &mut operand.subscript, &mut operand.raw_subscript)
-                    .and_then(|()| read_list(shell, &mut operand.value, &mut operand.form));
+                    .and_then(|()| read_list(shell, &mut operand.value, &mut operand.form, set));
             if expanded.is_ok() {
                 evaluate_operand(shell, &mut operand, integer, associative);
             }
@@ -3221,12 +3254,17 @@ fn wrong_kind(var: &Var, set: Attributes) -> Option<&'static str> {
 }
 
 /// Reads the value of an operand if it is the text of a list. As with [`expand_operand`], this is
-/// only done when it is certain that the variable gets it.
-fn read_list(shell: &mut Shell, value: &mut Option<Rhs>, form: &mut Form) -> Exec {
+/// only done when it is certain that the variable gets it. `set` is what the declaration makes of it.
+fn read_list(shell: &mut Shell, value: &mut Option<Rhs>, form: &mut Form, set: Attributes) -> Exec {
     if *form == Form::RawList
         && let Some(Rhs::Scalar(text)) = value
     {
-        *value = Some(shell.expand_list(text)?);
+        let kind = if set.associative {
+            ListKind::Pairs
+        } else {
+            ListKind::Words
+        };
+        *value = Some(shell.expand_list(text, kind)?);
         *form = Form::Word;
     }
     Ok(())
@@ -3545,7 +3583,7 @@ fn declare_variable(
         assigns = false;
     }
     if operand.form != Form::Assignment {
-        read_list(shell, &mut operand.value, &mut operand.form)?;
+        read_list(shell, &mut operand.value, &mut operand.form, set)?;
         convert_list(shell, name, &mut operand.value)?;
         list |= matches!(operand.value, Some(Rhs::Array(_)));
     }

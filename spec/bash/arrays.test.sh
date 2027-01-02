@@ -292,3 +292,119 @@ $(echo ran >&2; echo 0): 0 gone
 ran
 $(echo ran >&2; echo 0): 0 gone
 ## END
+
+#### mapfile -d '' keeps no NUL in the elements, with and without -t
+mapfile -d '' a < <(printf 'x\0y z\0\0w'); declare -p a
+mapfile -t -d '' a < <(printf 'x\0y z\0\0w'); declare -p a
+mapfile -d '' -s 1 -n 2 a < <(printf '1\0002\0003\0004\0'); declare -p a
+a=(a b c d); mapfile -d '' -O 1 a < <(printf 'x\0y\0'); declare -p a
+mapfile -d '' -u 3 a 3< <(printf 'x\0y\0'); declare -p a
+mapfile -d '' -c 1 -C 'printf "<%s>"' a < <(printf 'x\0y'); echo; declare -p a
+## STDOUT:
+declare -a a=([0]="x" [1]="y z" [2]="" [3]="w")
+declare -a a=([0]="x" [1]="y z" [2]="" [3]="w")
+declare -a a=([0]="2" [1]="3")
+declare -a a=([0]="a" [1]="x" [2]="y" [3]="d")
+declare -a a=([0]="x" [1]="y")
+<0><x><1><y>
+declare -a a=([0]="x" [1]="y")
+## END
+
+#### mapfile -d keeps another delimiter without -t, and a line ends at a NUL in it
+mapfile -d : a <<< a:b:c; declare -p a
+mapfile -t -d :x a <<< a:b:c; declare -p a
+mapfile a < <(printf 'x\0y\nz\0'); declare -p a
+mapfile -t -n 1 a < <(printf 'x\0y\nz\0'); declare -p a
+## STDOUT:
+declare -a a=([0]="a:" [1]="b:" [2]=$'c\n')
+declare -a a=([0]="a" [1]="b" [2]=$'c\n')
+declare -a a=([0]="x" [1]="z")
+declare -a a=([0]="x")
+## END
+
+#### the words of a list for an associative array are not split, and name no files
+show() { for key in "${!m[@]}"; do echo "$key=${m[$key]}"; done | sort; }
+k='a b'; list=(1 '2 3'); set -- p 'q r'; cd /
+declare -A m=($k 1 x $k); show
+m=($k 2 * {a,b}); show
+m+=($(echo c d) `echo e f`); show
+m=("$@" "${list[@]}"); show; m=($@ ${list[*]}); show
+f() { local -A m=($k 1); show; }; f
+typeset -rA t=($k 1); declare -p t
+readonly -A r=($k 1); declare -p r
+declare -n ref=m; ref=($k 3); show
+declare -A 'm=($k 4)'; show
+## STDOUT:
+a b=1
+x=a b
+*={a,b}
+a b=2
+*={a,b}
+a b=2
+c d=e f
+p q r=1 2 3
+p q r=1 2 3
+a b=1
+declare -Ar t=(["a b"]="1" )
+declare -Ar r=(["a b"]="1" )
+a b=3
+a b=4
+## END
+
+#### the list of a declaration without -A is split, whatever the variable is
+declare -A m; k='a b'
+f() { declare -g m=($k c d); }; f; echo "${#m[@]} ${m[a]} ${m[c]}"
+## STDOUT:
+2 b d
+## END
+
+#### the words of a list for an associative array come in pairs
+declare -A m=(a 1 b); echo "${#m[@]} ${m[a]} [${m[b]}] ${m[b]+set}"
+m=(); echo "${#m[@]}"
+m=(a 1 a 2); echo "${#m[@]} ${m[a]}"
+m=(a "" b '' c); echo "${#m[@]} ${m[a]+set} ${m[c]+set}"
+m=(old 1); m=(new "${m[old]}"); echo "${!m[@]} ${m[new]}"
+## STDOUT:
+2 1 [] set
+0
+1 2
+3 set set
+new 1
+## END
+
+#### a subscript or a process substitution after the first word of such a list is text
+k='a b'
+declare -A m=(1 [$k]=' 2'); echo "${m[1]}"
+m=(<(echo hi) [c]+=$k); echo "${!m[@]} ${m[@]}"
+m=(a>(cat)b 1); echo "${!m[@]}"
+## STDOUT:
+[a b]= 2
+<(echo hi) [c]+=a b
+a>(cat)b
+## END
+
+#### an empty key in such a list in front of a command ends nothing under set -e
+declare -A m
+f() { (set -e; m=("" 1) $1; echo "after $?") 2>&1; }
+for command in true : /bin/true; do
+  out=$(f $command); echo "${out##*$'\n'}"
+  case $out in *'given up'*) echo "$out" ;; esac
+done
+## STDOUT:
+after 0
+after 0
+after 0
+## END
+
+#### an empty key in such a list loses only its pair
+declare -A m; e=
+m=($e 1 a 2); echo "$? ${!m[@]}"
+m+=("" 1 b 2); echo "$? ${#m[@]}"
+declare -A n=("$e" 1 a 2); echo "$? ${!n[@]}"
+(set -e; m=("" 1); echo not here) || echo $?
+## STDOUT:
+0 a
+0 2
+0 a
+1
+## END

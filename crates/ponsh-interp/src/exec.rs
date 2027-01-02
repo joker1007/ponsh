@@ -58,27 +58,64 @@ fn array_as_word(chunk: &Chunk, assignment: &Assignment, elements: &[ArrayElemen
     let blank = blank.and_then(|blank| u32::try_from(blank).ok());
     let mut parts = vec![literal(start, open)];
     for (index, element) in elements.iter().enumerate() {
-        let value = &element.value;
-        let first = element
-            .key
-            .as_ref()
-            .map_or(value.span.start, |key| key.span.start - 1);
+        let first = element_start(element);
         if index > 0 {
             // Any blank of the source will do. One without a space has a tab here.
             let blank = blank.unwrap_or(first - 1);
             parts.push(literal(blank, blank + 1));
         }
-        if let Some(key) = &element.key {
-            parts.push(literal(first, key.span.start));
-            parts.extend(key.parts.iter().cloned());
-            parts.push(literal(key.span.end, value.span.start));
-        }
-        parts.extend(value.parts.iter().cloned());
+        push_element(element, &mut parts);
     }
     parts.push(literal(end - 1, end));
     Word {
         span: assignment.span,
         parts,
+    }
+}
+
+/// Where `element` starts in the source, with the bracket before its key.
+fn element_start(element: &ArrayElement) -> u32 {
+    let key = element.key.as_ref();
+    key.map_or(element.value.span.start, |key| key.span.start - 1)
+}
+
+/// Adds the parts of `element` to `parts` as those of an ordinary word: the brackets around its
+/// key are text.
+fn push_element(element: &ArrayElement, parts: &mut Vec<WordPart>) {
+    let literal = |start: u32, end: u32| WordPart {
+        span: Span { start, end },
+        kind: WordPartKind::Literal,
+    };
+    let value = &element.value;
+    if let Some(key) = &element.key {
+        parts.push(literal(element_start(element), key.span.start));
+        parts.extend(key.parts.iter().cloned());
+        parts.push(literal(key.span.end, value.span.start));
+    }
+    parts.extend(value.parts.iter().cloned());
+}
+
+/// How the words of a list are read if the first one has no subscript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListKind {
+    /// As arguments: each makes as many elements as it expands to.
+    Words,
+    /// As the keys and the values of an associative array in turn. As in bash, each stays one
+    /// string, and a subscript or a process substitution in it is text.
+    Pairs,
+}
+
+impl ListKind {
+    /// The kind of a list that follows `args`, the words so far of a declaration builtin. As in
+    /// bash, only the options say what the variable is: a list for one that is an associative array
+    /// already is split.
+    fn declared_by(args: &[Bytes]) -> Self {
+        let makes_pairs = |arg: &Bytes| arg.starts_with(b"-") && arg.contains(&b'A');
+        if args.iter().any(makes_pairs) {
+            Self::Pairs
+        } else {
+            Self::Words
+        }
     }
 }
 
@@ -1810,11 +1847,44 @@ impl Shell {
         }
     }
 
-    /// Expands the value of `assignment`.
+    /// How the value of `assignment` is read if it is a list for a variable that is there.
+    fn list_kind(&self, chunk: &Chunk, assignment: &Assignment) -> ListKind {
+        match &assignment.value {
+            AssignValue::Array(elements)
+                if elements.first().is_some_and(|first| first.key.is_none())
+                    && self.is_associative(chunk.word(assignment.name)) =>
+            {
+                ListKind::Pairs
+            }
+            _ => ListKind::Words,
+        }
+    }
+
+    /// Expands a word of a list of the kind [`ListKind::Pairs`].
+    fn expand_pair_word(&mut self, chunk: &Chunk, element: &ArrayElement) -> Exec<Bytes> {
+        let value = &element.value;
+        let runs = |part: &WordPart| matches!(part.kind, WordPartKind::ProcessSubst(..));
+        if element.key.is_none() && !value.parts.iter().any(runs) {
+            return self.expand_string(chunk, value);
+        }
+        let mut parts = Vec::new();
+        push_element(element, &mut parts);
+        for part in parts.iter_mut().filter(|part| runs(part)) {
+            part.kind = WordPartKind::Literal;
+        }
+        let span = Span {
+            start: element_start(element),
+            end: value.span.end,
+        };
+        self.expand_string(chunk, &Word { span, parts })
+    }
+
+    /// Expands the value of `assignment`. A list in it is read as `kind` says.
     pub(crate) fn eval_assignment<'a>(
         &mut self,
         chunk: &'a Chunk,
         assignment: &Assignment,
+        kind: ListKind,
     ) -> Exec<Assign<'a>> {
         let subscript = match &assignment.subscript {
             Some(word) => Some(self.expand_string(chunk, word)?),
@@ -1822,6 +1892,14 @@ impl Shell {
         };
         let value = match &assignment.value {
             AssignValue::Scalar(word) => Rhs::Scalar(self.expand_assignment(chunk, word)?),
+            AssignValue::Array(elements)
+                if kind == ListKind::Pairs
+                    && elements.first().is_some_and(|first| first.key.is_none()) =>
+            {
+                let words = elements.iter();
+                let words = words.map(|word| Ok((None, self.expand_pair_word(chunk, word)?)));
+                Rhs::Array(words.collect::<Exec<_>>()?)
+            }
             AssignValue::Array(elements) => {
                 let mut items = Vec::with_capacity(elements.len());
                 for element in elements {
@@ -1878,7 +1956,7 @@ impl Shell {
     fn push_assignments(&mut self, chunk: &Chunk, assignments: &[Assignment]) -> Exec<Hidden> {
         let mut hidden = Vec::with_capacity(assignments.len());
         for assignment in assignments {
-            let assign = match self.eval_assignment(chunk, assignment) {
+            let assign = match self.eval_assignment(chunk, assignment, ListKind::Words) {
                 Ok(assign) => assign,
                 Err(flow) => {
                     // The ones before it do not stay.
@@ -1934,7 +2012,12 @@ impl Shell {
                 }
                 // The command runs without it.
                 Err(error) => {
-                    self.report(format_args!("{error}"));
+                    if error.is_stopped() {
+                        // That was reported. As in bash, it ends neither the command nor the shell.
+                        self.subscripts.stopped = None;
+                    } else {
+                        self.report(format_args!("{error}"));
+                    }
                     if error.is_refused() {
                         let status = self.status;
                         if let Err(flow) = self.refuse() {
@@ -2293,7 +2376,8 @@ impl Shell {
                     if !self.functions.contains_key(&args[0])
                         && builtins::declares(self, &args[0]) =>
                 {
-                    let assign = self.eval_assignment(chunk, assignment)?;
+                    let kind = ListKind::declared_by(&args);
+                    let assign = self.eval_assignment(chunk, assignment, kind)?;
                     declared.push((args.len(), assign));
                     args.push(chunk.source[assignment.span.range()].to_vec());
                 }
@@ -2471,7 +2555,8 @@ impl Shell {
             if array && self.options.xtrace {
                 self.trace_assignment(chunk, assignment, None);
             }
-            let assign = self.eval_assignment(chunk, assignment)?;
+            let kind = self.list_kind(chunk, assignment);
+            let assign = self.eval_assignment(chunk, assignment, kind)?;
             if !array && self.options.xtrace {
                 self.trace_assignment(chunk, assignment, Some(&assign.value));
             }
@@ -2921,6 +3006,7 @@ impl Shell {
     /// Runs `commands` in a subshell and returns what they wrote, without the line breaks at
     /// the end.
     pub(crate) fn command_subst(&mut self, chunk: &Chunk, commands: Commands) -> Exec<Bytes> {
+        self.admit_substitution()?;
         self.nested(|shell| {
             let text = match &commands {
                 // Of several commands, one can change the aliases for the next.
@@ -3165,6 +3251,7 @@ impl Shell {
         direction: ProcessDirection,
         commands: Commands,
     ) -> Exec<Bytes> {
+        self.admit_substitution()?;
         let (read, write) = self.pipe()?;
         let (ours, theirs, their_target) = match direction {
             ProcessDirection::In => (read, write, ponsh_sys::STDOUT),
@@ -3237,6 +3324,56 @@ impl Shell {
         }
     }
 
+    /// Does what [`Shell::assign_array`] does, for the associative array `name`.
+    fn assign_pairs(
+        &mut self,
+        name: &str,
+        items: Vec<(Option<Bytes>, Bytes)>,
+        append: bool,
+    ) -> Result<(), ArithError> {
+        let mut pairs = Vec::with_capacity(items.len());
+        let keyed = items.iter().any(|(key, _)| key.is_some());
+        let mut wrong = None;
+        let mut items = items.into_iter();
+        while let Some((key, value)) = items.next() {
+            let (key, value) = match key {
+                Some(key) => (key, value),
+                // Without keys, the words are keys and values in turn.
+                None if !keyed => {
+                    let paired = items.next().map_or_default(|(_, value)| value);
+                    if value.is_empty() {
+                        // As in bash, only this pair is lost.
+                        self.report(format_args!("'': bad array subscript"));
+                        self.refuse().map_err(|flow| self.stop(flow))?;
+                        continue;
+                    }
+                    (value, paired)
+                }
+                None => {
+                    wrong = Some(format!(
+                        "{name}: {}: must use subscript when assigning associative array",
+                        lossy(&value)
+                    ));
+                    break;
+                }
+            };
+            if key.is_empty() {
+                wrong = Some(format!("[]={}: bad array subscript", lossy(&value)));
+                break;
+            }
+            pairs.push((key, value));
+        }
+        let var = self.vars.entry(name);
+        var.bare = false;
+        if let Some(Value::Assoc(elements)) = &mut var.value {
+            if !append {
+                elements.clear();
+            }
+            elements.extend(pairs);
+        }
+        wrong.map_or(Ok(()), |wrong| Err(ArithError::refused(wrong)))
+    }
+
     /// Replaces the array `name` with `items`, or appends them. An element `subscript` of it
     /// cannot take them, which is an error. After one in an item, those before it are there.
     pub(crate) fn assign_array(
@@ -3265,38 +3402,7 @@ impl Shell {
             Some(Value::Assoc(_))
         );
         if associative {
-            let mut pairs = Vec::with_capacity(items.len());
-            let keyed = items.iter().any(|(key, _)| key.is_some());
-            let mut wrong = None;
-            let mut items = items.into_iter();
-            while let Some((key, value)) = items.next() {
-                let (key, value) = match key {
-                    Some(key) => (key, value),
-                    // Without keys, the words are keys and values in turn.
-                    None if !keyed => (value, items.next().map_or_default(|(_, value)| value)),
-                    None => {
-                        wrong = Some(format!(
-                            "{name}: {}: must use subscript when assigning associative array",
-                            lossy(&value)
-                        ));
-                        break;
-                    }
-                };
-                if key.is_empty() {
-                    wrong = Some(format!("[]={}: bad array subscript", lossy(&value)));
-                    break;
-                }
-                pairs.push((key, value));
-            }
-            let var = self.vars.entry(&name);
-            var.bare = false;
-            if let Some(Value::Assoc(elements)) = &mut var.value {
-                if !append {
-                    elements.clear();
-                }
-                elements.extend(pairs);
-            }
-            return wrong.map_or(Ok(()), |wrong| Err(ArithError::refused(wrong)));
+            return self.assign_pairs(&name, items, append);
         }
         let mut indexed = Vec::with_capacity(items.len());
         for (key, value) in items {

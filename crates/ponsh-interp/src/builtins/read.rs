@@ -1088,6 +1088,12 @@ fn read_lines(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         Some(stripped) if trim => stripped.to_vec(),
         _ => line.to_vec(),
     };
+    // As in bash, a line ends where it has a NUL, which may be its delimiter.
+    let cut = |mut line: Bytes| {
+        let end = line.iter().position(|&byte| byte == 0);
+        line.truncate(end.unwrap_or(line.len()));
+        line
+    };
     if origin.is_none() || shell.vars.get(&name).is_none() {
         shell.replace_array(&name, [])?;
     } else {
@@ -1105,6 +1111,12 @@ fn read_lines(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 shell.end_if_given_up(&error)?;
                 unreadable(shell, fd, &error)
             }
+        };
+        // Most inputs have no NUL, and then the lines need not be looked through.
+        let has_nul = input.contains(&0);
+        let trimmed = |line: &[u8]| {
+            let line = trimmed(line);
+            if has_nul { cut(line) } else { line }
         };
         let lines = input.split_inclusive(|&byte| byte == delimiter).skip(skip);
         if origin.is_none() {
@@ -1133,7 +1145,7 @@ fn read_lines(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
             Ok(None) => break,
             Err(error) => return Ok(unreadable(shell, fd, &error)),
         };
-        let line = trimmed(&line);
+        let line = cut(trimmed(&line));
         let subscript = (first + read).to_string();
         // The callback comes before the assignment, so it sees the array without the line.
         if let Some(callback) = &callback

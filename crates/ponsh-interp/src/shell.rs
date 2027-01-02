@@ -38,6 +38,19 @@ pub(crate) struct Subscripts {
     literal_at: Option<u32>,
     /// Why the last [`ArithError::stopped`] came about.
     pub(crate) stopped: Option<Flow>,
+    /// Whether command and process substitutions run.
+    substitutions: Substitutions,
+}
+
+/// Whether command and process substitutions run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Substitutions {
+    #[default]
+    Allowed,
+    /// They end the expansion that they are in.
+    Barred,
+    /// They are barred, and one was met.
+    Met,
 }
 
 /// Why execution left the normal path. The exit status is in [`Shell::status`].
@@ -1335,6 +1348,37 @@ impl Shell {
         let result = evaluate(self);
         self.subscripts.literal_at = outer;
         result
+    }
+
+    /// Runs `find`, and returns `None` if a command or process substitution has to run for it. None
+    /// runs. The syntax alone does not tell whether one has to: a value may lead to a reference to
+    /// an element, whose subscript has one.
+    ///
+    /// Nothing is reported about the substitution itself. But `${name@P}` goes on with the text of
+    /// it, and an error that this leads to may be.
+    pub(crate) fn without_substitutions<T>(
+        &mut self,
+        find: impl FnOnce(&mut Self) -> Result<T, ArithError>,
+    ) -> Option<Result<T, ArithError>> {
+        let outer = std::mem::replace(&mut self.subscripts.substitutions, Substitutions::Barred);
+        let found = find(self);
+        let inner = std::mem::replace(&mut self.subscripts.substitutions, outer);
+        if inner == Substitutions::Met {
+            // What the substitution ended goes no further.
+            self.subscripts.stopped = None;
+            return None;
+        }
+        Some(found)
+    }
+
+    /// Ends the expansion if it is one of [`Shell::without_substitutions`]. Every command or
+    /// process substitution asks this before it runs.
+    pub(crate) fn admit_substitution(&mut self) -> Exec {
+        if self.subscripts.substitutions == Substitutions::Allowed {
+            return Ok(());
+        }
+        self.subscripts.substitutions = Substitutions::Met;
+        Err(Flow::Abort)
     }
 
     /// Turns the text of a subscript into the key it names in `name`.

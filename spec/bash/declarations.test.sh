@@ -337,3 +337,31 @@ declare -r y="5"
 declare -Ar z=([0]="5" [a]="1" )
 declare -ax v=([0]="7")
 ## END
+
+#### local -g declares the global variable
+f() { local -g x=1; echo $x; }; f; echo $x
+f() { local x=mine; local -g x=2 y=3; echo $x; }; f; echo $x $y
+g() { local -g x=4; echo $x; }; f() { local x=mine; g; echo $x; }; f; echo $x
+f() { local -gA m=([a b]=1); local -ga l=(1 2); local -gi n=1+1; local -gx e=1; }; f; declare -p m l n e
+f() { local -g x+=5; }; f; echo $x
+f() { local o=-g; local $o x; x=6; }; x=; f; echo $x
+x=7; y=$(f() { local -g x=8; echo $x; }; f); echo $x $y
+local -g x=9 2> /dev/null; echo $? $x
+## STDOUT:
+1
+1
+mine
+2 3
+mine
+mine
+4
+declare -A m=(["a b"]="1" )
+declare -a l=([0]="1" [1]="2")
+declare -i n="2"
+declare -x e="1"
+45
+6
+7 8
+1 7
+## END
+
