@@ -1063,24 +1063,44 @@ pub enum Access {
     Execute,
 }
 
+/// Whom to look up in the user database.
+#[derive(Clone, Copy)]
+enum User<'a> {
+    Named(&'a CStr),
+    Numbered(libc::uid_t),
+}
+
 /// The home directory of the user named `user`, from the user database.
 #[must_use]
 pub fn home_dir(user: &CStr) -> Option<Vec<u8>> {
+    home_in_database(User::Named(user))
+}
+
+/// The home directory of the user who runs this process, from the user database.
+#[must_use]
+pub fn own_home_dir() -> Option<Vec<u8>> {
+    let (user, _) = user_ids();
+    home_in_database(User::Numbered(user))
+}
+
+/// The home directory of `user`, from the user database.
+fn home_in_database(user: User) -> Option<Vec<u8>> {
     let mut buffer = vec![0 as libc::c_char; 4096];
     loop {
         // SAFETY: an all-zero passwd is a valid value: its fields are integers and pointers.
         let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
         let mut found: *mut libc::passwd = std::ptr::null_mut();
-        // SAFETY: `user` is NUL-terminated, `entry` and `found` are valid places to write
-        // to, and the buffer is valid for writes of the length given.
-        let result = unsafe {
-            libc::getpwnam_r(
-                user.as_ptr(),
-                &raw mut entry,
-                buffer.as_mut_ptr(),
-                buffer.len(),
-                &raw mut found,
-            )
+        let (room, length) = (buffer.as_mut_ptr(), buffer.len());
+        let result = match user {
+            // SAFETY: `name` is NUL-terminated, `entry` and `found` are valid places to
+            // write to, and `room` is valid for writes of `length` characters.
+            User::Named(name) => unsafe {
+                libc::getpwnam_r(name.as_ptr(), &raw mut entry, room, length, &raw mut found)
+            },
+            // SAFETY: as above, and there is no name.
+            User::Numbered(id) => unsafe {
+                libc::getpwuid_r(id, &raw mut entry, room, length, &raw mut found)
+            },
         };
         if result == libc::ERANGE && buffer.len() < (1 << 20) {
             buffer.resize(buffer.len() * 4, 0);
@@ -1089,8 +1109,9 @@ pub fn home_dir(user: &CStr) -> Option<Vec<u8>> {
         if result != 0 || found.is_null() || entry.pw_dir.is_null() {
             return None;
         }
-        // SAFETY: on success pw_dir points to a NUL-terminated string inside `buffer`,
-        // which is alive and unchanged until the end of this block.
+        // SAFETY: one of the two calls above succeeded and found an entry, and they promise
+        // that pw_dir then points to a NUL-terminated string inside `buffer`, which is alive
+        // and unchanged until the end of this block.
         let home = unsafe { CStr::from_ptr(entry.pw_dir) };
         return Some(home.to_bytes().to_vec());
     }

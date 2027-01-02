@@ -36,6 +36,9 @@ pub struct Line {
     /// How much of [`Line::current`] is a reference to a variable that the word starts
     /// with, such as `$HOME` or `${HOME}`; zero if it starts with none.
     pub reference: usize,
+    /// Where in [`Line::current`] the tildes are that were typed for a home directory, as
+    /// [`typed_tildes`] finds them.
+    pub tildes: Vec<usize>,
 }
 
 /// The words after which a command starts.
@@ -79,6 +82,8 @@ struct Word {
     /// Where in the text a reference to a variable is that starts the word, or the value
     /// that the word assigns.
     reference: Range<usize>,
+    /// Where in the text the tildes are that can stand for a home directory.
+    tildes: Vec<usize>,
 }
 
 impl Word {
@@ -89,6 +94,26 @@ impl Word {
             self.reference.len()
         } else {
             0
+        }
+    }
+
+    /// The tildes of the text that it has from `start` on.
+    fn tildes_from(&self, start: usize) -> Vec<usize> {
+        let behind = self.tildes.iter().filter_map(|at| at.checked_sub(start));
+        behind.collect()
+    }
+}
+
+impl<'a> Scanner<'a> {
+    fn new(text: &'a str) -> Self {
+        Scanner {
+            text,
+            bytes: text.as_bytes(),
+            at: 0,
+            command_start: 0,
+            words: Vec::new(),
+            redirect: false,
+            first: None,
         }
     }
 }
@@ -184,8 +209,13 @@ impl Scanner<'_> {
             text: String::new(),
             variable: None,
             reference: 0..0,
+            tildes: Vec::new(),
         };
+        // Whether the scanner is where a tilde stands for a home directory: at the start, or
+        // after an equals sign or a colon that is not quoted.
+        let mut at_place = true;
         while let Some(byte) = self.peek(0) {
+            let is_place = std::mem::take(&mut at_place);
             match byte {
                 b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>' => break,
                 b'\\' => {
@@ -245,6 +275,10 @@ impl Scanner<'_> {
                 }
                 _ => {
                     let character = self.text[self.at..].chars().next().unwrap_or(' ');
+                    if character == '~' && is_place {
+                        word.tildes.push(word.text.len());
+                    }
+                    at_place = matches!(character, '=' | ':');
                     word.text.push(character);
                     self.at += character.len_utf8();
                 }
@@ -257,15 +291,7 @@ impl Scanner<'_> {
 /// Takes apart `before`, the text of a command line before the cursor.
 #[must_use]
 pub fn parse(before: &str) -> Line {
-    let mut scanner = Scanner {
-        text: before,
-        bytes: before.as_bytes(),
-        at: 0,
-        command_start: 0,
-        words: Vec::new(),
-        redirect: false,
-        first: None,
-    };
+    let mut scanner = Scanner::new(before);
     // The word the cursor is at the end of, if it is at one.
     let mut last: Option<Word> = None;
     while let Some(byte) = scanner.peek(0) {
@@ -330,6 +356,7 @@ pub fn parse(before: &str) -> Line {
             start: name,
             role: Role::Variable,
             reference: 0,
+            tildes: Vec::new(),
         };
     }
     let typed = &before[word.start..];
@@ -348,6 +375,7 @@ pub fn parse(before: &str) -> Line {
             start: word.start + value,
             role: Role::Redirect,
             reference: word.reference_from(name_length),
+            tildes: word.tildes_from(name_length),
         };
     } else {
         Role::Command
@@ -357,39 +385,44 @@ pub fn parse(before: &str) -> Line {
         words_start,
         words: scanner.words,
         reference: word.reference_from(0),
+        tildes: word.tildes_from(0),
         current: word.text,
         start: word.start,
         role,
     }
 }
 
-/// What a tilde at the start of a word is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Tilde {
-    /// A character like any other, which is quoted.
-    #[default]
-    Literal,
-    /// The home directory, as the user typed it, which stays as it is.
-    Home,
+/// Where the tildes are in what the word `typed` says that were typed for a home directory:
+/// those that are not quoted, at its start or after an equals sign or a colon.
+#[must_use]
+pub fn typed_tildes(typed: &str) -> Vec<usize> {
+    let mut scanner = Scanner::new(typed);
+    scanner.word().map_or_else(Vec::new, |word| word.tildes)
 }
 
-/// Writes `value` so that the shell reads it as one word that says just that.
+/// Writes `value` so that the shell reads it as one word that says just that, except for the
+/// tildes at the offsets `homes`: they were typed for a home directory and stay as they are.
 #[must_use]
-pub fn quote(value: &str, tilde: Tilde) -> String {
+pub fn quote(value: &str, homes: &[usize]) -> String {
     let mut quoted = String::with_capacity(value.len() + 2);
-    for (index, character) in value.chars().enumerate() {
+    let mut previous = None;
+    for (index, character) in value.char_indices() {
         match character {
             '\n' => {
                 quoted.push_str("$'\\n'");
+                previous = Some(character);
                 continue;
             }
             ' ' | '\t' | '\\' | '"' | '\'' | '<' | '>' | ';' | '|' | '&' | '(' | ')' | '$'
             | '`' | '?' | '*' | '[' | '!' | '{' => quoted.push('\\'),
             '#' if index == 0 => quoted.push('\\'),
-            '~' if index == 0 && tilde == Tilde::Literal => quoted.push('\\'),
+            '~' if matches!(previous, None | Some('=' | ':')) && !homes.contains(&index) => {
+                quoted.push('\\');
+            }
             _ => {}
         }
         quoted.push(character);
+        previous = Some(character);
     }
     quoted
 }

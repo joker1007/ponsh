@@ -47,6 +47,8 @@ struct Typed<'a> {
     start: usize,
     /// How much of the text is a reference to a variable that the word starts with.
     reference: usize,
+    /// Where in the text the tildes are that were typed for a home directory.
+    tildes: &'a [usize],
 }
 
 impl<'a> Typed<'a> {
@@ -55,6 +57,7 @@ impl<'a> Typed<'a> {
             text: &line.current,
             start: line.start,
             reference: line.reference,
+            tildes: &line.tildes,
         }
     }
 
@@ -293,8 +296,13 @@ impl Completer {
     }
 
     /// The directory that `typed` names, which is the part of a word up to its last slash.
-    fn directory(shell: &Shell, typed: &str) -> PathBuf {
-        match typed.strip_prefix("~/") {
+    /// `tildes` are where the word has tildes for a home directory; only one at its start is
+    /// looked into.
+    fn directory(shell: &Shell, typed: &str, tildes: &[usize]) -> PathBuf {
+        let in_home = typed
+            .strip_prefix("~/")
+            .filter(|_| tildes.first() == Some(&0));
+        match in_home {
             Some(rest) => Path::new(&text_of(shell, "HOME").unwrap_or_default()).join(rest),
             None if typed.is_empty() => PathBuf::from("."),
             None => PathBuf::from(typed),
@@ -339,13 +347,14 @@ impl Completer {
             text: current,
             start,
             reference,
+            tildes,
         } = word;
         let cut = current.rfind('/').map_or(0, |slash| slash + 1);
         let (typed, prefix) = current.split_at(cut);
         let referred = word.referred(shell);
         let directory = match &referred {
             Some(value) => PathBuf::from(format!("{value}{}", &typed[reference..])),
-            None => Self::directory(shell, typed),
+            None => Self::directory(shell, typed, tildes),
         };
         let mut names: Vec<String> = std::fs::read_dir(&directory)
             .into_iter()
@@ -375,8 +384,9 @@ impl Completer {
             start,
             quoting: if referred.is_some() {
                 Quoting::ShellAfterReference(reference + if quoted { 2 } else { 0 })
-            } else if typed.starts_with('~') {
-                Quoting::ShellAfterTilde
+            } else if !typed.is_empty() && tildes.first() == Some(&0) {
+                // The others were taken for characters of a name.
+                Quoting::ShellWithTildes(vec![0])
             } else {
                 Quoting::Shell
             },
@@ -489,13 +499,8 @@ impl Completer {
     }
 
     /// What carapace says the arguments of the command `words` can be.
-    fn of_carapace(
-        &mut self,
-        shell: &Shell,
-        words: &[String],
-        current: &str,
-        start: usize,
-    ) -> Option<Completion> {
+    fn of_carapace(&mut self, shell: &Shell, words: &[String], word: Typed) -> Option<Completion> {
+        let current = word.text;
         if !shell.completes_with(Engine::Carapace) {
             return None;
         }
@@ -525,7 +530,7 @@ impl Completer {
             // Its words are not where they were when carapace listed them, so it is left
             // to carapace to find them, from now on.
             known.insert(name.to_owned(), vec![name.to_owned()]);
-            return self.of_carapace(shell, words, current, start);
+            return self.of_carapace(shell, words, word);
         }
         let mut candidates = answered?;
         if candidates.is_empty() && !known {
@@ -543,12 +548,8 @@ impl Completer {
             });
         }
         Some(Completion {
-            start,
-            quoting: if current.starts_with('~') {
-                Quoting::ShellAfterTilde
-            } else {
-                Quoting::Shell
-            },
+            start: word.start,
+            quoting: Quoting::ShellWithTildes(word.tildes.to_vec()),
             candidates,
         })
     }
@@ -599,7 +600,7 @@ impl Completer {
         if !behavior.nosort {
             replies.sort_unstable();
         }
-        let after_tilde = command[made.start..].starts_with('~');
+        let tildes = parse::typed_tildes(&command[made.start..]);
         let described = (!behavior.filenames).then(|| described(&replies)).flatten();
         let candidates = replies.iter().enumerate().map(|(index, reply)| {
             let reply = reply.clone();
@@ -623,21 +624,22 @@ impl Completer {
                 .map_or(0, |slash| slash + 1);
             let (typed, name) = reply.split_at(cut);
             let name = name.trim_end_matches('/');
-            let mut candidate = self.file(shell, &Self::directory(shell, typed), typed, name);
+            let mut candidate =
+                self.file(shell, &Self::directory(shell, typed, &tildes), typed, name);
             if behavior.nospace {
                 candidate.end = End::Open;
             }
             candidate
         });
-        let quoting = match (behavior.filenames && !behavior.noquote, after_tilde) {
-            (true, true) => Quoting::ShellAfterTilde,
-            (true, false) => Quoting::Shell,
-            (false, _) => Quoting::Plain,
-        };
+        let candidates = candidates.collect();
         Completion {
             start: made.start,
-            quoting,
-            candidates: candidates.collect(),
+            quoting: if behavior.filenames && !behavior.noquote {
+                Quoting::ShellWithTildes(tildes)
+            } else {
+                Quoting::Plain
+            },
+            candidates,
         }
     }
 
@@ -679,7 +681,7 @@ impl Completer {
         for source in sources {
             let found = match source {
                 From::Shell => self.of_shell(shell, name, word),
-                From::Carapace => self.of_carapace(shell, &line.words, &line.current, line.start),
+                From::Carapace => self.of_carapace(shell, &line.words, word),
                 From::Programmed => {
                     let found = self.of_programmed(shell, &text[line.words_start..], line);
                     found.map(|mut completion| {

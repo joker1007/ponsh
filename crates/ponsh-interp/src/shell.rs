@@ -671,6 +671,8 @@ pub struct Shell {
     pub(crate) first_arguments: OnceCell<Vec<Bytes>>,
     /// The computed variables that were unset.
     pub(crate) forgotten: Vec<Computed>,
+    /// The variables that were unset though they are always computed. Only `declare -p` asks.
+    pub(crate) unset_names: Vec<String>,
     /// The status of the last command substitution of the command being expanded.
     pub(crate) substitution_status: Option<i32>,
     pub(crate) subscripts: Subscripts,
@@ -807,6 +809,7 @@ impl Shell {
             command_text: None,
             first_arguments: OnceCell::new(),
             forgotten: Vec::new(),
+            unset_names: Vec::new(),
             substitution_status: None,
             subscripts: Subscripts::default(),
             subshell: false,
@@ -1698,6 +1701,7 @@ impl Shell {
         }
         let Some(subscript) = subscript else {
             self.forget_computed(name)?;
+            self.note_unset(name);
             self.vars.unset(name);
             return Ok(());
         };

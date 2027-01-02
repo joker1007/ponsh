@@ -3,6 +3,10 @@
 //! None of them is in the table of variables, and nothing about them is asked of the system
 //! or copied until a script names one. A variable of the same name in the table, such as one
 //! that a function made local, comes before them.
+//!
+//! Others, such as `RANDOM` and `LINENO`, are always computed, also if the table has a variable
+//! of that name: [`Shell::lookup`] and [`Shell::dynamic_array`] know them. What is here about
+//! those is how `declare -p` shows them.
 
 use std::collections::BTreeMap;
 
@@ -11,7 +15,7 @@ use ponsh_expand::arith::{self, ArithError};
 use crate::builtins::directory_stack;
 use crate::shell::Shell;
 use crate::util::{Bytes, int_bytes};
-use crate::vars::Value;
+use crate::vars::{Value, Var};
 
 /// A variable of this module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +86,63 @@ impl Computed {
     }
 }
 
+/// What bash says that a variable which is always computed is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nature {
+    Plain,
+    Integer,
+    Readonly,
+    Array,
+}
+
+impl Nature {
+    /// That of the variable `name`, if it is always computed.
+    fn of(name: &str) -> Option<Nature> {
+        Some(match name {
+            "BASH_COMMAND" | "BASH_SUBSHELL" | "EPOCHREALTIME" | "EPOCHSECONDS" | "LINENO"
+            | "_" => Nature::Plain,
+            "BASHPID" | "HISTCMD" | "RANDOM" | "SECONDS" | "SRANDOM" => Nature::Integer,
+            "BASHOPTS" | "SHELLOPTS" => Nature::Readonly,
+            "BASH_LINENO" | "BASH_SOURCE" | "FUNCNAME" | "PIPESTATUS" => Nature::Array,
+            _ => return None,
+        })
+    }
+}
+
 impl Shell {
+    /// The variable `name` with the value it has now, if it is one that is always computed. A
+    /// variable of a function, or one that was given a value after `unset`, is none.
+    pub(crate) fn always_computed(&self, name: &str) -> Option<Var> {
+        let nature = Nature::of(name)?;
+        if self.vars.hides_global(name) || self.unset_names.iter().any(|unset| unset == name) {
+            return None;
+        }
+        // The table has the attributes that a script gave it.
+        let mut var = self.vars.get(name).cloned().unwrap_or_default();
+        var.integer |= nature == Nature::Integer;
+        var.readonly |= nature == Nature::Readonly;
+        var.value = if nature == Nature::Array {
+            let elements = self.dynamic_array(name).unwrap_or_default();
+            Some(Value::Indexed((0..).zip(elements).collect()))
+        } else {
+            self.lookup(name)
+                .map(|text| Value::Scalar(text.into_owned()))
+        };
+        // Outside functions there are no names, and not even a list of none.
+        var.bare = name == "FUNCNAME" && self.call_stack.is_empty();
+        Some(var)
+    }
+
+    /// Notes that the global variable `name` is unset, if it is one that is always computed.
+    pub(crate) fn note_unset(&mut self, name: &str) {
+        if Nature::of(name).is_some()
+            && !self.vars.hides_global(name)
+            && !self.unset_names.iter().any(|unset| unset == name)
+        {
+            self.unset_names.push(name.to_owned());
+        }
+    }
+
     /// The computed variable that `name` stands for now, if it does.
     #[inline]
     pub(crate) fn computed(&self, name: &str) -> Option<Computed> {

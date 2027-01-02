@@ -2547,6 +2547,9 @@ fn declaration_after(start: &str, name: &str, var: &Var, charset: Charset) -> By
     let mut line = format!("{start} {name}").into_bytes();
     match &var.value {
         None => {}
+        // Only declared: it has no elements, and is not even an empty list.
+        Some(Value::Indexed(elements)) if var.bare && elements.is_empty() => {}
+        Some(Value::Assoc(elements)) if var.bare && elements.is_empty() => {}
         Some(Value::Scalar(text)) => {
             line.push(b'=');
             line.extend_from_slice(&double_quoted(text, charset));
@@ -2562,7 +2565,6 @@ fn declaration_after(start: &str, name: &str, var: &Var, charset: Charset) -> By
             }
             line.push(b')');
         }
-        Some(Value::Assoc(elements)) if var.bare && elements.is_empty() => {}
         Some(Value::Assoc(elements)) => {
             line.extend_from_slice(b"=(");
             for (key, value) in elements {
@@ -2780,7 +2782,15 @@ pub(crate) fn declare(
             lines.sort_unstable();
         } else {
             for operand in &operands {
-                if let Some(var) = shell.vars.declared(&operand.name) {
+                // For `local` there are only the variables of the function.
+                let always_computed = if operand.subscript.is_none() && command != b"local" {
+                    shell.always_computed(&operand.name)
+                } else {
+                    None
+                };
+                if let Some(var) = always_computed {
+                    lines.push(declaration(&operand.name, &var, charset));
+                } else if let Some(var) = shell.vars.declared(&operand.name) {
                     lines.push(declaration(&operand.name, var, charset));
                 } else if let Some(computed) = shell.computed(&operand.name) {
                     shell.settle_computed(&operand.name, computed);

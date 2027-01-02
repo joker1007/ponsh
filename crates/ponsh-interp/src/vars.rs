@@ -58,7 +58,7 @@ pub(crate) struct Var {
     pub(crate) upper: bool,
     /// Declared as an array and not given a value since. An empty list is a value: it keeps a
     /// variable of the same name outside of the function from programs, and `declare -p` shows
-    /// it for an associative array.
+    /// it.
     pub(crate) bare: bool,
     /// Whether it has the value of an assignment in front of the command that runs.
     pub(crate) temporary: Temporary,

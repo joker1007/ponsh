@@ -658,7 +658,8 @@ impl Shell {
                 continue;
             };
             let noglob = std::mem::replace(&mut self.options.noglob, true);
-            let expanded = self.expand_word_into(chunk, argument, &mut words);
+            // As in the list of an array, nothing in it looks like an assignment to bash.
+            let expanded = self.expand_element_into(chunk, argument, &mut words);
             self.options.noglob = noglob;
             expanded?;
         }

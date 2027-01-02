@@ -291,7 +291,8 @@ impl Shell {
                 self.expand_heredoc(chunk, document, op == RedirectOp::HereDocStripTabs)?
             }
             RedirectTarget::Word(word) if op == RedirectOp::HereString => {
-                self.expand_string(chunk, word)?
+                // For bash it is like the value of an assignment.
+                self.expand_assignment(chunk, word)?
             }
             RedirectTarget::Word(word) => {
                 // A file name is expanded like an argument and must come out as one word.

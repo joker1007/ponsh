@@ -1,5 +1,6 @@
 //! Conditions: the tests of `[[ ]]` and of the `test` builtin.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fs::{self, Metadata};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -183,9 +184,28 @@ impl Shell {
             }
             return Ok(self.element(&name, &key).is_ok_and(|value| value.is_some()));
         }
-        Ok(self
-            .element(&name, subscript)
-            .is_ok_and(|value| value.is_some()))
+        let index = if key == Key::Raw {
+            if !is_subscript(subscript) {
+                return Ok(false);
+            }
+            match self.expand_index(subscript) {
+                Ok(index) => index,
+                Err(error) => return self.fail_for(&error),
+            }
+        } else if subscript.is_empty() {
+            return Ok(false);
+        } else {
+            Cow::Borrowed(subscript)
+        };
+        match self.element(&name, &index) {
+            Ok(value) => Ok(value.is_some()),
+            // There is no such element, which is no reason to end the line.
+            Err(error) if error.is_refused() => {
+                self.report(format_args!("{error}"));
+                Ok(false)
+            }
+            Err(error) => self.fail_for(&error),
+        }
     }
 
     /// The result of a unary test, or `None` if `operator` is not one. `key` is about the
@@ -251,7 +271,7 @@ impl Shell {
             }
             CondExpr::Group(inner) => return self.eval_cond(chunk, inner),
             CondExpr::Word(word) => {
-                let text = self.expand_string(chunk, word)?;
+                let text = self.expand_unsplit(chunk, word)?.text;
                 if self.options.xtrace {
                     self.trace_test(sign, &[b"-n", &text]);
                 }
@@ -259,7 +279,7 @@ impl Shell {
             }
             CondExpr::Unary(operator, word) => {
                 let operator = chunk.word(*operator).as_bytes();
-                let operand = self.expand_string(chunk, word)?;
+                let operand = self.expand_unsplit(chunk, word)?.text;
                 if self.options.xtrace {
                     self.trace_test(sign, &[operator, &operand]);
                 }
@@ -278,10 +298,10 @@ impl Shell {
             }
             CondExpr::Binary(left, operator, right) => {
                 let operator = chunk.word(*operator).as_bytes();
-                let left = self.expand_string(chunk, left)?;
+                let left = self.expand_unsplit(chunk, left)?.text;
                 let right = match operator {
-                    b"==" | b"=" | b"!=" | b"=~" => self.expand_field(chunk, right)?,
-                    _ => Field::plain(self.expand_string(chunk, right)?),
+                    b"==" | b"=" | b"!=" | b"=~" => self.expand_unsplit(chunk, right)?,
+                    _ => Field::plain(self.expand_unsplit(chunk, right)?.text),
                 };
                 if self.options.xtrace {
                     let right = match operator {

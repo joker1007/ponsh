@@ -44,9 +44,32 @@ enum Tildes {
     AtStart,
     /// Also after each colon, as in the value of an assignment.
     AfterColons,
+    /// After the first `=` and after each colon, as in an argument that looks like an
+    /// assignment. Here the `=` of `=~` ends a tilde prefix too, and the tilde behind it starts
+    /// the next one.
+    InArgument,
+    /// At the start of a word in the value of an assignment, when colons do not count there
+    /// because the shell follows POSIX.
+    AtValueStart,
     /// Nowhere, except in the words of the expansions in the text. The pattern behind `/#`
     /// and `/%` is like this: for bash the mark is the start of it.
     Nowhere,
+}
+
+impl Tildes {
+    /// Whether a tilde can follow a colon.
+    fn after_colons(self) -> bool {
+        matches!(self, Tildes::AfterColons | Tildes::InArgument)
+    }
+}
+
+/// What a word that is not the value of an assignment is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// An argument of a command, or what is expanded like one. It may look like an assignment.
+    Argument,
+    /// A part of the list of an array, where nothing looks like an assignment.
+    Element,
 }
 
 /// The value of a parameter before it becomes fields.
@@ -91,6 +114,73 @@ fn is_literal(part: &WordPart) -> bool {
 fn is_special_literal(text: &[u8]) -> bool {
     text.iter()
         .any(|byte| matches!(byte, b'~' | b'{' | b'*' | b'?' | b'[' | b'('))
+}
+
+/// Returns whether `parts` have a tilde outside quotes.
+fn has_tilde(source: &[u8], parts: &[WordPart]) -> bool {
+    parts
+        .iter()
+        .any(|part| is_literal(part) && source[part.span.range()].contains(&b'~'))
+}
+
+/// Where the tilde prefix at the start of `text` ends: at a slash, at a colon or, unless it is
+/// in the value of an assignment, before `=~`.
+fn tilde_prefix_end(text: &[u8], tildes: Tildes) -> Option<usize> {
+    text.iter().enumerate().position(|(at, byte)| match byte {
+        b'/' | b':' => true,
+        b'=' => {
+            !matches!(tildes, Tildes::AfterColons | Tildes::AtValueStart)
+                && text.get(at + 1) == Some(&b'~')
+        }
+        _ => false,
+    })
+}
+
+/// If the word of `parts` looks like an assignment, the part and the place in it that are behind
+/// its first `=` outside quotes. As in bash, that `=` may be in the subscript.
+#[cold]
+fn assignment_value(source: &[u8], parts: &[WordPart]) -> Option<(usize, usize)> {
+    let first = parts.first().filter(|part| is_literal(part))?;
+    let text = &source[first.span.range()];
+    let name_end = text.iter().position(|&byte| !is_name_byte(byte))?;
+    if !is_name(&text[..name_end]) {
+        return None;
+    }
+    let literals = || {
+        let parts = parts.iter().enumerate();
+        parts
+            .filter(|(_, part)| is_literal(part))
+            .flat_map(|(index, part)| {
+                let bytes = source[part.span.range()].iter().enumerate();
+                bytes.map(move |(at, &byte)| (index, at, byte))
+            })
+    };
+    // What is behind the name, or behind the bracket that closes the subscript.
+    let (mut part, mut at) = (0, name_end);
+    if text[name_end] == b'[' {
+        let mut depth = 0_usize;
+        let (index, close, _) = literals().skip(name_end).find(|&(_, _, byte)| {
+            match byte {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })?;
+        (part, at) = (index, close + 1);
+    }
+    let behind = &source[parts[part].span.range()][at..];
+    if !behind.starts_with(b"=") && !behind.starts_with(b"+=") {
+        return None;
+    }
+    let (part, at, _) = literals().find(|&(_, _, byte)| byte == b'=')?;
+    // The parser may have made a part of its own of what is in front of the value.
+    let part_ends = at + 1 == parts[part].span.range().len();
+    if part_ends && parts.get(part + 1).is_some_and(is_literal) {
+        Some((part + 1, 0))
+    } else {
+        Some((part, at + 1))
+    }
 }
 
 /// The character that `${name~}` makes of `character`.
@@ -352,6 +442,26 @@ impl Shell {
         word: &Word,
         args: &mut Vec<Bytes>,
     ) -> Exec {
+        self.expand_into(chunk, word, args, Place::Argument)
+    }
+
+    /// Appends the elements that `word`, in the list of an array, expands to.
+    pub(crate) fn expand_element_into(
+        &mut self,
+        chunk: &Chunk,
+        word: &Word,
+        elements: &mut Vec<Bytes>,
+    ) -> Exec {
+        self.expand_into(chunk, word, elements, Place::Element)
+    }
+
+    fn expand_into(
+        &mut self,
+        chunk: &Chunk,
+        word: &Word,
+        args: &mut Vec<Bytes>,
+        place: Place,
+    ) -> Exec {
         let source: &[u8] = &chunk.source;
         if let [part] = word.parts.as_slice()
             && is_literal(part)
@@ -369,10 +479,15 @@ impl Shell {
             tildes: Tildes::AtStart,
         };
         let mut fields = Fields::new(true);
-        let has_brace =
-            |part: &WordPart| is_literal(part) && source[part.span.range()].contains(&b'{');
-        let braces = self.options.braceexpand && word.parts.iter().any(has_brace);
-        let alternatives = if braces {
+        // One look at the text for both: most words have neither.
+        let (mut brace, mut tilde) = (false, false);
+        for part in word.parts.iter().filter(|part| is_literal(part)) {
+            for &byte in &source[part.span.range()] {
+                brace |= byte == b'{';
+                tilde |= byte == b'~';
+            }
+        }
+        let alternatives = if brace && self.options.braceexpand {
             Self::brace_words(cx, word)
         } else {
             None
@@ -382,6 +497,8 @@ impl Shell {
                 self.units_into(cx, word, units, &mut fields)?;
                 fields.end_field();
             }
+        } else if tilde && place == Place::Argument {
+            self.word_into(cx, &word.parts, &mut fields)?;
         } else {
             self.parts_into(cx, &word.parts, &mut fields)?;
         }
@@ -416,7 +533,7 @@ impl Shell {
                 Unit::Byte(byte) => text.push(byte),
                 Unit::Opaque(part) => {
                     if !text.is_empty() {
-                        self.literal_into(cx, &text, first, false, out);
+                        self.literal_into(cx, &text, first.then_some(0), false, out);
                         text.clear();
                     }
                     first = false;
@@ -441,16 +558,18 @@ impl Shell {
             }
         }
         if !text.is_empty() {
-            self.literal_into(cx, &text, first, true, out);
+            self.literal_into(cx, &text, first.then_some(0), true, out);
         }
         Ok(())
     }
 
+    #[inline]
     fn parts_into(&mut self, cx: Cx, parts: &[WordPart], out: &mut Fields) -> Exec {
         for (index, part) in parts.iter().enumerate() {
             if is_literal(part) {
                 let text = &cx.chunk.source[part.span.range()];
-                self.literal_into(cx, text, index == 0, index + 1 == parts.len(), out);
+                let start = (index == 0).then_some(0);
+                self.literal_into(cx, text, start, index + 1 == parts.len(), out);
             } else {
                 self.part_into(cx, part, out)?;
             }
@@ -458,74 +577,154 @@ impl Shell {
         Ok(())
     }
 
-    /// The directory a tilde prefix at the start of `text` stands for, and the text after
-    /// the prefix. `last` tells whether the word ends with `text`.
-    fn tilde<'t>(&self, text: &'t [u8], last: bool, tildes: Tildes) -> Option<(Bytes, &'t [u8])> {
-        // A colon ends the prefix in every word, but as in bash only the value of an
-        // assignment can have quotes between the colon and the next slash.
-        let run = match tildes {
-            Tildes::AfterColons => memchr::memchr2(b'/', b':', text),
-            Tildes::AtStart | Tildes::Nowhere => memchr::memchr(b'/', text),
-        };
-        if run.is_none() && !last {
-            // The prefix runs into a quoted part or an expansion.
-            return None;
+    /// Does what [`Shell::parts_into`] does for the parts of a whole word, which has more places
+    /// for tildes if it looks like an assignment.
+    fn word_into(&mut self, cx: Cx, parts: &[WordPart], out: &mut Fields) -> Exec {
+        let source: &[u8] = &cx.chunk.source;
+        if has_tilde(source, parts)
+            && let Some(value) = assignment_value(source, parts)
+            && !self.is_posix()
+        {
+            return self.argument_into(cx, parts, value, out);
         }
-        let run = run.unwrap_or(text.len());
-        let end = memchr::memchr(b':', &text[..run]).unwrap_or(run);
-        let home = match &text[1..end] {
-            b"" => self.lookup("HOME")?.into_owned(),
-            b"+" => self.lookup("PWD")?.into_owned(),
-            b"-" => self.lookup("OLDPWD")?.into_owned(),
+        self.parts_into(cx, parts, out)
+    }
+
+    /// Expands a word that looks like an assignment. Its value starts in the part `marked`, at
+    /// `start`.
+    #[cold]
+    fn argument_into(
+        &mut self,
+        cx: Cx,
+        parts: &[WordPart],
+        (marked, start): (usize, usize),
+        out: &mut Fields,
+    ) -> Exec {
+        // The words of the expansions in it are like those in any other word.
+        let literal = Cx {
+            tildes: Tildes::InArgument,
+            ..cx
+        };
+        for (index, part) in parts.iter().enumerate() {
+            if is_literal(part) {
+                let text = &cx.chunk.source[part.span.range()];
+                let start = (index == marked).then_some(start);
+                self.literal_into(literal, text, start, index + 1 == parts.len(), out);
+            } else {
+                self.part_into(cx, part, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The directory that a tilde stands for with `name` behind it.
+    fn tilde_directory(&self, name: &[u8]) -> Option<Bytes> {
+        match name {
+            b"" => match self.lookup("HOME") {
+                Some(home) => Some(home.into_owned()),
+                None => ponsh_sys::own_home_dir(),
+            },
+            b"+" => Some(self.lookup("PWD")?.into_owned()),
+            b"-" => Some(self.lookup("OLDPWD")?.into_owned()),
             user if user.iter().all(|&byte| {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
             }) =>
             {
-                ponsh_sys::home_dir(&c_string(user))?
+                ponsh_sys::home_dir(&c_string(user))
             }
-            _ => return None,
-        };
-        Some((home, &text[end..]))
+            _ => None,
+        }
     }
 
-    /// Expands literal text. `first` and `last` tell whether the word starts and ends with
-    /// it.
-    fn literal_into(&mut self, cx: Cx, text: &[u8], first: bool, last: bool, out: &mut Fields) {
+    /// Expands literal text. `start` is a place in it where a tilde can stand, besides those
+    /// that `cx` tells of, and `last` tells whether the word ends with the text.
+    fn literal_into(
+        &mut self,
+        cx: Cx,
+        text: &[u8],
+        start: Option<usize>,
+        last: bool,
+        out: &mut Fields,
+    ) {
         if cx.quoted {
             out.quoted(text);
             return;
         }
-        let plain = |text: &[u8], out: &mut Fields| {
-            if text.is_empty() {
-                return;
-            }
-            if cx.split_literals {
-                out.expansion(text, cx.ifs);
-            } else {
-                out.literal(text);
-            }
-        };
-        let mut rest = text;
-        let mut prefix_allowed = first && cx.tildes != Tildes::Nowhere;
+        let start = start.filter(|&at| text.get(at) == Some(&b'~') && cx.tildes != Tildes::Nowhere);
+        if start.is_some() || cx.tildes.after_colons() && text.contains(&b'~') {
+            self.tildes_into(cx, text, start, last, out);
+        } else {
+            Self::plain_into(cx, text, out);
+        }
+    }
+
+    /// Adds literal text in which nothing is special any more.
+    fn plain_into(cx: Cx, text: &[u8], out: &mut Fields) {
+        if text.is_empty() {
+            return;
+        }
+        if cx.split_literals {
+            out.expansion(text, cx.ifs);
+        } else {
+            out.literal(text);
+        }
+    }
+
+    /// Does what [`Shell::literal_into`] does for text with a tilde that may stand for a
+    /// directory. There is one at `start`, if that is a place.
+    #[cold]
+    fn tildes_into(
+        &mut self,
+        cx: Cx,
+        text: &[u8],
+        mut start: Option<usize>,
+        last: bool,
+        out: &mut Fields,
+    ) {
+        let after_colons = cx.tildes.after_colons();
+        let mut done = 0;
         loop {
-            if prefix_allowed
-                && rest.first() == Some(&b'~')
-                && let Some((home, after)) = self.tilde(rest, last, cx.tildes)
-            {
-                out.quoted(&home);
-                rest = after;
-            }
-            if cx.tildes != Tildes::AfterColons {
-                break;
-            }
-            let Some(colon) = rest.windows(2).position(|pair| pair == b":~") else {
+            let colon = if after_colons {
+                let pair = text[done..].windows(2).position(|pair| pair == b":~");
+                pair.map(|pair| done + pair + 1)
+            } else {
+                None
+            };
+            let Some(tilde) = start.into_iter().chain(colon).min() else {
                 break;
             };
-            plain(&rest[..=colon], out);
-            rest = &rest[colon + 1..];
-            prefix_allowed = true;
+            Self::plain_into(cx, &text[done..tilde], out);
+            done = tilde;
+            start = start.filter(|&at| at > tilde);
+            let behind = &text[tilde..];
+            // Without a slash, the prefix runs into a quoted part or an expansion. A colon ends
+            // it in every word, but as in bash only where a tilde can follow a colon can there
+            // be quotes between the colon and the next slash.
+            let run = if after_colons {
+                memchr::memchr2(b'/', b':', behind)
+            } else {
+                memchr::memchr(b'/', behind)
+            };
+            if run.is_none() && !last {
+                continue;
+            }
+            let run = run.unwrap_or(behind.len());
+            let end = tilde_prefix_end(&behind[..run], cx.tildes).unwrap_or(run);
+            if cx.tildes == Tildes::InArgument && behind.get(end) == Some(&b'=') {
+                start = Some(tilde + end + 1);
+            }
+            if let Some(directory) = self.tilde_directory(&behind[1..end]) {
+                out.quoted(&directory);
+                done = tilde + end;
+                if !after_colons {
+                    // For bash all that is in front of the slash belongs to the prefix, and
+                    // is quoted like the directory: in `~:*` the star is no pattern.
+                    out.quoted(&behind[end..run]);
+                    done = tilde + run;
+                }
+            }
         }
-        plain(rest, out);
+        Self::plain_into(cx, &text[done..], out);
     }
 
     fn emit(cx: Cx, text: &[u8], out: &mut Fields) {
@@ -543,7 +742,7 @@ impl Shell {
     fn part_into(&mut self, cx: Cx, part: &WordPart, out: &mut Fields) -> Exec {
         let text = &cx.chunk.source[part.span.range()];
         match &part.kind {
-            WordPartKind::Literal => self.literal_into(cx, text, false, false, out),
+            WordPartKind::Literal => self.literal_into(cx, text, None, false, out),
             WordPartKind::Escaped => out.quoted(&text[1..]),
             WordPartKind::SingleQuoted => out.quoted(&text[1..text.len() - 1]),
             WordPartKind::AnsiC => {
@@ -637,6 +836,30 @@ impl Shell {
             return Ok(source[part.span.range()].to_vec());
         }
         Ok(self.string_field(chunk, word, false, Tildes::AtStart)?.text)
+    }
+
+    /// Expands `word`, which stands where a command could have an argument, to one string that
+    /// keeps which of its characters were quoted: the subject or a pattern of a `case`, or an
+    /// operand in `[[ ]]`. Tildes are expanded as in an argument.
+    pub(crate) fn expand_unsplit(&mut self, chunk: &Chunk, word: &Word) -> Exec<Field> {
+        let source: &[u8] = &chunk.source;
+        if let [part] = word.parts.as_slice()
+            && is_literal(part)
+            && !source[part.span.range()].contains(&b'~')
+        {
+            return Ok(Field::plain(source[part.span.range()].to_vec()));
+        }
+        let ifs = self.ifs();
+        let cx = Cx {
+            chunk,
+            ifs: &ifs,
+            quoted: false,
+            split_literals: false,
+            tildes: Tildes::AtStart,
+        };
+        let mut fields = Fields::new(false);
+        self.word_into(cx, &word.parts, &mut fields)?;
+        Ok(fields.finish().pop().unwrap_or_default())
     }
 
     /// Expands the value of an assignment: one string, with a tilde also expanded after a
@@ -1213,8 +1436,13 @@ impl Shell {
                 match (kind, missing) {
                     (TestKind::Default, true) | (TestKind::Alternative, false) => {
                         let tildes = match cx.tildes {
-                            Tildes::Nowhere => Tildes::AtStart,
-                            tildes => tildes,
+                            Tildes::AfterColons
+                                if has_tilde(&cx.chunk.source, &word.parts) && self.is_posix() =>
+                            {
+                                Tildes::AtValueStart
+                            }
+                            Tildes::AfterColons | Tildes::AtValueStart => cx.tildes,
+                            _ => Tildes::AtStart,
                         };
                         let inner = Cx {
                             split_literals: !cx.quoted,
@@ -1503,6 +1731,9 @@ impl Shell {
         if self.vars.is_reference(name) {
             let target = self.referred(name);
             return target.map_or_else(Bytes::new, |target| self.attribute_flags(&target));
+        }
+        if let Some(var) = self.always_computed(name) {
+            return var.letters();
         }
         let Some(var) = self.vars.get(name) else {
             let array = self.computed(name).is_some_and(Computed::is_array);

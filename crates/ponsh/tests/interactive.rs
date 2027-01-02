@@ -2107,6 +2107,7 @@ cat <<'ANSWER'
 {"version":"v1","nospace":"=","values":[
  {"value":"build","display":"build","description":"Build the thing","tag":"commands"},
  {"value":"bundle","display":"bundle","description":"Bundle the thing","tag":"commands"},
+ {"value":"if=~/my disk","display":"my disk","description":"A disk","tag":"files"},
  {"value":"--level=","display":"--level","description":"How much","tag":"flags"}]}
 ANSWER
 "#;
@@ -2193,6 +2194,52 @@ fn tab_completes_files_and_opens_a_menu_for_several() {
     terminal.send("cd al\t\r");
     terminal.expect(PROMPT);
     terminal.run("pwd", &home.path().join("alpine").display().to_string());
+}
+
+#[test]
+fn a_tilde_in_the_name_of_a_file_is_completed_as_that() {
+    let (home, tools) = (home(), home());
+    for name in ["x=~", "k=a:~", "~z"] {
+        std::fs::write(home.path().join(name), "").expect("the scratch directory can be written");
+    }
+    std::fs::create_dir(home.path().join("d=~")).expect("a directory");
+    std::fs::write(home.path().join("d=~/leaf"), "").expect("a file");
+    let mut terminal = completing(home.path(), tools.path());
+    terminal.complete("printf '<%s>\\n' x\t", "~");
+    terminal.run("", "<x=~>");
+    terminal.complete("printf '<%s>\\n' k=\t", "~");
+    terminal.run("", "<k=a:~>");
+    // What is looked into is the directory of that name, also where the tilde was typed.
+    terminal.complete("printf '<%s>\\n' d=~/l\t", "leaf");
+    terminal.run("", "<d=~/leaf>");
+    // A tilde that was typed in quotes is no home directory either.
+    terminal.complete("printf '<%s>\\n' \\~\t", "z");
+    terminal.run("", "<~z>");
+}
+
+#[test]
+fn a_tilde_that_was_typed_for_the_home_directory_stays_that() {
+    let (home, tools) = (home(), home());
+    std::fs::write(home.path().join("my disk"), "").expect("a file");
+    let disk = home.path().join("my disk").display().to_string();
+    let mut terminal = completing(home.path(), tools.path());
+    terminal.complete("printf '<%s>\\n' ~/my\t", "disk");
+    terminal.run("", &format!("<{disk}>"));
+    // The words of carapace have all of the word in them.
+    terminal.send("mytool() { printf '<%s>\\n' \"$@\"; }\r");
+    terminal.expect(PROMPT);
+    terminal.complete("mytool if=~/my\t", "disk");
+    terminal.run("", &format!("<if={disk}>"));
+    // So have those of a function, if it is told not to cut words at the equals sign.
+    terminal.send(
+        "_disk() { COMPREPLY=('if=~/my disk'); compopt -o filenames; }; \
+         complete -F _disk disk; disk() { mytool \"$@\"; }\r",
+    );
+    terminal.expect(PROMPT);
+    terminal.send("COMP_WORDBREAKS=' '\r");
+    terminal.expect(PROMPT);
+    terminal.complete("disk if=~/my\t", "disk");
+    terminal.run("", &format!("<if={disk}>"));
 }
 
 #[test]

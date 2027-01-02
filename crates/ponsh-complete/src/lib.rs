@@ -65,13 +65,13 @@ impl Candidate {
 }
 
 /// How a candidate is written into the line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Quoting {
     /// So that the shell reads it as one word that says just that.
     #[default]
     Shell,
-    /// The same, but a tilde at its start stays the home directory it was typed as.
-    ShellAfterTilde,
+    /// The same, but the tildes at these offsets stay the home directories they were typed as.
+    ShellWithTildes(Vec<usize>),
     /// The same, but this many bytes at its start are a reference to a variable, which
     /// stays the reference it was typed as.
     ShellAfterReference(usize),
@@ -94,14 +94,14 @@ impl Completion {
     /// `value` as it is written into the line.
     #[must_use]
     pub fn written(&self, value: &str) -> String {
-        match self.quoting {
-            Quoting::Shell => parse::quote(value, parse::Tilde::Literal),
-            Quoting::ShellAfterTilde => parse::quote(value, parse::Tilde::Home),
-            Quoting::ShellAfterReference(length) => match value.split_at_checked(length) {
+        match &self.quoting {
+            Quoting::Shell => parse::quote(value, &[]),
+            Quoting::ShellWithTildes(homes) => parse::quote(value, homes),
+            Quoting::ShellAfterReference(length) => match value.split_at_checked(*length) {
                 Some((reference, rest)) => {
-                    format!("{reference}{}", parse::quote(rest, parse::Tilde::Literal))
+                    format!("{reference}{}", parse::quote(rest, &[]))
                 }
-                None => parse::quote(value, parse::Tilde::Literal),
+                None => parse::quote(value, &[]),
             },
             Quoting::Plain => value.to_owned(),
         }

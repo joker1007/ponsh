@@ -57,7 +57,9 @@ Words are expanded in this order: braces, tildes, then parameters, commands and
 arithmetic, then splitting into words, then file names.
 
 - `{a,b}`, `{1..9..2}`: A word for each part, or for each number or letter of a range.
-- `~`, `~user`: A home directory.
+- `~`, `~user`: A home directory. In the value of an assignment, and in an argument that
+  looks like an assignment, also after each colon: `PATH=~/bin:~/lib`. Under `set -o posix`
+  such an argument is like any other.
 - `$(list)`: What a command prints. `$(<file)` is the text of a file.
 - `$((expression))`: The result of arithmetic.
 - `<(list)`, `>(list)`: The name of a file that is the output, or the input, of a

@@ -253,6 +253,20 @@ impl Shell {
         &mut self,
         text: &'t [u8],
     ) -> Result<Cow<'t, [u8]>, ArithError> {
+        self.expand_subscript_by(text, Shell::expand_string)
+    }
+
+    /// Expands a subscript that was given as text and is an expression: as in any expression, a
+    /// tilde in it is an operator.
+    pub(crate) fn expand_index<'t>(&mut self, text: &'t [u8]) -> Result<Cow<'t, [u8]>, ArithError> {
+        self.expand_subscript_by(text, Shell::expand_quoted)
+    }
+
+    fn expand_subscript_by<'t>(
+        &mut self,
+        text: &'t [u8],
+        expand: fn(&mut Shell, &Chunk, &Word) -> Exec<Bytes>,
+    ) -> Result<Cow<'t, [u8]>, ArithError> {
         if is_plain(text) {
             return Ok(Cow::Borrowed(text));
         }
@@ -260,7 +274,7 @@ impl Shell {
             return Err(invalid_name(text));
         };
         chunk.charset = self.vars.charset();
-        self.within_subscript(|shell| match shell.expand_string(&chunk, &word) {
+        self.within_subscript(|shell| match expand(shell, &chunk, &word) {
             Ok(key) => Ok(Cow::Owned(key)),
             Err(flow) => Err(shell.stop(flow)),
         })

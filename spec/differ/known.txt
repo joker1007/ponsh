@@ -40,10 +40,6 @@ ${x:?} ... |
 ${x:?a} ... |
 ${x?} ... |
 
-# `declare -p` shows an array without elements as an empty one.
-declare -a a ... declare -p a
-local -a a ... declare -p a
-
 # "$@" in a default inside quotes gives no word if there are no arguments.
 "${x-$@}"
 "${x:+$@}"
