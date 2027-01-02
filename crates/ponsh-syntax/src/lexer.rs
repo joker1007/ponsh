@@ -2068,14 +2068,21 @@ impl<S: Text> Parser<S> {
             stop: None,
         };
         // As in bash, quotes are quotes in a message, also inside double quotes.
-        if kind == TestKind::Error && quoting != Quoting::Open {
-            let start = self.pos;
+        let start = self.pos;
+        if kind == TestKind::Error
+            && quoting != Quoting::Open
+            && !self.failed_messages.contains(&start)
+        {
             let before = (self.heredocs.len(), self.pending.len(), self.last_end);
             match self.word(mode(Quoting::Open)) {
                 Ok(word) if self.brace.is_none_or(|brace| brace == self.pos) => return Ok(word),
                 Err(error) if error.kind == ParseErrorKind::NestingTooDeep => return Err(error),
-                // An apostrophe.
-                Ok(_) | Err(_) => self.give_up_to(start, before),
+                // An apostrophe. What is around this may be read twice as well. Remembering the
+                // failure keeps that from doubling the work at each level.
+                Ok(_) | Err(_) => {
+                    self.give_up_to(start, before);
+                    self.failed_messages.insert(start);
+                }
             }
         }
         self.word(mode(quoting))

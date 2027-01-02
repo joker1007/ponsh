@@ -709,6 +709,7 @@ impl Parser<Expansion<'_, '_>> {
         self.end = self.text.len();
         // What failed there is another text now.
         self.failed_subscripts.split_off(&replaced.start);
+        self.failed_messages.split_off(&replaced.start);
         Ok(())
     }
 }

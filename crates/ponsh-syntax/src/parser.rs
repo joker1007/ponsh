@@ -195,6 +195,8 @@ pub(crate) struct Parser<T> {
     pub(crate) redirect_target: bool,
     /// Where a word looked like an assignment to an array element and was not one.
     pub(crate) failed_subscripts: BTreeSet<usize>,
+    /// Where the message of `"${x:?message}"` cannot be read with the quotes in it as quotes.
+    pub(crate) failed_messages: BTreeSet<usize>,
     /// Where the stack was when the parse began, to bound how much of it the parse uses.
     pub(crate) stack_base: usize,
 }
@@ -326,6 +328,7 @@ impl<S: Text> Parser<S> {
             prefixes: Prefixes::Open,
             redirect_target: false,
             failed_subscripts: BTreeSet::new(),
+            failed_messages: BTreeSet::new(),
             stack_base: stack_position(),
         }
     }

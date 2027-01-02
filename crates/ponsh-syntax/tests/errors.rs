@@ -223,6 +223,27 @@ fn nesting_deeper_than_any_real_script_is_accepted() {
 }
 
 #[test]
+fn messages_in_messages_do_not_take_exponential_time() {
+    // A message is read again where the quotes in it turn out to be apostrophes. If each level
+    // did that for all levels in it, this would not end.
+    for (open, close) in [
+        (r#""${x:?"#, r#"}" it's"#),
+        (r#"'a' "${x:?"#, r#"}" b'"#),
+        (r#""${x:?"#, r#"}'""#),
+        (r"${x:?", "}'"),
+        (r#"${x:-"${x:?"#, r#"}" it's}"#),
+    ] {
+        let source = format!(
+            "echo \"${{x:?{}it's{}}}\"\n",
+            open.repeat(60),
+            close.repeat(60)
+        );
+        // Only the time matters here, so an error is fine too.
+        let _ = parse(&source);
+    }
+}
+
+#[test]
 fn a_long_script_is_not_deep() {
     let source = "if a; then b | c; fi\n".repeat(20_000);
     parse(&source).expect("many commands in a row");
