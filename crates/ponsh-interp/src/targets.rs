@@ -11,7 +11,7 @@ use ponsh_expand::arith::ArithError;
 use ponsh_syntax::ParseOptions;
 use ponsh_syntax::ast::{Arg, AssignValue, Assignment, CommandKind, Word, WordPart, WordPartKind};
 
-use crate::exec::Rhs;
+use crate::exec::{ListKind, Rhs};
 use crate::shell::{Chunk, Exec, Flow, Shell};
 use crate::util::{Bytes, is_name, lossy};
 use crate::vars::Value;
@@ -280,8 +280,9 @@ impl Shell {
         })
     }
 
-    /// Reads `text`, a list in parentheses that was given as text, and expands what is in it.
-    pub(crate) fn expand_list(&mut self, text: &[u8]) -> Exec<Rhs> {
+    /// Reads `text`, a list in parentheses that was given as text, and expands what is in it, which
+    /// is read as `kind` says.
+    pub(crate) fn expand_list(&mut self, text: &[u8], kind: ListKind) -> Exec<Rhs> {
         let parsed = parse_assignment([b"a=", text].concat(), self.parse_options());
         let Some((mut chunk, assignment)) =
             parsed.filter(|(_, assignment)| matches!(assignment.value, AssignValue::Array(_)))
@@ -290,11 +291,11 @@ impl Shell {
             return self.fail_for(&ArithError::new(error));
         };
         chunk.charset = self.vars.charset();
-        Ok(self.eval_assignment(&chunk, &assignment)?.value)
+        Ok(self.eval_assignment(&chunk, &assignment, kind)?.value)
     }
 
     /// Keeps `flow` for [`Shell::fail_for`], which the returned error is to come to.
-    fn stop(&mut self, flow: Flow) -> ArithError {
+    pub(crate) fn stop(&mut self, flow: Flow) -> ArithError {
         self.subscripts.stopped = Some(flow);
         ArithError::stopped()
     }

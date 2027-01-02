@@ -321,3 +321,77 @@ declare -a a=([0]="a" [1]="b" [2]=$'c\n')
 declare -a a=([0]="x" [1]="z")
 declare -a a=([0]="x")
 ## END
+
+#### the words of a list for an associative array are not split, and name no files
+show() { for key in "${!m[@]}"; do echo "$key=${m[$key]}"; done | sort; }
+k='a b'; list=(1 '2 3'); set -- p 'q r'; cd /
+declare -A m=($k 1 x $k); show
+m=($k 2 * {a,b}); show
+m+=($(echo c d) `echo e f`); show
+m=("$@" "${list[@]}"); show; m=($@ ${list[*]}); show
+f() { local -A m=($k 1); show; }; f
+typeset -rA t=($k 1); declare -p t
+readonly -A r=($k 1); declare -p r
+declare -n ref=m; ref=($k 3); show
+declare -A 'm=($k 4)'; show
+## STDOUT:
+a b=1
+x=a b
+*={a,b}
+a b=2
+*={a,b}
+a b=2
+c d=e f
+p q r=1 2 3
+p q r=1 2 3
+a b=1
+declare -Ar t=(["a b"]="1" )
+declare -Ar r=(["a b"]="1" )
+a b=3
+a b=4
+## END
+
+#### the list of a declaration without -A is split, whatever the variable is
+declare -A m; k='a b'
+f() { declare -g m=($k c d); }; f; echo "${#m[@]} ${m[a]} ${m[c]}"
+## STDOUT:
+2 b d
+## END
+
+#### the words of a list for an associative array come in pairs
+declare -A m=(a 1 b); echo "${#m[@]} ${m[a]} [${m[b]}] ${m[b]+set}"
+m=(); echo "${#m[@]}"
+m=(a 1 a 2); echo "${#m[@]} ${m[a]}"
+m=(a "" b '' c); echo "${#m[@]} ${m[a]+set} ${m[c]+set}"
+m=(old 1); m=(new "${m[old]}"); echo "${!m[@]} ${m[new]}"
+## STDOUT:
+2 1 [] set
+0
+1 2
+3 set set
+new 1
+## END
+
+#### a subscript or a process substitution after the first word of such a list is text
+k='a b'
+declare -A m=(1 [$k]=' 2'); echo "${m[1]}"
+m=(<(echo hi) [c]+=$k); echo "${!m[@]} ${m[@]}"
+m=(a>(cat)b 1); echo "${!m[@]}"
+## STDOUT:
+[a b]= 2
+<(echo hi) [c]+=a b
+a>(cat)b
+## END
+
+#### an empty key in such a list loses only its pair
+declare -A m; e=
+m=($e 1 a 2); echo "$? ${!m[@]}"
+m+=("" 1 b 2); echo "$? ${#m[@]}"
+declare -A n=("$e" 1 a 2); echo "$? ${!n[@]}"
+(set -e; m=("" 1); echo not here) || echo $?
+## STDOUT:
+0 a
+0 2
+0 a
+1
+## END

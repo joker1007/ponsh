@@ -9,7 +9,7 @@ use ponsh_expand::arith::{self, ArithError};
 use ponsh_pattern::Charset;
 
 use crate::escape::{self, Dialect};
-use crate::exec::{Assign, Extent, Rhs};
+use crate::exec::{Assign, Extent, ListKind, Rhs};
 use crate::interactive::CommandSearch;
 use crate::jobs::Ground;
 use crate::shell::{Exec, Flow, Shell, TrapStatus};
@@ -3031,7 +3031,7 @@ fn declare_operand(
             shell.vars.swap_global(name);
             let expanded =
                 expand_operand(shell, &mut operand.subscript, &mut operand.raw_subscript)
-                    .and_then(|()| read_list(shell, &mut operand.value, &mut operand.form));
+                    .and_then(|()| read_list(shell, &mut operand.value, &mut operand.form, set));
             if expanded.is_ok() {
                 evaluate_operand(shell, &mut operand, integer, associative);
             }
@@ -3221,12 +3221,17 @@ fn wrong_kind(var: &Var, set: Attributes) -> Option<&'static str> {
 }
 
 /// Reads the value of an operand if it is the text of a list. As with [`expand_operand`], this is
-/// only done when it is certain that the variable gets it.
-fn read_list(shell: &mut Shell, value: &mut Option<Rhs>, form: &mut Form) -> Exec {
+/// only done when it is certain that the variable gets it. `set` is what the declaration makes of it.
+fn read_list(shell: &mut Shell, value: &mut Option<Rhs>, form: &mut Form, set: Attributes) -> Exec {
     if *form == Form::RawList
         && let Some(Rhs::Scalar(text)) = value
     {
-        *value = Some(shell.expand_list(text)?);
+        let kind = if set.associative {
+            ListKind::Pairs
+        } else {
+            ListKind::Words
+        };
+        *value = Some(shell.expand_list(text, kind)?);
         *form = Form::Word;
     }
     Ok(())
@@ -3545,7 +3550,7 @@ fn declare_variable(
         assigns = false;
     }
     if operand.form != Form::Assignment {
-        read_list(shell, &mut operand.value, &mut operand.form)?;
+        read_list(shell, &mut operand.value, &mut operand.form, set)?;
         convert_list(shell, name, &mut operand.value)?;
         list |= matches!(operand.value, Some(Rhs::Array(_)));
     }
