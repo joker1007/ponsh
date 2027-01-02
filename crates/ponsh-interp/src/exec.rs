@@ -253,6 +253,7 @@ impl Shell {
     pub(crate) fn parse_options(&self) -> ParseOptions {
         let mut options = ParseOptions::default();
         options.extglob = self.shopts.extglob;
+        options.posix = self.is_posix();
         options
     }
 

@@ -613,6 +613,8 @@ pub struct Shell {
     pub(crate) script: Option<Bytes>,
     /// The options of `set -o` that are kept and have no effect.
     pub(crate) other_options: BTreeMap<&'static str, bool>,
+    /// Whether `posix` is on among those, which is asked for each time something is parsed.
+    pub(crate) posix: bool,
     /// The options of `shopt` that are kept and have no effect.
     pub(crate) other_shopts: BTreeMap<&'static str, bool>,
     /// The commands that run in the background or are stopped.
@@ -792,6 +794,7 @@ impl Shell {
             sources: Vec::new(),
             script: None,
             other_options: crate::builtins::OTHER_SET_OPTIONS.iter().copied().collect(),
+            posix: false,
             other_shopts: crate::builtins::OTHER_SHOPTS.iter().copied().collect(),
             modes: None,
             next_spawn: crate::exec::Spawn::default(),

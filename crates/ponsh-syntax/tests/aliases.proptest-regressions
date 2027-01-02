@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c0c3318219655751fb8d6363f353249a8a159236c504511e6f32656b830c1fc8 # shrinks to source = "case $[1\n+\"${x[b[c\n]:-'}\"] in\n(a|\n$[1\n+\"${x[b[c\n]:-'}\"]) a;;\n*) $[1\n+\"${x[b[c\n]:-'}\"]\nesac\n", table = AliasTable { values: {[97]: [97]}, marks: [0, 0, 35184372088832, 0, 0, 0, 0, 0] }

@@ -926,3 +926,88 @@ literal
 a:~
 /h:~
 ## END
+
+#### single quotes hide a brace in the word of an expansion in double quotes
+x=1 y=Y; unset e
+echo "${e:-'{}'}" "${e-'}'}" "${x:+'}'}" "${x+a'}'b}" "${e:='$y}'}" "$e"; unset e
+echo "${e:-'{"k": {"v": "$y"}}'}" "${e:-{"k": {}}}" "${e:-{\"k\": {}}}"
+echo "${e:-'{
+  "k": {},
+  "l": "${y:-}"
+}'}"
+z="${e:-'}'}"; declare w="${x:+'}'}"; echo "$z$w"; [[ "${e:-'}'}" == "'}'" ]] && echo same
+echo "${e:-${x:+'}'}}" "${e:-"${x:+'}'}"}" ${e:-"${x:+'}'}"} "${y/Y/${x:+'}'}}" "$(echo "${x:+'}'}")"
+f() { echo "${e:-'{}'}"; }; f; eval "$(declare -f f)"; f; eval 'echo "${e:-"{}"}"'
+cat <<E
+${e:-'{}'} "${x:+'}'}" ${y:+$'a"b'}
+E
+## STDOUT:
+'{}' '}' '}' a'}'b 'Y}' 'Y}'
+'{k: {v: Y}}' {k: {}} {"k": {}}
+'{
+  k: {},
+  l: Y
+}'
+'}''}'
+same
+'}' '}' '}' } '}'
+'{}'
+'{}'
+{}
+'{}' "'}'" $'ab'
+## END
+
+#### a double quote between single quotes in the word of an expansion
+x=1 y=Y
+echo "${x:+'"'}" "${x:+'a"b'}" "${x:+'a"}'b}" "${x:+'"$y}'}" "${x:+'"}"'}" "${x:+'a"b'c"d\/'e'"}"
+cat <<E
+${x:+'"'} ${x:+'a"}'b}
+E
+## STDOUT:
+'' 'ab' 'a}'b 'Y}' '}' 'ab'cd\/'e'
+'' 'a}'b
+## END
+
+#### double quotes in the word of an expansion in double quotes
+x=1 y=Y
+echo "${x:+"\/"}" "${x:+"$y\/\a\}\'\$\"\\"}" "${x:+\/\a\}}" "${x:+"${y:+"\/"}"}" "${x:+"${y:+\/}"}" "${x:+'"\/"'}" "${x:+$"\/"}" "${x:+"$(echo "\/")"}"
+echo ${x:+"\/"} "${y/Y/"\/"}"; z=${x:+"\/"}; echo "$z"
+echo "${x:+"${y:+"}"}"}" "${x:+"$(echo "}")"}" ${x:+"<${y:+"}"}>"}
+cat <<E
+${x:+"\/"} "${x:+"\a\}"}" ${x:+\/}
+E
+## STDOUT:
+/ Y/a}'$"\ \/\a} / \/ '/' / \/
+\/ \/
+\/
+} } <}>
+/ "a}" \/
+## END
+
+#### quotes are quotes in the message of an expansion in double quotes
+unset e; y=Y
+{
+  (: "${e:?'{}'}"); (: "${e?'a  b' "c" $y'z'}"); (: "${e:?'$y' \a}"); (: "${e:?"\/"}"); (: "${e:?''}"); (: "${e:?}")
+} 2>&1 | sed 's/.*: //'
+## STDOUT:
+{}
+a  b c Yz
+$y a
+\/
+
+parameter null or not set
+## END
+
+#### single quotes in the word of an expansion under set -o posix
+set -o posix; x=1 y=Y; unset e
+echo "${e:-'{}'}" "${x:+'}'}" "${x:+it's}" "${x:+"\/"}" "${x:+"'}'"}" "${x:+$'a}b'}" ${x:+'}'} "${y/Y/'}'}"
+cat <<E
+${e:-'{}'} ${x:+it's}
+E
+set +o posix
+echo "${e:-'{}'}"
+## STDOUT:
+'{'} ''} it's / '}' $'ab'} } }
+'{'} it's
+'{}'
+## END

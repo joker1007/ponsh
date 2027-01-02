@@ -681,13 +681,14 @@ impl Shell {
 
     /// Whether `set -o posix` is in effect.
     pub(crate) fn is_posix(&self) -> bool {
-        self.other_options.get("posix") == Some(&true)
+        self.posix
     }
 
     /// Does what follows from `set -o posix` or `set +o posix`, if the option `was` not so
     /// before: aliases are expanded in the POSIX mode, and after it as if nobody had asked.
     fn heed_posix(&mut self, was: bool) {
-        let is = self.is_posix();
+        let is = self.other_options.get("posix") == Some(&true);
+        self.posix = is;
         if is != was {
             self.shopts.expand_aliases = is || self.interactive;
         }

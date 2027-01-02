@@ -10,8 +10,8 @@ use crate::ast::{
 };
 use crate::error::{ParseError, ParseErrorKind};
 use crate::lexer::{
-    ArithEnd, ArithScan, AssignPrefix, Mode, Op, PendingHereDoc, Position, Prefixes, Result, Token,
-    TokenKind, stack_position,
+    ArithEnd, ArithScan, AssignPrefix, Mode, Op, PendingHereDoc, Position, Prefixes, Result,
+    SingleQuotes, Token, TokenKind, stack_position,
 };
 use crate::text::Text;
 use std::collections::BTreeSet;
@@ -33,6 +33,9 @@ pub struct ParseOptions {
     /// Whether `?(...)`, `*(...)`, `+(...)`, `@(...)` and `!(...)` are pattern groups everywhere, as
     /// with bash's `extglob` option. They always are on the right-hand side inside `[[ ]]`.
     pub extglob: bool,
+    /// Whether the shell is in POSIX mode. In the words of `"${x:-word}"` and its relatives a
+    /// brace between two single quotes then ends the expansion, and `$'` means nothing.
+    pub posix: bool,
 }
 
 /// Parses `source` with the default options.
@@ -175,6 +178,12 @@ pub(crate) struct Parser<T> {
     /// Inside the body of a here-document, but not in a command substitution of it.
     pub(crate) in_heredoc: bool,
     pub(crate) extglob: bool,
+    pub(crate) posix: bool,
+    /// Where the brace is that ends the innermost parameter expansion, if that is known.
+    pub(crate) brace: Option<usize>,
+    /// How single quotes that stand for themselves are read in that expansion, and so in those
+    /// within it, if there are any.
+    pub(crate) single_quotes: Option<SingleQuotes>,
     pub(crate) pending: Vec<PendingHereDoc>,
     pub(crate) heredocs: Vec<HereDoc>,
     /// The end of the last consumed token.
@@ -307,6 +316,9 @@ impl<S: Text> Parser<S> {
             array: false,
             in_heredoc: false,
             extglob: options.extglob,
+            posix: options.posix,
+            brace: None,
+            single_quotes: None,
             pending: Vec::new(),
             heredocs: Vec::new(),
             last_end: 0,

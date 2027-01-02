@@ -47,6 +47,34 @@ fn a_line_ends_at_the_first_unquoted_line_break() {
 }
 
 #[test]
+fn an_apostrophe_in_a_default_is_no_quote() {
+    // Bash looks for the other quote in what follows, and fails if there is none.
+    for word in [
+        r#""${x:-it's}""#,
+        r#""${x:-it's} can't ${y:-}.""#,
+        r#""${x:-it's}"b"#,
+        r#""${x:-'a}""#,
+        r#"${x:-"${y:-it's}"}"#,
+        r#""${x:-${y:-it's}}""#,
+        r#""${x:-$(echo "${y:-it's}")}""#,
+    ] {
+        let alone = lines(word).unwrap_or_else(|error| panic!("{word}: {error}"));
+        for behind in ["", "; echo 'a }'", " \"${x:-it's}\"", "\necho 'a }'\n}'\""] {
+            let source = format!("{word}\n{behind}");
+            let (script, _) = parse_line(&source, 0, ParseOptions::default())
+                .unwrap_or_else(|error| panic!("{source}: {error}"));
+            assert_eq!(dump(&script, &source), alone[0].0, "{source}");
+        }
+    }
+    let tree = |source: &str| dump(&parse(source).expect("valid source"), source);
+    assert_eq!(
+        tree(r#""${x:-it's}" "${x:-it's}""#),
+        r#"(simple (w (double-quoted (param "x" (test :- (w "it's"))))) (w (double-quoted (param "x" (test :- (w "it's"))))))
+"#
+    );
+}
+
+#[test]
 fn here_document_bodies_belong_to_their_line() {
     let source = "cat <<A; cat <<B\none\nA\ntwo\nB\nnext\n";
     let lines = lines(source).expect("valid source");

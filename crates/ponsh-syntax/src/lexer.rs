@@ -177,6 +177,9 @@ pub(crate) enum Mode {
     Regex,
     /// Inside double quotes.
     DoubleQuote,
+    /// Inside double quotes in the operand of an expansion that is itself in double quotes or
+    /// in a here-document. As in bash, a backslash quotes any character there.
+    OperandQuote,
     /// The operand of a parameter expansion operator, ended by `}` or by `stop`.
     Param {
         quoting: Quoting,
@@ -227,21 +230,85 @@ pub(crate) enum Quoting {
     /// They quote, as outside double quotes.
     Open,
     /// The expansion is in double quotes: a single quote stands for itself, and `$'...'` and
-    /// `$"..."` quote.
+    /// `$"..."` quote. A brace between two single quotes does not end the expansion, except in
+    /// POSIX mode, where `$'` stands for itself too.
     Double,
-    /// The expansion is in the body of a here-document, or between single quotes that stand
-    /// for themselves: `$'` stands for itself too.
+    /// The expansion is in the body of a here-document, or between single quotes that stand for
+    /// themselves: as `Double`, but `$'` stands for itself.
     Text,
 }
 
-impl Quoting {
-    /// What quotes mean between two single quotes of a place with this quoting.
-    fn in_single(self) -> Quoting {
-        match self {
-            Quoting::Open => Quoting::Open,
-            Quoting::Double | Quoting::Text => Quoting::Text,
-        }
-    }
+/// What single quotes that stand for themselves do to a brace between two of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SingleQuotes {
+    /// It does not end the expansion.
+    Hide,
+    /// Nothing: this is how POSIX mode reads them, and apostrophes.
+    Ignore,
+}
+
+/// What a scan for the end of an expansion is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Around {
+    /// The operand of an expansion.
+    Operand(Quoting),
+    /// Double quotes.
+    Quotes,
+    /// Two single quotes that stand for themselves and hide what is between them. The first one
+    /// is at this offset.
+    Hidden(usize),
+}
+
+/// A scan for the brace that ends an expansion.
+#[derive(Debug, Clone)]
+struct BraceScan {
+    index: usize,
+    /// What is around the place where the scan is, from the outside to the inside.
+    outer: Vec<Around>,
+    current: Around,
+    /// How single quotes are read, or `None` while that is open.
+    single_quotes: Option<SingleQuotes>,
+    /// Whether a subscript goes on to the end of the input.
+    endless: bool,
+}
+
+/// Where a [`BraceScan`] stands.
+enum BraceStep {
+    /// Somewhere before the brace.
+    Inside,
+    /// At a single quote that could hide something.
+    Quote,
+    /// Behind the brace, at this offset.
+    Closed(usize),
+    /// At the end of the text.
+    Stuck,
+}
+
+/// What reading single quotes as apostrophes has come to.
+enum Apostrophes {
+    Operand(BraceScan),
+    /// The expansion ends at `close`. The string around it goes on at `index`, in this many
+    /// expansions.
+    Behind {
+        close: usize,
+        index: usize,
+        braces: u32,
+        /// Whether the quote that would hide the brace is behind a letter.
+        in_word: bool,
+    },
+    /// Nothing that makes sense.
+    Lost,
+}
+
+/// Where an expansion ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Brace {
+    /// Before this offset, with single quotes read like this if there are any that count.
+    Before(usize, Option<SingleQuotes>),
+    /// The scan found no end. What reads the expansion may.
+    Unknown,
+    /// Nowhere.
+    Missing,
 }
 
 /// What ends an arithmetic expression.
@@ -930,13 +997,39 @@ impl<S: Text> Parser<S> {
         // Nesting of parentheses or brackets that belong to the word itself.
         let mut depth = 0_u32;
 
-        // Whether an odd number of single quotes that stand for themselves came before.
-        let mut single = false;
+        let in_double = matches!(
+            mode,
+            Mode::Param {
+                quoting: Quoting::Double,
+                ..
+            }
+        );
+        let in_operand = in_double
+            || matches!(
+                mode,
+                Mode::Param {
+                    quoting: Quoting::Text,
+                    ..
+                }
+            );
+        let quotes = matches!(
+            mode,
+            Mode::Normal
+                | Mode::Regex
+                | Mode::Param {
+                    quoting: Quoting::Open,
+                    ..
+                }
+                | Mode::Arith(ArithEnd::Assign(_))
+        );
+
+        // The last of the single quotes that stand for themselves and have a partner.
+        let mut single_end = 0;
         loop {
             let Some(byte) = self.cur() else {
                 // Nothing but what closes them ends these.
                 let goes_on = match mode {
-                    Mode::DoubleQuote | Mode::Arith(_) => true,
+                    Mode::DoubleQuote | Mode::OperandQuote | Mode::Arith(_) => true,
                     Mode::Normal | Mode::Regex => depth > 0,
                     Mode::Param { .. } | Mode::Prompt | Mode::HereDoc => false,
                 };
@@ -988,13 +1081,18 @@ impl<S: Text> Parser<S> {
                     b')' => depth -= 1,
                     _ => {}
                 },
-                Mode::DoubleQuote => {
+                Mode::DoubleQuote | Mode::OperandQuote => {
                     if byte == b'"' {
                         break;
                     }
                 }
-                Mode::Param { stop, .. } => {
-                    if byte == b'}' {
+                Mode::Param { stop, quoting } => {
+                    // Where quotes stand for themselves, only the scan for the brace knows
+                    // whether this is the one.
+                    if byte == b'}'
+                        && (quoting == Quoting::Open
+                            || self.brace.is_none_or(|brace| brace <= start))
+                    {
                         break;
                     }
                     match (stop, byte) {
@@ -1045,30 +1143,13 @@ impl<S: Text> Parser<S> {
                 Mode::Prompt | Mode::HereDoc => {}
             }
 
-            let in_double = matches!(
-                mode,
-                Mode::Param {
-                    quoting: Quoting::Double,
-                    ..
-                }
-            );
-            let quotes = matches!(
-                mode,
-                Mode::Normal
-                    | Mode::Regex
-                    | Mode::Param {
-                        quoting: Quoting::Open,
-                        ..
-                    }
-                    | Mode::Arith(ArithEnd::Assign(_))
-            );
             let kind = match byte {
                 // More input always completes this: the next character is quoted, or a line
                 // break joins the next line. Printing it back would need that line break.
                 b'\\' if mode == Mode::Normal && self.pos + 1 == self.text.len() => {
                     return self.unterminated(start, "backslash escape");
                 }
-                b'\\' if in_double && self.at(1) == Some(b'\'') => {
+                b'\\' if in_operand && self.at(1) == Some(b'\'') && start + 1 != single_end => {
                     self.pos += 2;
                     continue;
                 }
@@ -1101,10 +1182,20 @@ impl<S: Text> Parser<S> {
                 }
                 b'"' if !matches!(mode, Mode::Prompt | Mode::HereDoc) => {
                     self.pos += 1;
-                    Some(WordPartKind::DoubleQuoted(self.double_quoted(start)?))
+                    let inner = if in_operand {
+                        Mode::OperandQuote
+                    } else {
+                        Mode::DoubleQuote
+                    };
+                    Some(WordPartKind::DoubleQuoted(
+                        self.double_quoted(start, inner)?,
+                    ))
                 }
-                b'\'' if in_double => {
-                    single = !single;
+                b'\'' if in_operand && start > single_end && self.hides() => {
+                    let end = self.brace.unwrap_or(self.end);
+                    if let Some(length) = memchr(b'\'', self.text.slice(start + 1..end)) {
+                        single_end = start + 1 + length;
+                    }
                     None
                 }
                 b'$' if mode == Mode::Normal
@@ -1116,14 +1207,18 @@ impl<S: Text> Parser<S> {
                 b'$' => {
                     let quoting = match mode {
                         Mode::Prompt => Quoting::Double,
-                        Mode::DoubleQuote if !self.in_heredoc => Quoting::Double,
-                        Mode::DoubleQuote | Mode::HereDoc => Quoting::Text,
-                        Mode::Param { quoting, .. } if single => quoting.in_single(),
+                        Mode::DoubleQuote | Mode::OperandQuote => self.quoting_in_quotes(),
+                        Mode::HereDoc => Quoting::Text,
+                        // Single quotes hide `$'` too, also if they only come behind the brace.
+                        Mode::Param {
+                            quoting: Quoting::Double,
+                            ..
+                        } if start < single_end => Quoting::Text,
                         Mode::Param { quoting, .. } => quoting,
                         Mode::Normal | Mode::Regex | Mode::Arith(_) => Quoting::Open,
                     };
                     let before = (self.heredocs.len(), self.pending.len(), self.last_end);
-                    match self.dollar(quoting, quotes || in_double && !single) {
+                    match self.dollar(quoting, quotes || in_double && start >= single_end) {
                         // What a here-document holds matters only once it is expanded.
                         Err(error)
                             if mode == Mode::HereDoc
@@ -1206,6 +1301,7 @@ impl<S: Text> Parser<S> {
             Mode::HereDoc => matches!(next, b'$' | b'`' | b'\\'),
             Mode::Normal
             | Mode::Regex
+            | Mode::OperandQuote
             | Mode::Param {
                 quoting: Quoting::Open,
                 ..
@@ -1220,10 +1316,35 @@ impl<S: Text> Parser<S> {
         }
     }
 
-    /// Lexes the content of a double-quoted string and its closing quote.
-    fn double_quoted(&mut self, open: usize) -> Result<Vec<WordPart>> {
+    /// Whether single quotes that stand for themselves hide braces.
+    fn hides(&self) -> bool {
+        !self.posix && self.single_quotes != Some(SingleQuotes::Ignore)
+    }
+
+    /// What quotes mean in the operand of an expansion between double quotes.
+    fn quoting_in_quotes(&self) -> Quoting {
+        if self.in_heredoc {
+            Quoting::Text
+        } else {
+            Quoting::Double
+        }
+    }
+
+    /// Lexes the content of a double-quoted string and its closing quote, in `mode`, which is
+    /// one of the two for that.
+    fn double_quoted(&mut self, open: usize, mode: Mode) -> Result<Vec<WordPart>> {
         let mut parts = Vec::new();
-        self.word_parts(Mode::DoubleQuote, &mut parts)?;
+        if let (Mode::OperandQuote, Some(brace)) = (mode, self.brace) {
+            let outer_end = mem::replace(&mut self.end, brace);
+            let result = self.word_parts(mode, &mut parts);
+            self.end = outer_end;
+            result?;
+            // Single quotes can hide that the closing quote is missing, as in `"${x:-'"'}"`. The
+            // rest of the operand is quoted then, as in bash.
+            self.pos += usize::from(self.pos < brace);
+            return Ok(parts);
+        }
+        self.word_parts(mode, &mut parts)?;
         if self.cur() != Some(b'"') {
             return self.unterminated(open, "double quote");
         }
@@ -1262,7 +1383,7 @@ impl<S: Text> Parser<S> {
     fn dollar(&mut self, quoting: Quoting, quotes: bool) -> Result<Option<WordPartKind>> {
         let start = self.pos;
         Ok(Some(match self.at(1) {
-            Some(b'\'') if quotes => {
+            Some(b'\'') if quotes && self.is_ansi_c(quoting) => {
                 let mut index = start + 2;
                 loop {
                     match memchr2(b'\'', b'\\', self.text.slice(index.min(self.end)..self.end)) {
@@ -1283,7 +1404,12 @@ impl<S: Text> Parser<S> {
             }
             Some(b'"') if quotes => {
                 self.pos += 2;
-                WordPartKind::Locale(self.double_quoted(start)?)
+                let inner = if quoting == Quoting::Open {
+                    Mode::DoubleQuote
+                } else {
+                    Mode::OperandQuote
+                };
+                WordPartKind::Locale(self.double_quoted(start, inner)?)
             }
             Some(b'(') => self.dollar_paren()?,
             Some(b'[') => {
@@ -1299,11 +1425,18 @@ impl<S: Text> Parser<S> {
                 let before = (self.heredocs.len(), self.pending.len(), self.last_end);
                 // Like bash, find the closing brace first and read the content only up to
                 // it, so that nothing behind the brace decides how the expansion is read.
-                let close = self.closing_brace(start + 2, quoting);
-                let outer_end = self.end;
-                self.end = close.unwrap_or(outer_end);
+                let brace = self.closing_brace(start + 2, quoting);
+                let (close, single_quotes) = match brace {
+                    Brace::Before(close, single_quotes) => (Some(close), single_quotes),
+                    Brace::Unknown => (None, self.single_quotes),
+                    Brace::Missing => return self.unterminated(start, "parameter expansion"),
+                };
+                let outer = (self.end, self.brace, self.single_quotes);
+                self.end = close.unwrap_or(self.end);
+                self.brace = close.map(|close| close - 1);
+                self.single_quotes = single_quotes;
                 let result = self.braced_param(quoting);
-                self.end = outer_end;
+                (self.end, self.brace, self.single_quotes) = outer;
                 match (result, close) {
                     (Ok(param), _) => WordPartKind::Param(Box::new(param)),
                     // bash objects to the content only when it expands it.
@@ -1352,66 +1485,295 @@ impl<S: Text> Parser<S> {
     }
 
     /// Finds the end of a `${...}` whose content starts at `from` without interpreting it.
-    ///
-    /// Returns the offset after the closing brace.
-    fn closing_brace(&mut self, from: usize, quoting: Quoting) -> Option<usize> {
+    fn closing_brace(&mut self, from: usize, quoting: Quoting) -> Brace {
+        let single_quotes = if self.posix {
+            Some(SingleQuotes::Ignore)
+        } else {
+            self.single_quotes
+        };
+        let start = self.next_special(from);
+        if self.byte(start) == Some(b'}') {
+            return Brace::Before(start + 1, single_quotes);
+        }
         loop {
             let mut endless = false;
-            let close = self.scan_for_brace(from, quoting, &mut endless);
+            let operand = self.operand_quoting(from, quoting, &mut endless);
+            let mut scan = BraceScan {
+                index: start,
+                outer: Vec::new(),
+                current: Around::Operand(operand),
+                single_quotes,
+                endless,
+            };
+            let brace = match self.scan_to(&mut scan, usize::MAX) {
+                BraceStep::Closed(close) => Brace::Before(close, single_quotes),
+                BraceStep::Quote => self.weigh_quotes(&mut scan, quoting),
+                BraceStep::Inside | BraceStep::Stuck => Brace::Unknown,
+            };
             // Where a subscript ends decides what quotes mean, so all of it is looked at again with
             // more of the text.
-            if close.is_some() || !endless || !self.grow(Some(b'}')) {
-                return close;
+            let found = matches!(brace, Brace::Before(..));
+            if found || !scan.endless || !self.grow(Some(b'}')) {
+                return brace;
             }
         }
     }
 
-    /// Does the work of [`Parser::closing_brace`]. This does not wait for more of the text once a
-    /// subscript sets `endless`.
-    fn scan_for_brace(
-        &mut self,
-        from: usize,
-        quoting: Quoting,
-        endless: &mut bool,
-    ) -> Option<usize> {
-        // The expansions around the one being read, and what quotes mean in each. Between two
-        // single quotes that stand for themselves, `Double` is `Text` for the time being.
-        let mut outer = Vec::new();
-        let mut current = (self.operand_quoting(from, quoting, endless), false);
-        let mut index = from;
+    /// Moves `scan` on to `until` at least, if nothing stops it before. This does not wait for more
+    /// of the text once a subscript is found to be endless.
+    fn scan_to(&mut self, scan: &mut BraceScan, until: usize) -> BraceStep {
         loop {
-            let at_end = if *endless { AtEnd::Stop } else { AtEnd::Wait };
-            match self.byte_or(index, at_end)? {
-                b'}' => match outer.pop() {
-                    Some(around) => current = around,
-                    None => return Some(index + 1),
+            scan.index = self.next_special(scan.index);
+            let index = scan.index;
+            if index >= until {
+                return BraceStep::Inside;
+            }
+            let at_end = if scan.endless {
+                AtEnd::Stop
+            } else {
+                AtEnd::Wait
+            };
+            let Some(byte) = self.byte_or(index, at_end) else {
+                return BraceStep::Stuck;
+            };
+            // Where what starts here ends, if that is not here.
+            let mut end = Some(index);
+            match (byte, scan.current) {
+                (b'\'', Around::Hidden(_)) | (b'"', Around::Quotes) => {
+                    scan.current = scan.outer.pop().unwrap_or(scan.current);
+                }
+                (_, Around::Hidden(_)) => {}
+                (b'}', Around::Operand(_)) => match scan.outer.pop() {
+                    Some(around) => scan.current = around,
+                    None => return BraceStep::Closed(index + 1),
                 },
-                b'$' if self.byte(index + 1) == Some(b'{') => {
-                    outer.push(current);
-                    let (quoting, single) = current;
-                    let quoting = if single { quoting.in_single() } else { quoting };
-                    current = (self.operand_quoting(index + 2, quoting, endless), false);
-                    index += 1;
+                (b'$', _) => match (self.byte(index + 1), scan.current) {
+                    (Some(b'{'), _) => {
+                        scan.outer.push(scan.current);
+                        let quoting = match scan.current {
+                            Around::Operand(quoting) => quoting,
+                            Around::Quotes | Around::Hidden(_) => self.quoting_in_quotes(),
+                        };
+                        let quoting = self.operand_quoting(index + 2, quoting, &mut scan.endless);
+                        scan.current = Around::Operand(quoting);
+                        end = Some(index + 1);
+                    }
+                    (Some(b'('), _) => end = self.skip_parens(index + 2, at_end),
+                    (Some(b'$'), _) => end = Some(index + 1),
+                    (Some(b'\''), Around::Operand(quoting)) if self.is_ansi_c(quoting) => {
+                        end = self.skip_ansi_c(index + 2, at_end);
+                    }
+                    _ => {}
+                },
+                (b'\\', _) => end = Some(index + 1),
+                (b'"', Around::Operand(_)) => {
+                    if let Some(close) = self.simple_string_end(index + 1) {
+                        end = Some(close);
+                    } else {
+                        scan.outer.push(scan.current);
+                        scan.current = Around::Quotes;
+                    }
                 }
-                b'\\' => index += 1,
-                b'$' if self.byte(index + 1) == Some(b'(') => {
-                    index = self.skip_parens(index + 2, at_end)?;
+                (b'\'', Around::Operand(Quoting::Open)) => {
+                    end = self.skip_quoted(index + 1, b'\'', at_end);
                 }
-                b'$' if self.byte(index + 1) == Some(b'$') => index += 1,
-                b'$' if matches!(current, (Quoting::Open | Quoting::Double, false))
-                    && self.byte(index + 1) == Some(b'\'') =>
-                {
-                    index = self.skip_ansi_c(index + 2, at_end)?;
-                }
-                b'\'' if current.0 == Quoting::Open => {
-                    index = self.skip_quoted(index + 1, b'\'', at_end)?;
-                }
-                b'\'' => current.1 = !current.1,
-                quote @ (b'"' | b'`') => index = self.skip_quoted(index + 1, quote, at_end)?,
+                (b'\'', Around::Operand(_)) => match scan.single_quotes {
+                    Some(SingleQuotes::Hide) => {
+                        scan.outer.push(scan.current);
+                        scan.current = Around::Hidden(index);
+                    }
+                    Some(SingleQuotes::Ignore) => {}
+                    None => {
+                        // What can be read only one way does not decide anything.
+                        let next = self.next_special(index + 1);
+                        if self.byte(next) != Some(b'\'') {
+                            return BraceStep::Quote;
+                        }
+                        end = Some(next);
+                    }
+                },
+                (b'`', _) => end = self.skip_quoted(index + 1, b'`', at_end),
                 _ => {}
             }
-            index += 1;
+            let Some(end) = end else {
+                return BraceStep::Stuck;
+            };
+            scan.index = end + 1;
         }
+    }
+
+    /// The index of the double quote that closes a string whose content starts at `from`, if it is
+    /// here and nothing in the string has an end of its own.
+    fn simple_string_end(&self, from: usize) -> Option<usize> {
+        let mut index = from;
+        loop {
+            index = self.next_special(index);
+            match self.byte(index)? {
+                b'"' => return Some(index),
+                b'`' => return None,
+                b'$' if matches!(self.byte(index + 1), Some(b'{' | b'(')) => return None,
+                b'\\' => index += 2,
+                _ => index += 1,
+            }
+        }
+    }
+
+    /// The index of the first byte at or after `index` that can matter for where an expansion ends,
+    /// or of the end of the input.
+    #[inline]
+    fn next_special(&self, index: usize) -> usize {
+        if index >= self.end {
+            return index;
+        }
+        let special = |byte: &u8| matches!(byte, b'}' | b'$' | b'\\' | b'"' | b'\'' | b'`');
+        let rest = self.text.slice(index..self.end);
+        index + rest.iter().position(special).unwrap_or(rest.len())
+    }
+
+    /// Whether `$'...'` quotes in an operand with `quoting`.
+    fn is_ansi_c(&self, quoting: Quoting) -> bool {
+        match quoting {
+            Quoting::Open => true,
+            Quoting::Double => !self.posix,
+            Quoting::Text => false,
+        }
+    }
+
+    /// Goes on with `scan`, which has come to the first single quote that stands for itself, in an
+    /// expansion in a place with `quoting`.
+    ///
+    /// As in bash, a single quote hides braces up to the next one. But in `"${x:-it's}"` that would
+    /// leave the string open, and bash fails or joins it with one far behind. So the quotes are
+    /// read both ways at once. They are apostrophes if that ends the string, and the word with it,
+    /// before the other reading ends the expansion, or if the first quote is behind a letter.
+    /// Nothing behind the word decides this: what prints a command may change that.
+    fn weigh_quotes(&mut self, scan: &mut BraceScan, quoting: Quoting) -> Brace {
+        let mut apostrophes = BraceScan {
+            single_quotes: Some(SingleQuotes::Ignore),
+            ..scan.clone()
+        };
+        scan.single_quotes = Some(SingleQuotes::Hide);
+        if quoting == Quoting::Text {
+            // All there is of a here-document is here.
+            for scan in [scan, &mut apostrophes] {
+                if let BraceStep::Closed(close) = self.scan_to(scan, usize::MAX) {
+                    return Brace::Before(close, scan.single_quotes);
+                }
+            }
+            return Brace::Unknown;
+        }
+
+        let mut apostrophes = Apostrophes::Operand(apostrophes);
+        let mut stuck = false;
+        loop {
+            let at = match &apostrophes {
+                Apostrophes::Operand(scan) => scan.index,
+                Apostrophes::Behind { index, .. } => *index,
+                Apostrophes::Lost if stuck => return Brace::Unknown,
+                Apostrophes::Lost => usize::MAX,
+            };
+            if !stuck && scan.index <= at {
+                match self.scan_to(scan, scan.index + 1) {
+                    BraceStep::Closed(close) => return Brace::Before(close, scan.single_quotes),
+                    BraceStep::Stuck => stuck = true,
+                    BraceStep::Inside | BraceStep::Quote => {}
+                }
+                continue;
+            }
+            match &mut apostrophes {
+                Apostrophes::Operand(other) => match self.scan_to(other, at + 1) {
+                    BraceStep::Closed(close) => {
+                        apostrophes = Apostrophes::Behind {
+                            close,
+                            index: close,
+                            braces: 0,
+                            in_word: self.is_in_word(scan.current),
+                        };
+                    }
+                    BraceStep::Stuck => apostrophes = Apostrophes::Lost,
+                    BraceStep::Inside | BraceStep::Quote => {}
+                },
+                Apostrophes::Behind {
+                    close,
+                    index,
+                    braces,
+                    in_word,
+                } => {
+                    let (close, in_word) = (*close, *in_word);
+                    let in_string = quoting != Quoting::Open;
+                    if in_string && self.string_goes_on(index, braces) {
+                        continue;
+                    }
+                    if in_word || self.word_ends(at + usize::from(in_string)) {
+                        return Brace::Before(close, Some(SingleQuotes::Ignore));
+                    }
+                    // A double quote with more of a word behind it is rather one in single
+                    // quotes, as in JSON.
+                    return match self.scan_to(scan, usize::MAX) {
+                        BraceStep::Closed(close) => Brace::Before(close, scan.single_quotes),
+                        _ => Brace::Missing,
+                    };
+                }
+                Apostrophes::Lost => {}
+            }
+        }
+    }
+
+    /// Moves `index` on by one step in a string, in which it is in `braces` expansions. Returns
+    /// `false`, without moving, where the string or the text ends.
+    fn string_goes_on(&mut self, index: &mut usize, braces: &mut u32) -> bool {
+        let at = self.next_special(*index);
+        if at > *index {
+            *index = at;
+            return true;
+        }
+        let end = match self.byte_or(at, AtEnd::Wait) {
+            None => return false,
+            Some(b'"') if *braces == 0 => return false,
+            Some(b'\\') => Some(at + 1),
+            Some(b'$') => match self.byte(at + 1) {
+                Some(b'{') => {
+                    *braces += 1;
+                    Some(at + 1)
+                }
+                Some(b'(') => self.skip_parens(at + 2, AtEnd::Wait),
+                _ => Some(at),
+            },
+            Some(b'`') => self.skip_quoted(at + 1, b'`', AtEnd::Wait),
+            Some(b'}') => {
+                *braces = braces.saturating_sub(1);
+                Some(at)
+            }
+            Some(_) => Some(at),
+        };
+        *index = end.map_or(self.end, |end| end + 1);
+        true
+    }
+
+    /// Whether a word ends at `index`. Line breaks that join two lines are as good as not there.
+    fn word_ends(&mut self, mut index: usize) -> bool {
+        while self.byte(index) == Some(b'\\') && self.byte(index + 1) == Some(b'\n') {
+            index += 2;
+            if index == self.end {
+                self.grow(None);
+            }
+        }
+        self.byte(index).is_none_or(is_meta)
+    }
+
+    /// Whether the single quote that hides what is at `around` is behind a letter, as an apostrophe
+    /// is. One behind the name of a variable is not.
+    fn is_in_word(&self, around: Around) -> bool {
+        let Around::Hidden(quote) = around else {
+            return false;
+        };
+        let is_letter = |byte: u8| is_name_char(byte) || !byte.is_ascii();
+        // The operator of the expansion is in front of the quote.
+        let mut start = quote;
+        while is_letter(self.text.byte(start - 1)) {
+            start -= 1;
+        }
+        start < quote && self.text.byte(start - 1) != b'$'
     }
 
     /// What quotes mean in the operand of the `${...}` whose content starts at `from` and
@@ -1499,6 +1861,7 @@ impl<S: Text> Parser<S> {
             mem::take(&mut self.array),
             mem::take(&mut self.in_heredoc),
         );
+        let single_quotes = self.single_quotes.take();
         let pending = mem::take(&mut self.pending);
         let position = (
             mem::replace(&mut self.position, Position::CommandStart),
@@ -1518,6 +1881,7 @@ impl<S: Text> Parser<S> {
             }
         });
         (self.cond, self.regex, self.array, self.in_heredoc) = flags;
+        self.single_quotes = single_quotes;
         (self.position, self.prefixes, self.redirect_target) = position;
         self.text.resume(replacing);
         self.pending = pending;
@@ -1607,10 +1971,6 @@ impl<S: Text> Parser<S> {
             stop,
         };
         let pattern = own(None);
-        let test_word = Mode::Param {
-            quoting,
-            stop: None,
-        };
         let Some(byte) = self.cur() else {
             return Ok(None);
         };
@@ -1622,7 +1982,7 @@ impl<S: Text> Parser<S> {
                     ParamOp::Test {
                         kind,
                         colon: true,
-                        word: self.word(test_word)?,
+                        word: self.test_word(kind, quoting)?,
                     }
                 } else {
                     self.pos += 1;
@@ -1643,7 +2003,7 @@ impl<S: Text> Parser<S> {
                 ParamOp::Test {
                     kind,
                     colon: false,
-                    word: self.word(test_word)?,
+                    word: self.test_word(kind, quoting)?,
                 }
             }
             b'#' | b'%' => {
@@ -1681,6 +2041,26 @@ impl<S: Text> Parser<S> {
             }
             _ => return self.fail_here("a parameter expansion operator"),
         }))
+    }
+
+    /// Parses the word of `${name-word}` and its relatives.
+    fn test_word(&mut self, kind: TestKind, quoting: Quoting) -> Result<Word> {
+        let mode = |quoting| Mode::Param {
+            quoting,
+            stop: None,
+        };
+        // As in bash, quotes are quotes in a message, also inside double quotes.
+        if kind == TestKind::Error && quoting != Quoting::Open {
+            let start = self.pos;
+            let before = (self.heredocs.len(), self.pending.len(), self.last_end);
+            match self.word(mode(Quoting::Open)) {
+                Ok(word) if self.brace.is_none_or(|brace| brace == self.pos) => return Ok(word),
+                Err(error) if error.kind == ParseErrorKind::NestingTooDeep => return Err(error),
+                // An apostrophe.
+                Ok(_) | Err(_) => self.give_up_to(start, before),
+            }
+        }
+        self.word(mode(quoting))
     }
 
     /// Parses the operator of `${name/pattern/replacement}` and its like.

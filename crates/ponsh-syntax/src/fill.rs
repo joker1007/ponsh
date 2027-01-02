@@ -284,7 +284,9 @@ impl Text for Noted<'_> {
                     stop: None | Some(Stop::Slash | Stop::LaterSlash),
                 } => Place::Bare,
                 // In a here-document the backslash before a double quote stays, as in bash.
-                Mode::DoubleQuote | Mode::Prompt | Mode::HereDoc => Place::Quoted(IN_DOUBLE),
+                Mode::DoubleQuote | Mode::OperandQuote | Mode::Prompt | Mode::HereDoc => {
+                    Place::Quoted(IN_DOUBLE)
+                }
                 Mode::Param {
                     quoting: Quoting::Double | Quoting::Text,
                     ..
@@ -388,7 +390,7 @@ impl Backquotes<'_> {
                 match self.text.get(index + 1) {
                     Some(b'$' | b'`' | b'\\') => index += 1,
                     Some(b'"') => match self.mode {
-                        Mode::DoubleQuote => index += 1,
+                        Mode::DoubleQuote | Mode::OperandQuote => index += 1,
                         Mode::Prompt | Mode::Normal => {}
                         _ => return None,
                     },

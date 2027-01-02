@@ -765,6 +765,8 @@ mod tests {
             ("for ((i = ", "1 + (2) +", "0; i < 1; i++)); do :; done"),
             ("echo ${x:-", "it is (a) 'q' \"d\" $(echo) `b`", "}"),
             ("echo \"${x:-", "it is (a) 'q' $(echo) `b`", "}\""),
+            ("echo \"${x:-'", "a }' \"d '}\" '", "'}\""),
+            ("echo \"${x:-'", "{\"k\": {}}", "'}\""),
             ("echo \"${x#", "it is (a) 'q' \"d\"", "}\""),
             ("echo ${x:-", "${y:-z}", "}"),
             ("echo @(", "a|(b)|'c'|\"d\"|", "e)"),
@@ -783,7 +785,10 @@ mod tests {
             source.push('\n');
             let mut rest = source.split_inclusive('\n');
             let mut more = || rest.next().unwrap_or_default().as_bytes().to_vec();
-            let options = ParseOptions { extglob: true };
+            let options = ParseOptions {
+                extglob: true,
+                ..ParseOptions::default()
+            };
             LOOKS.set(0);
             let read = Lines::new("", 0).read_growing(options, Aliases::NONE, &mut more);
             let looks = LOOKS.get() / source.len();

@@ -1470,10 +1470,11 @@ impl Shell {
                         Val::Scalar(Some(text))
                     }
                     (TestKind::Error, true) => {
+                        // As in bash, double quotes around the expansion do not count here.
                         let message = self
-                            .string_field(cx.chunk, word, cx.quoted, Tildes::AtStart)?
+                            .string_field(cx.chunk, word, false, Tildes::AtStart)?
                             .text;
-                        if message.is_empty() {
+                        if word.parts.is_empty() {
                             self.report(format_args!("{name}: parameter null or not set"));
                         } else {
                             self.report(format_args!("{name}: {}", lossy(&message)));
