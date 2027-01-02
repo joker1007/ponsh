@@ -641,9 +641,10 @@ pub struct Shell {
     /// The file that standard output is while a function runs in the shell for a command
     /// substitution.
     pub(crate) capturing: Option<crate::capture::Capturing>,
-    /// The environment of the programs the shell starts, as it was when the exported
-    /// variables had the stamp beside it.
-    pub(crate) environment: RefCell<Option<(u64, Rc<ponsh_sys::Strings>)>>,
+    /// The environment that the last program got.
+    pub(crate) environment: RefCell<Option<crate::exec::KeptEnvironment>>,
+    /// The same for a program that stands for the shell as far as `SHLVL` goes.
+    pub(crate) environment_in_place: RefCell<Option<crate::exec::KeptEnvironment>>,
     /// The last processes of jobs that are gone from the table, with their status.
     pub(crate) finished: Vec<(Pid, i32)>,
     /// How many children run with nothing waiting for them; see `reap`.
@@ -796,6 +797,7 @@ impl Shell {
             captured: RefCell::new(None),
             capturing: None,
             environment: RefCell::new(None),
+            environment_in_place: RefCell::new(None),
             finished: Vec::new(),
             unreaped: 0,
             ahead: Vec::new(),

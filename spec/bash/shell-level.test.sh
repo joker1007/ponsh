@@ -165,3 +165,65 @@ printenv SHLVL; :
 127 6
 6
 ## END
+
+#### a change of the level, or of what is exported, reaches the next program in a substitution
+p() { echo $1 $(printenv SHLVL) $(printenv X) $(printenv SHLVL); }
+export X=x
+SHLVL=6; p set
+SHLVL=7; p changed
+export -n SHLVL; p unexported
+SHLVL=8; p changed-unexported
+SHLVL=9 p in-front
+p after
+echo in-front-of-it $(SHLVL=20 printenv SHLVL) $(printenv SHLVL)
+f() { local SHLVL=30; p local; SHLVL=31; p local-changed; unset SHLVL; p local-unset; }; f
+p after-local
+f() { local SHLVL; p local-without-value; }; f
+X=y; p other
+X=z p other-in-front
+export SHLVL; p exported
+export -n X; p other-unexported
+unset SHLVL; p unset
+SHLVL=3; p set-again
+unset SHLVL; export SHLVL=12; p scalar
+printenv SHLVL; p below
+readonly SHLVL; p readonly
+## STDOUT:
+set 5 x 5
+changed 6 x 6
+unexported 6 x 6
+changed-unexported 7 x 7
+in-front 8 x 8
+after 7 x 7
+in-front-of-it 19 7
+local 29 x 29
+local-changed 30 x 30
+local-unset 0 x 0
+after-local 7 x 7
+local-without-value 0 x 0
+other 7 y 7
+other-in-front 7 z 7
+exported 7 y 7
+other-unexported 7 7
+unset 0 0
+set-again 2 2
+scalar 11 11
+12
+below 11 11
+readonly 12 12
+## END
+
+#### an exported function reaches a program in a substitution as it is then
+SHLVL=6
+f() { echo one; }
+p() { echo $("$BASH" -c 'f; echo $SHLVL' 2> /dev/null); }
+p; export -f f; p
+f() { echo two; }; p
+export -fn f; p; SHLVL=8; p
+## STDOUT:
+7
+one 7
+two 7
+7
+9
+## END

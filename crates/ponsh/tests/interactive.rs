@@ -257,8 +257,8 @@ fn a_line_goes_on_after_the_interrupt_key_where_there_is_a_trap_for_it() {
     for (line, shown) in [
         ("{}; echo \"<$?|${PIPESTATUS[*]}>\"", "<130|130>"),
         // The status is that of the last one, whatever the others have died of.
-        ("{} | :; echo \"<$?|${PIPESTATUS[*]}>\"", "<0|130 0>"),
-        (": | {}; echo \"<$?|${PIPESTATUS[*]}>\"", "<130|0 130>"),
+        ("{unread} | :; echo \"<$?|${PIPESTATUS[*]}>\"", "<0|130 0>"),
+        (": | {fed}; echo \"<$?|${PIPESTATUS[*]}>\"", "<130|0 130>"),
         ("! {}; echo \"<$?>\"", "<0>"),
         ("{} || echo or:$?", "or:130"),
         ("if {}; then :; else echo else:$?; fi", "else:130"),
@@ -274,7 +274,17 @@ fn a_line_goes_on_after_the_interrupt_key_where_there_is_a_trap_for_it() {
         } else {
             WAITING.to_owned()
         };
-        terminal.send(&format!("{}\r", line.replace("{}", &program)));
+        // These say so only once the other end of the pipe is closed, or the key could still
+        // reach the process there.
+        let after = |wait: &str| WAITING.replacen("printf", &format!("{wait}; printf"), 1);
+        let line = line
+            .replace(
+                "{unread}",
+                &after("trap \"\" PIPE; while echo; do :; done 2> /dev/null"),
+            )
+            .replace("{fed}", &after("read x"))
+            .replace("{}", &program);
+        terminal.send(&format!("{line}\r"));
         terminal.expect("<up>");
         terminal.send(CTRL_C);
         // The line starts below what the terminal shows for the key.
