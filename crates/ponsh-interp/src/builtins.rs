@@ -3406,7 +3406,11 @@ fn become_array(var: &mut Var) {
 fn change_kind(var: &mut Var, set: Attributes) {
     if set.associative && !matches!(var.value, Some(Value::Assoc(_))) {
         var.bare |= var.value.is_none();
-        var.value = Some(Value::Assoc(std::collections::BTreeMap::new()));
+        let elements = match var.value.take() {
+            Some(Value::Scalar(text)) => std::iter::once((b"0".to_vec(), text)).collect(),
+            _ => std::collections::BTreeMap::new(),
+        };
+        var.value = Some(Value::Assoc(elements));
     } else if set.indexed && !matches!(var.value, Some(Value::Indexed(_))) {
         var.bare |= var.value.is_none();
         let elements = match var.value.take() {
@@ -3508,8 +3512,9 @@ fn declare_variable(
         shell.report(format_args!("{}: {name}: {wrong}", lossy(command)));
         return Ok(false);
     }
-    // `readonly` and `export` leave an array of the other kind as it is, and only mark it.
-    if wrong.is_none() {
+    // `readonly` and `export` leave an array of the other kind as it is, and only mark it. Without a
+    // value they do so with any variable.
+    if wrong.is_none() && (changes || operand.value.is_some()) {
         change_kind(var, set);
     }
     change_attributes(var, set, clear);

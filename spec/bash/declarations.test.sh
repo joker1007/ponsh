@@ -304,3 +304,36 @@ on
 0
 0
 ## END
+
+#### declare -A keeps the value of a variable as the element 0
+x=5; declare -A x; declare -p x; x=; typeset -A x; unset x; x=; declare -A x; declare -p x; unset x; declare x; declare -A x; declare -p x
+unset x; x=5; declare -A x+=([a]=1); declare -p x; unset x; x=5; declare -A x+=7; declare -p x; unset x; x=5; declare -A 'x[k]=1'; declare -p x
+unset x; x=5; declare -A x=([a]=1); declare -p x; unset x; export x=5; declare -A x; declare -p x; unset x; declare -i x=5; declare -A x; x+=3; declare -p x
+y=5; f() { local -A y; declare -p y; declare -gA y; }; f; declare -p y; f() { local z=5; local -A z; declare -p z; }; f
+## STDOUT:
+declare -A x=([0]="5" )
+declare -A x=([0]="" )
+declare -A x
+declare -A x=([0]="5" [a]="1" )
+declare -A x=([0]="57" )
+declare -A x=([0]="5" [k]="1" )
+declare -A x=([a]="1" )
+declare -Ax x=([0]="5" )
+declare -Ai x=([0]="8" )
+declare -A y
+declare -A y=([0]="5" )
+declare -A z=()
+## END
+
+#### export and readonly make an array only with a value
+x=5; export -A x; declare -p x; export -a x; declare -p x; export -A n; declare -p n
+x=; readonly -A x; declare -p x; y=5; readonly -a y; declare -p y; z=5; readonly -A z+=([a]=1); declare -p z; v=5; export -a v=7; declare -p v
+## STDOUT:
+declare -x x="5"
+declare -x x="5"
+declare -x n
+declare -rx x=""
+declare -r y="5"
+declare -Ar z=([0]="5" [a]="1" )
+declare -ax v=([0]="7")
+## END
