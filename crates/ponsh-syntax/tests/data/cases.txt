@@ -596,7 +596,7 @@ v[$$(d)]=e
 case a in k[$c]=x | b=c) d;; (e[1]=f) ;; esac; echo ${a:-$(b })} ${a:-`c }`} "${g:-'}'}" ${h:-'}'}
 --- tree
 (case (w "a") (arm (patterns (w "k[" (param "c") "]=x") (w "b=c")) (list (simple (w "d"))) ;;) (arm (patterns (w "e[1]=f")) (list) ;;))
-(simple (w "echo") (w (param "a" (test :- (w (command (list (simple (w "b") (w "}")))))))) (w (param "a" (test :- (w (backquote "`c }`"))))) (w (double-quoted (param "g" (test :- (w "'"))) "'}")) (w (param "h" (test :- (w (single-quoted "'}'"))))))
+(simple (w "echo") (w (param "a" (test :- (w (command (list (simple (w "b") (w "}")))))))) (w (param "a" (test :- (w (backquote "`c }`"))))) (w (double-quoted (param "g" (test :- (w "'}'"))))) (w (param "h" (test :- (w (single-quoted "'}'"))))))
 --- printed
 case a in
   k[$c]=x | b=c)

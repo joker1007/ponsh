@@ -88,4 +88,6 @@ fuzz_target!(|data: &[u8]| {
     options.extglob = true;
     check(source, options);
     check_aliases(source, options);
+    options.posix = true;
+    check(source, options);
 });

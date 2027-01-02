@@ -406,7 +406,8 @@ pub enum WordPartKind {
     SingleQuoted,
     /// `$'text'`, with backslash escapes still unprocessed.
     AnsiC,
-    /// `"parts"`.
+    /// `"parts"`. The closing quote can be missing at the end of the word of an expansion, as
+    /// in `"${x:-'"'}"`.
     DoubleQuoted(Vec<WordPart>),
     /// `$"parts"`, a double-quoted string subject to translation.
     Locale(Vec<WordPart>),

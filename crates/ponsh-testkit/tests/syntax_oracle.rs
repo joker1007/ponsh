@@ -37,6 +37,7 @@ fn canonical(script: &str) -> Result<String, String> {
     // use it turn it on first thing, so reading the whole script with it on is the same.
     let mut options = ParseOptions::default();
     options.extglob = script.contains("shopt -s extglob");
+    options.posix = script.contains("set -o posix");
     let tree = parse_with(script, options).map_err(|error| format!("does not parse: {error}"))?;
     let printed = print(&tree, script);
     let reparsed = parse_with(&printed, options)
