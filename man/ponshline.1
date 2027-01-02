@@ -153,6 +153,9 @@ stays where it is.
 \f[B]history\-incremental\-search\-backward\f[R],
 \f[B]history\-incremental\-search\-forward\f[R]: Searches the history
 for text that is typed.
+.PP
+All but the last two also go to the lines that this shell ran and did
+not keep in the history; see THE HISTORY below.
 .SS Completion and the line
 .IP \(bu 2
 \f[B]expand\-or\-complete\f[R], \f[B]complete\-word\f[R],
@@ -225,6 +228,19 @@ What the others ran is seen at the next prompt;
 \f[B]unsetopt sharehistory\f[R] turns that off.
 \f[B]HISTCONTROL\f[R], \f[B]HISTSIZE\f[R] and \f[B]HISTFILESIZE\f[R] say
 what is kept, and \f[B]hook add addhistory\f[R] has a function decide.
+.PP
+A line that is not kept, such as one that starts with a blank or one
+that is run after \f[B]set +o history\f[R], can still be recalled in the
+shell that ran it, with the keys that go through the history line by
+line, such as Up and Control\-P.
+It comes back as it was typed, so with its blank it is not kept the next
+time either.
+It is only in the memory of that shell: it is never written to a file,
+and the lists of \f[B]history\f[R] and \f[B]fc\f[R], references such as
+\f[B]!!\f[R], suggestions, Control\-R and \f[B]insert\-last\-word\f[R]
+do not have it.
+The last 1000 such lines are remembered, or the last \f[B]HISTSIZE\f[R]
+if that is less, and \f[B]history \-c\f[R] forgets them.
 .PP
 A line with a reference to the history, such as \f[B]!!\f[R], is shown
 expanded first, and runs with the next Return, unless

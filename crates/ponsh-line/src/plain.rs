@@ -12,7 +12,7 @@ use ponsh_sys::{Fd, TerminalModes};
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::layout::Prompts;
-use crate::{Asked, Context, Outcome};
+use crate::{Asked, Context, Outcome, Recalled};
 
 /// How long the rest of the sequence of a key without a letter is waited for.
 const SEQUENCE_WAIT: Duration = Duration::from_millis(50);
@@ -51,7 +51,7 @@ pub struct Plain {
     text: String,
     /// The byte offset of the cursor in the text.
     cursor: usize,
-    /// Which command of the history is shown; the number of commands for the new line.
+    /// Which of the lines to step back through is shown; their number for the new line.
     index: usize,
     /// The new line, while a command of the history is shown.
     stash: String,
@@ -183,7 +183,7 @@ impl Plain {
         if self.text.contains('\n') {
             return Ok(());
         }
-        let newest = context.history_len();
+        let newest = context.recall_len();
         let mut index = self.index;
         loop {
             index = match direction {
@@ -191,16 +191,16 @@ impl Plain {
                 Recall::Newer if index < newest => index + 1,
                 _ => return Ok(()),
             };
-            let several = |command: &str| command.contains('\n');
-            if !context.history(index).is_some_and(several) {
+            let several = |line: Recalled| line.text().contains('\n');
+            if !context.recall(index).is_some_and(several) {
                 break;
             }
         }
         if self.index == newest {
             self.stash.clone_from(&self.text);
         }
-        let shown = match context.history(index) {
-            Some(command) => command.to_owned(),
+        let shown = match context.recall(index) {
+            Some(line) => line.text().to_owned(),
             None => std::mem::take(&mut self.stash),
         };
         self.index = index;
@@ -233,7 +233,7 @@ impl Plain {
         self.prompt.clone_from(&prompts.left);
         self.text.clear();
         self.cursor = 0;
-        self.index = context.history_len();
+        self.index = context.recall_len();
         self.stash.clear();
         self.partial.clear();
         self.write(&self.prompt)?;
