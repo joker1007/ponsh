@@ -181,7 +181,7 @@ is `PS1`, and `PS2` for further lines. Variables and commands in them are expand
 - `\s`: The name of the shell.
 - `\v`, `\V`: The version of bash that the shell says it is.
 - `\n`, `\r`, `\a`, `\e`: A line break, a carriage return, a bell and Escape.
-- `\NNN`: The character with this octal number.
+- `\NNN`: The character with this octal number, which has three digits.
 - `\[`, `\]`: Go around what does not move the cursor, such as colors.
 
 The user, the host, the directory and the name of the shell are text, also in the commands

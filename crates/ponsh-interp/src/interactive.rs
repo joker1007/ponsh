@@ -65,13 +65,13 @@ const DEFAULT_PROMPT: &str = "\\s\\$ ";
 const DEFAULT_CONTINUATION: &str = "> ";
 
 /// The byte that an octal escape stands for, and how many digits it has. `text` is what is behind
-/// the backslash.
+/// the backslash. An escape has three digits, or fewer at the end of the prompt, as in bash.
 fn octal_byte(text: &[u8]) -> Option<(u8, usize)> {
     let digits = text.iter().take(3);
     let digits = digits
         .take_while(|byte| matches!(byte, b'0'..=b'7'))
         .count();
-    if digits == 0 {
+    if digits == 0 || digits < 3 && digits < text.len() {
         return None;
     }
     // As in bash, what does not fit a byte loses its high bit.

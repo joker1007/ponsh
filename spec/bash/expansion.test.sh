@@ -109,6 +109,29 @@ a\ ->  a \
  a 001 b c
 ## END
 
+#### an octal escape of a prompt has three digits, or ends it
+LC_ALL=C.UTF-8
+for p in '\1-\12-\101' '\18' '\08x' '\19' '\400x' '\777' '\401' '\0123' '\1\101' '\12\' '\1' '\00' '\3\251' '\303\251'; do
+  printf '%s -> ' "$p"; printf '%s' "${p@P}" | od -An -tx1
+done
+p='$(echo ab | sed -e "s/\(.\)\(.\)/[\2\1]/")'; echo "${p@P}"
+## STDOUT:
+\1-\12-\101 ->  5c 31 2d 5c 31 32 2d 41
+\18 ->  5c 31 38
+\08x ->  5c 30 38 78
+\19 ->  5c 31 39
+\400x ->  78
+\777 ->  ff
+\401 ->  01
+\0123 ->  0a 33
+\1\101 ->  5c 31 41
+\12\ ->  5c 31 32 5c
+\1 ->  01
+\00 -> \3\251 ->  5c 33 a9
+\303\251 ->  c3 a9
+[ba]
+## END
+
 #### the name of a variable goes on into what braces make of the word
 x1=a; x2=b; x=q
 echo $x{1,2} $x{1..2} $x{1,2}$x
