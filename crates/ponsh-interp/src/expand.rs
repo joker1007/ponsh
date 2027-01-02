@@ -1732,6 +1732,9 @@ impl Shell {
             let target = self.referred(name);
             return target.map_or_else(Bytes::new, |target| self.attribute_flags(&target));
         }
+        if let Some(var) = self.always_computed(name) {
+            return var.letters();
+        }
         let Some(var) = self.vars.get(name) else {
             let array = self.computed(name).is_some_and(Computed::is_array);
             return if array { b"a".to_vec() } else { Bytes::new() };

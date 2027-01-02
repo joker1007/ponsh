@@ -201,3 +201,106 @@ export -f g
 readonly -f f
 readonly -f h
 ## END
+
+#### declare -p of variables the shell computes
+for name in RANDOM SRANDOM SECONDS LINENO EPOCHSECONDS EPOCHREALTIME BASHPID BASH_COMMAND BASH_SUBSHELL SHELLOPTS BASHOPTS HISTCMD _; do
+  text=$(declare -p $name); echo "$? ${text%%=*}"
+done
+: | false; declare -p PIPESTATUS; declare -p FUNCNAME
+g() { declare -p FUNCNAME; }; f() { g; }; f; declare -p BASH_SUBSHELL; (declare -p BASH_SUBSHELL); declare -p BASH_COMMAND; : last; declare -p _
+echo "${RANDOM@a} ${SHELLOPTS@a} ${LINENO@a}."
+## STDOUT:
+0 declare -i RANDOM
+0 declare -i SRANDOM
+0 declare -i SECONDS
+0 declare -- LINENO
+0 declare -- EPOCHSECONDS
+0 declare -- EPOCHREALTIME
+0 declare -i BASHPID
+0 declare -- BASH_COMMAND
+0 declare -- BASH_SUBSHELL
+0 declare -r SHELLOPTS
+0 declare -r BASHOPTS
+0 declare -i HISTCMD
+0 declare -- _
+declare -a PIPESTATUS=([0]="0" [1]="1")
+declare -a FUNCNAME
+declare -a FUNCNAME=([0]="g" [1]="f")
+declare -- BASH_SUBSHELL="0"
+declare -- BASH_SUBSHELL="1"
+declare -- BASH_COMMAND="declare -p BASH_COMMAND"
+declare -- _="last"
+i r .
+## END
+
+#### declare -p of them with the attributes of a script
+show() { local text; text=$(declare -p "$1" 2>/dev/null); echo "$? ${text%%=*}"; }
+export RANDOM; show RANDOM; readonly SECONDS; show SECONDS; EPOCHSECONDS=5; show EPOCHSECONDS
+f() { local LINENO=7 SRANDOM; declare -p LINENO SRANDOM; }; f; show LINENO
+unset LINENO; show LINENO; LINENO=3; declare -p LINENO
+f() { local -p BASHPID; }; f 2>/dev/null; echo $?; declare -p 'BASHPID[0]' 2>/dev/null; echo $?
+## STDOUT:
+0 declare -ix RANDOM
+0 declare -ir SECONDS
+0 declare -- EPOCHSECONDS
+declare -- LINENO="7"
+declare -- SRANDOM
+0 declare -- LINENO
+1 
+declare -- LINENO="3"
+1
+1
+## END
+
+#### an array that is only declared has no list
+declare -a v; declare -p v; unset 'v[0]'; declare -p v; echo "${v[@]}" $((v[2])); declare -p v; (declare -p v); echo "${v[@]@A}"
+v=(); declare -p v; echo "${v[@]@A}"; unset v; declare -a v=(); declare -p v; unset v; v=(1); unset 'v[0]'; declare -p v; declare -a v; declare -p v
+declare -ai n; declare -ax x; declare -al l; declare -ar r; declare -p n x l r; declare s; declare -a s; declare -p s
+f() { local -a a b=(); local -A h i=(); declare -p a b h i; g; a[1]=x; unset 'a[1]'; declare -p a; }; g() { declare -p a; }; f
+o=text; f() { local -a o; declare -p o; declare -ga made; }; f; declare -p made
+declare -a again; eval "$(declare -p again)"; declare -p again; again+=(a); declare -p again; declare -n ref=late; declare -a late; declare -p late
+## STDOUT:
+declare -a v
+declare -a v
+0
+declare -a v
+declare -a v
+declare -a v
+declare -a v=()
+declare -a v=()
+declare -a v=()
+declare -a v=()
+declare -a v=()
+declare -ai n
+declare -ax x
+declare -al l
+declare -ar r
+declare -a s
+declare -a a
+declare -a b=()
+declare -A h
+declare -A i=()
+declare -a a
+declare -a a=()
+declare -a o
+declare -a made
+declare -a again
+declare -a again=([0]="a")
+declare -a late
+## END
+
+#### an array that is only declared is not set
+declare -a v; echo "${v+set}|${v[@]+set}|${v-unset}|${#v[@]}|${!v[@]}"; [[ -v v ]]; echo $?; [[ -v v[@] ]]; echo $?; [[ -v v[0] ]]; echo $?
+for x in "${v[@]}"; do echo never; done; (set -u; echo "${v[@]}"; echo on; echo "$v"; echo never) 2>/dev/null; [[ $? != 0 ]]; echo $?
+(set -u; echo "${#v[@]}"; echo never) 2>/dev/null; [[ $? != 0 ]]; echo $?; v=(); (set -u; echo "${#v[@]}")
+## STDOUT:
+||unset|0|
+1
+1
+1
+
+on
+0
+0
+0
+## END

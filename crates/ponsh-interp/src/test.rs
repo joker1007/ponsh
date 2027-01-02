@@ -1,5 +1,6 @@
 //! Conditions: the tests of `[[ ]]` and of the `test` builtin.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fs::{self, Metadata};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -183,9 +184,28 @@ impl Shell {
             }
             return Ok(self.element(&name, &key).is_ok_and(|value| value.is_some()));
         }
-        Ok(self
-            .element(&name, subscript)
-            .is_ok_and(|value| value.is_some()))
+        let index = if key == Key::Raw {
+            if !is_subscript(subscript) {
+                return Ok(false);
+            }
+            match self.expand_index(subscript) {
+                Ok(index) => index,
+                Err(error) => return self.fail_for(&error),
+            }
+        } else if subscript.is_empty() {
+            return Ok(false);
+        } else {
+            Cow::Borrowed(subscript)
+        };
+        match self.element(&name, &index) {
+            Ok(value) => Ok(value.is_some()),
+            // There is no such element, which is no reason to end the line.
+            Err(error) if error.is_refused() => {
+                self.report(format_args!("{error}"));
+                Ok(false)
+            }
+            Err(error) => self.fail_for(&error),
+        }
     }
 
     /// The result of a unary test, or `None` if `operator` is not one. `key` is about the
