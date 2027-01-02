@@ -235,6 +235,8 @@ shell that ran it, with the keys that go through the history line by
 line, such as Up and Control\-P.
 It comes back as it was typed, so with its blank it is not kept the next
 time either.
+One that was left out by \f[B]set +o history\f[R] has no blank, and is
+kept if it is run again after \f[B]set \-o history\f[R].
 It is only in the memory of that shell: it is never written to a file,
 and the lists of \f[B]history\f[R] and \f[B]fc\f[R], references such as
 \f[B]!!\f[R], suggestions, Control\-R and \f[B]insert\-last\-word\f[R]

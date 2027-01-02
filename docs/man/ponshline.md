@@ -161,12 +161,13 @@ prompt; `unsetopt sharehistory` turns that off. `HISTCONTROL`, `HISTSIZE` and
 
 A line that is not kept, such as one that starts with a blank or one that is run after
 `set +o history`, can still be recalled in the shell that ran it, with the keys that go
-through the history line by line, such as Up and Control-P. It comes back as it was typed,
-so with its blank it is not kept the next time either. It is only in the memory of that
-shell: it is never written to a file, and the lists of `history` and `fc`, references
-such as `!!`, suggestions, Control-R and `insert-last-word` do not have it. The last 1000
-such lines are remembered, or the last `HISTSIZE` if that is less, and `history -c` forgets
-them.
+through the history line by line, such as Up and Control-P. It comes back as it was
+typed, so with its blank it is not kept the next time either. One that was left out by
+`set +o history` has no blank, and is kept if it is run again after `set -o history`. It
+is only in the memory of that shell: it is never written to a file, and the lists of
+`history` and `fc`, references such as `!!`, suggestions, Control-R and
+`insert-last-word` do not have it. The last 1000 such lines are remembered, or the last
+`HISTSIZE` if that is less, and `history -c` forgets them.
 
 A line with a reference to the history, such as `!!`, is shown expanded first, and runs
 with the next Return, unless `unsetopt histverify` is given.
