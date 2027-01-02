@@ -921,7 +921,7 @@ fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         let charset = shell.vars.charset();
         let mut lines: Vec<Bytes> = Vec::new();
         for (name, var) in shell.vars.iter() {
-            if let Some(Value::Scalar(text)) = &var.value {
+            if let Some(Value::Scalar(text)) = &shell.listed(name, var).value {
                 let mut line = name.as_bytes().to_vec();
                 line.push(b'=');
                 line.extend_from_slice(&shell_quoted(text, charset));
@@ -2775,9 +2775,12 @@ pub(crate) fn declare(
                 .iter()
                 .filter(|(name, var)| wanted(var) && (!only_local || shell.vars.is_local(name)));
             let plain = posix_listing(shell, command);
-            lines.extend(shown.map(|(name, var)| match plain {
-                Some(command) => posix_declaration(command, name, var, charset),
-                None => declaration(name, var, charset),
+            lines.extend(shown.map(|(name, var)| {
+                let var = shell.listed(name, var);
+                match plain {
+                    Some(command) => posix_declaration(command, name, &var, charset),
+                    None => declaration(name, &var, charset),
+                }
             }));
             lines.sort_unstable();
         } else {
@@ -3000,7 +3003,8 @@ fn declare_operand(
     }
     if local {
         declare_local(shell, hidden, name, set);
-    } else if keeps && take_hidden(hidden, name).is_some() {
+    } else if keeps && let Some((_, outer)) = take_hidden(hidden, name) {
+        shell.resume_live(name, outer.as_ref());
         if operand.value.is_none() && operand.subscript.is_none() {
             // It is assigned again below: the attributes may ask for another form.
             let value = shell.vars.get(name).and_then(Var::scalar);
@@ -3035,7 +3039,32 @@ fn declare_operand(
             shell.vars.swap_global(name);
         }
     }
+    // As in bash, this reads the variable, but `export` and `readonly` assign the value first.
+    let assigns_first = operand.value.is_some() && matches!(command, b"export" | b"readonly");
+    let is_exported = shell.vars.get(name).is_some_and(|var| var.exported);
+    if set.indexed
+        || set.associative
+        || clear.integer
+        || operand.subscript.is_some()
+        || matches!(operand.value, Some(Rhs::Array(_)))
+        || (set.exported && !is_exported && !assigns_first)
+    {
+        shell.store_live(name);
+    } else if !assigns_first {
+        shell.read_live(name);
+    }
+    let gives_value = operand.value.is_some();
     let declared = declare_variable(shell, command, &mut operand, set, clear);
+    if assigns_first {
+        shell.read_live(name);
+    } else if gives_value
+        && shell.options.allexport
+        && declared == Ok(true)
+        && shell.vars.is_live(name)
+    {
+        // As in bash, this is for `declare`, and not for a plain assignment.
+        shell.vars.set_exported(name, true);
+    }
     if swapped {
         shell.vars.swap_global(name);
     }
@@ -3331,6 +3360,7 @@ fn check_reference(
 /// Makes `name` local to the function that runs. `hidden` is what the assignments in front of the
 /// builtin have hidden.
 fn declare_local(shell: &mut Shell, hidden: &mut Hidden, name: &str, set: Attributes) {
+    shell.read_live(name);
     if let Some((name, outer)) = take_hidden(hidden, name) {
         shell.vars.adopt_local(name, outer);
     } else {
@@ -3393,7 +3423,11 @@ fn become_array(var: &mut Var) {
 fn change_kind(var: &mut Var, set: Attributes) {
     if set.associative && !matches!(var.value, Some(Value::Assoc(_))) {
         var.bare |= var.value.is_none();
-        var.value = Some(Value::Assoc(std::collections::BTreeMap::new()));
+        let elements = match var.value.take() {
+            Some(Value::Scalar(text)) => std::iter::once((b"0".to_vec(), text)).collect(),
+            _ => std::collections::BTreeMap::new(),
+        };
+        var.value = Some(Value::Assoc(elements));
     } else if set.indexed && !matches!(var.value, Some(Value::Indexed(_))) {
         var.bare |= var.value.is_none();
         let elements = match var.value.take() {
@@ -3495,8 +3529,9 @@ fn declare_variable(
         shell.report(format_args!("{}: {name}: {wrong}", lossy(command)));
         return Ok(false);
     }
-    // `readonly` and `export` leave an array of the other kind as it is, and only mark it.
-    if wrong.is_none() {
+    // `readonly` and `export` leave an array of the other kind as it is, and only mark it. Without a
+    // value they do so with any variable.
+    if wrong.is_none() && (changes || operand.value.is_some()) {
         change_kind(var, set);
     }
     change_attributes(var, set, clear);

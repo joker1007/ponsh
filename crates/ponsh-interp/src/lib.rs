@@ -15,6 +15,7 @@ mod fields;
 mod interactive;
 mod jobs;
 mod line;
+mod live;
 mod redirect;
 mod regex;
 mod script_input;

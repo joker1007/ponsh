@@ -203,9 +203,11 @@ impl Shell {
         let pipestatus = self.pipestatus.clone();
         let last_argument = self.last_argument.clone();
         let was_subshell = std::mem::replace(&mut self.subshell, true);
+        let reads = self.live.reads();
         self.subshell_depth += 1;
         let result = self.call_function(&function, args);
         self.subshell_depth -= 1;
+        self.live.restore(reads);
         self.subshell = was_subshell;
         self.pipestatus = pipestatus;
         self.last_argument = last_argument;

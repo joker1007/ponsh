@@ -1119,7 +1119,7 @@ unset 'h[$none]' 2> /dev/null; echo $?; show
 unset "h[']"; echo $?; show
 declare -A e; unset 'e[$(echo ran >&2; echo a)]' 2>&1; echo $?
 unset 'nothing[$(echo ran >&2; echo a)]' 2>&1; echo $?
-readonly h; unset 'h[$(echo ran >&2; echo a)]' 2>&1 | grep -c ran; show
+readonly h; unset 'h[$(echo ran >&2; echo a)]' 2>&1 | grep -cx ran; show
 ## STDOUT:
 <*> <@> <a>
 0
