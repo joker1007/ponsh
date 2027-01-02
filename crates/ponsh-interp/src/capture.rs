@@ -17,7 +17,7 @@ use ponsh_syntax::ast::{
 use ponsh_sys::{Fd, Strings};
 
 use crate::builtins;
-use crate::exec::read_stored_until_error;
+use crate::exec::{ProgramLevel, read_stored_until_error};
 use crate::expand::bare_name;
 use crate::jobs::Launch;
 use crate::redirect::FIRST_PRIVATE_FD;
@@ -372,7 +372,14 @@ impl Shell {
     /// The program that `command` runs, if it is a simple command that runs one, and
     /// finding that out here leaves the shell as it was: the words and the redirections
     /// expand to what they would in a subshell, and change nothing.
-    fn program_of(&mut self, chunk: &Chunk, command: &Command) -> Exec<Option<Program>> {
+    ///
+    /// Its environment is that of a program at `level`.
+    fn program_of(
+        &mut self,
+        chunk: &Chunk,
+        command: &Command,
+        level: ProgramLevel,
+    ) -> Exec<Option<Program>> {
         let CommandKind::Simple(simple) = &command.kind else {
             return Ok(None);
         };
@@ -428,7 +435,7 @@ impl Shell {
         Ok(path.map(|path| Program {
             path,
             args,
-            environment: self.environment(),
+            environment: self.environment_at(level),
         }))
     }
 
@@ -443,7 +450,7 @@ impl Shell {
         launch: &mut Launch,
         streams: &[(Fd, Fd)],
     ) -> Exec<Started> {
-        match self.program_of(chunk, command)? {
+        match self.program_of(chunk, command, ProgramLevel::Below)? {
             Some(program) => self.spawn_program(chunk, command, &program, launch, streams),
             None => Ok(Started::Nothing),
         }
@@ -501,7 +508,8 @@ impl Shell {
             return Ok(None);
         }
         // Most of what comes here is no program, and has no use for a pipe.
-        let Some(program) = self.program_of(chunk, &pipeline.first)? else {
+        let level = self.level_at_plain_end(&pipeline.first);
+        let Some(program) = self.program_of(chunk, &pipeline.first, level)? else {
             return Ok(None);
         };
         let Ok((read, write)) = ponsh_sys::pipe() else {
