@@ -667,3 +667,4 @@ ponsh は `bench/results/main-2027-01-01` (`make bench`)、ほかのシェルは
 - carapace にないコマンドは、ブリッジ (`CARAPACE_BRIDGES`) と bash の補完で済ませる。argc-completions を使う可能性を残す。
 - プロンプトは非同期で差し替える。一瞬だけ前回の内容が見えることは許容する。
 - 依存を増やすもの (tokio、starship の組み込みなど) は、得られる差を計測してから決める。
+- リリースは `0.1.0` のような注釈付きのタグだけで、バイナリは配らない。版はワークスペースの `Cargo.toml` の 1 か所に書く。タグと違うコミットのビルドは、`crates/ponsh/build.rs` が `git describe` から `0.1.0+12.gd9f6d08` の形の版を作り、`ponsh --version` がそれを出す。`PONSH_VERSION` はスクリプトが比べるものなので、`0.1.0` のままにする。

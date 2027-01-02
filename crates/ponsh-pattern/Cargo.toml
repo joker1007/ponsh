@@ -1,6 +1,6 @@
 [package]
 name = "ponsh-pattern"
-version = "0.0.0"
+version.workspace = true
 description = "Shell pattern matching and pathname expansion for the ponsh shell"
 edition.workspace = true
 license.workspace = true

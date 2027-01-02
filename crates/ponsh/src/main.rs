@@ -510,7 +510,7 @@ fn tell(notice: Notice) -> ExitCode {
             } else {
                 MIT_NOTICE
             };
-            writeln!(out, "ponsh {}\n{license}", env!("CARGO_PKG_VERSION"))
+            writeln!(out, "ponsh {}\n{license}", env!("PONSH_BUILD_VERSION"))
         }
     };
     match written {

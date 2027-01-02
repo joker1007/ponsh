@@ -1,6 +1,6 @@
 [package]
 name = "ponsh-line"
-version = "0.0.0"
+version.workspace = true
 description = "The line editor of ponsh"
 edition.workspace = true
 license.workspace = true

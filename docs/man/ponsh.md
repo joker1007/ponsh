@@ -76,7 +76,10 @@ The options are:
   thing here than in zsh: syntax only zsh has, and variables without quotes, whose
   values are split into words here. There is a line for each finding.
 - `--help`: Writes how the shell is started and a list of the options.
-- `--version`: Writes the version and the license of this build.
+- `--version`: Writes the version and the license of this build. A build of another commit
+  than the one of the release has the number of commits since and the commit after the
+  version, as in `0.1.0+12.gd9f6d08`, and `.dirty` if its sources were changed. The number
+  is left out, as in `0.1.0+gd9f6d08`, if the release is not in the history of the commit.
 
 Letters can be written together, as in `-lc` and `-eo pipefail`. The options come before
 *script* and before *command*; `--` or `-` ends them. `--lint` has to be the first
@@ -159,8 +162,8 @@ change what the interactive shell does. They need not be exported.
 - `PONSH_PROMPT_WAIT`: How many milliseconds a prompt waits for that program before the
   last one is shown in its place. The default is 50. The first prompt waits for up to
   two seconds.
-- `PONSH_VERSION`: The version of ponsh. It is set by the shell, and tells it apart from
-  bash.
+- `PONSH_VERSION`: The version of ponsh, without what `--version` adds about the commit. It
+  is set by the shell, and tells it apart from bash.
 - `PROMPT_COMMAND`: A command that runs before each prompt, or an array of them.
 - `PS1`, `PS2`: The prompt, and the one for the further lines of a command. See
   [ponshline(1)](ponshline.md).

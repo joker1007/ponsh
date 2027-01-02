@@ -1,6 +1,6 @@
 [package]
 name = "ponsh-bashfmt"
-version = "0.0.0"
+version.workspace = true
 description = "Writes shell commands laid out as bash shows them, for the ponsh shell"
 license = "GPL-3.0-or-later"
 edition.workspace = true
