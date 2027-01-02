@@ -4,9 +4,10 @@
 //! or copied until a script names one. A variable of the same name in the table, such as one
 //! that a function made local, comes before them.
 //!
-//! Others, such as `RANDOM` and `LINENO`, are always computed, also if the table has a variable
+//! Others, such as `BASHPID` and `LINENO`, are always computed, also if the table has a variable
 //! of that name: [`Shell::lookup`] and [`Shell::dynamic_array`] know them. What is here about
-//! those is how `declare -p` shows them.
+//! those is how `declare -p` shows them. `SECONDS` and `RANDOM`, which a script can assign, are in
+//! [`crate::live`].
 
 use std::collections::BTreeMap;
 
@@ -114,7 +115,13 @@ impl Shell {
     /// variable of a function, or one that was given a value after `unset`, is none.
     pub(crate) fn always_computed(&self, name: &str) -> Option<Var> {
         let nature = Nature::of(name)?;
-        if self.vars.hides_global(name) || self.unset_names.iter().any(|unset| unset == name) {
+        let is_computed = match name {
+            "RANDOM" | "SECONDS" => self.vars.is_live(name),
+            _ => {
+                !self.vars.hides_global(name) && !self.unset_names.iter().any(|unset| unset == name)
+            }
+        };
+        if !is_computed {
             return None;
         }
         // The table has the attributes that a script gave it.
@@ -214,7 +221,9 @@ impl Shell {
     /// yet asked for afterwards.
     pub(crate) fn as_subshell<T>(&mut self, expand: impl FnOnce(&mut Self) -> T) -> T {
         let asked = self.first_arguments.get().is_some();
+        let reads = self.live.reads();
         let result = expand(self);
+        self.live.restore(reads);
         if !asked {
             self.first_arguments.take();
         }

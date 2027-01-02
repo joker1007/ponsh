@@ -20,6 +20,7 @@ use crate::child_trap::ChildEnds;
 use crate::computed::Computed;
 use crate::expand::{CaseScope, change_case};
 use crate::jobs::{Jobs, Process};
+use crate::live::Live;
 use crate::targets::{Assigned, Referent, Route};
 use crate::util::{Bytes, FastMap, int_bytes, is_name, lossy, parse_int};
 use crate::vars::{Temporary, Value, Var, Vars};
@@ -691,7 +692,8 @@ pub struct Shell {
     ifs: Rc<Ifs>,
     ifs_stamp: u64,
     started: Instant,
-    random: Cell<u32>,
+    /// What `SECONDS` and `RANDOM` are worked out from.
+    pub(crate) live: Live,
     /// The traps for `DEBUG`, `ERR` and `RETURN` that run, innermost last. None of them runs
     /// within itself.
     pub(crate) running_traps: Vec<&'static str>,
@@ -822,7 +824,7 @@ impl Shell {
             ifs: Rc::new(Ifs::default()),
             ifs_stamp: u64::MAX,
             started: Instant::now(),
-            random: Cell::new(pid.unsigned_abs() ^ 0x9e37_79b9),
+            live: Live::new(pid.unsigned_abs()),
             running_traps: Vec::new(),
         };
         shell.init_vars();
@@ -856,6 +858,7 @@ impl Shell {
         let set = |shell: &mut Shell, name: &str, value: Bytes| {
             shell.vars.entry(name).value = Some(Value::Scalar(value));
         };
+        self.init_live();
         set(self, "IFS", b" \t\n".to_vec());
         set(self, "OPTIND", b"1".to_vec());
         let arch = std::env::consts::ARCH;
@@ -1037,22 +1040,11 @@ impl Shell {
         }
     }
 
-    fn next_random(&self) -> u32 {
-        // xorshift32; bash documents only that the values are between 0 and 32767.
-        let mut state = self.random.get();
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        self.random.set(state);
-        state & 0x7fff
-    }
-
     /// The value of the variable `name` as a string, if it is set. A reference to an element
     /// has none here: see [`Shell::scalar_value`].
     pub(crate) fn lookup(&self, name: &str) -> Option<Cow<'_, [u8]>> {
         let dynamic = match name {
-            "RANDOM" => i64::from(self.next_random()),
-            "SECONDS" => i64::try_from(self.started.elapsed().as_secs()).unwrap_or(i64::MAX),
+            "RANDOM" | "SECONDS" if self.vars.is_live(name) => self.live_number(name),
             "BASHPID" => i64::from(ponsh_sys::pid()),
             "LINENO" => self.line_number(),
             "EPOCHSECONDS" => std::time::SystemTime::now()
@@ -1236,6 +1228,9 @@ impl Shell {
     /// The elements of an array the shell computes when it is read.
     pub(crate) fn dynamic_array(&self, name: &str) -> Option<Vec<Bytes>> {
         match name {
+            "RANDOM" | "SECONDS" if self.vars.is_live(name) => {
+                Some(vec![int_bytes(self.live_number(name))])
+            }
             // Outside functions there are no names, also in a file that is being read.
             "FUNCNAME" if self.call_stack.is_empty() => Some(Vec::new()),
             "FUNCNAME" => Some(self.frames(|frame| frame.name.to_vec())),
@@ -1496,6 +1491,9 @@ impl Shell {
                     self.key_in(name, subscript, Some(0))?;
                 }
                 return Err(ArithError::refused(format!("{name}: readonly variable")));
+            }
+            Some(var) if var.is_live() => {
+                return self.assign_live(name, subscript, value, append, route);
             }
             Some(_) => {}
             None => {
@@ -1841,6 +1839,7 @@ impl arith::Env for Shell {
     }
 
     fn set(&mut self, name: &str, subscript: Option<&[u8]>, value: i64) -> Result<(), ArithError> {
+        self.read_live(name);
         match self.try_assign(name, subscript, int_bytes(value), false) {
             // As in bash, the expression has its value all the same.
             Err(error) if error.is_name() => {

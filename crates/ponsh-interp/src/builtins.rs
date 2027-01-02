@@ -921,7 +921,7 @@ fn set(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         let charset = shell.vars.charset();
         let mut lines: Vec<Bytes> = Vec::new();
         for (name, var) in shell.vars.iter() {
-            if let Some(Value::Scalar(text)) = &var.value {
+            if let Some(Value::Scalar(text)) = &shell.listed(name, var).value {
                 let mut line = name.as_bytes().to_vec();
                 line.push(b'=');
                 line.extend_from_slice(&shell_quoted(text, charset));
@@ -2775,9 +2775,12 @@ pub(crate) fn declare(
                 .iter()
                 .filter(|(name, var)| wanted(var) && (!only_local || shell.vars.is_local(name)));
             let plain = posix_listing(shell, command);
-            lines.extend(shown.map(|(name, var)| match plain {
-                Some(command) => posix_declaration(command, name, var, charset),
-                None => declaration(name, var, charset),
+            lines.extend(shown.map(|(name, var)| {
+                let var = shell.listed(name, var);
+                match plain {
+                    Some(command) => posix_declaration(command, name, &var, charset),
+                    None => declaration(name, &var, charset),
+                }
             }));
             lines.sort_unstable();
         } else {
@@ -3000,7 +3003,8 @@ fn declare_operand(
     }
     if local {
         declare_local(shell, hidden, name, set);
-    } else if keeps && take_hidden(hidden, name).is_some() {
+    } else if keeps && let Some((_, outer)) = take_hidden(hidden, name) {
+        shell.resume_live(name, outer.as_ref());
         if operand.value.is_none() && operand.subscript.is_none() {
             // It is assigned again below: the attributes may ask for another form.
             let value = shell.vars.get(name).and_then(Var::scalar);
@@ -3035,7 +3039,15 @@ fn declare_operand(
             shell.vars.swap_global(name);
         }
     }
+    // As in bash, this reads the variable, but `export` and `readonly` assign the value first.
+    let assigns_first = operand.value.is_some() && matches!(command, b"export" | b"readonly");
+    if !assigns_first {
+        shell.read_live(name);
+    }
     let declared = declare_variable(shell, command, &mut operand, set, clear);
+    if assigns_first {
+        shell.read_live(name);
+    }
     if swapped {
         shell.vars.swap_global(name);
     }
@@ -3331,6 +3343,7 @@ fn check_reference(
 /// Makes `name` local to the function that runs. `hidden` is what the assignments in front of the
 /// builtin have hidden.
 fn declare_local(shell: &mut Shell, hidden: &mut Hidden, name: &str, set: Attributes) {
+    shell.read_live(name);
     if let Some((name, outer)) = take_hidden(hidden, name) {
         shell.vars.adopt_local(name, outer);
     } else {

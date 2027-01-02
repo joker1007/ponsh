@@ -60,6 +60,9 @@ pub(crate) struct Var {
     /// variable of the same name outside of the function from programs, and `declare -p` shows
     /// it.
     pub(crate) bare: bool,
+    /// Whether the shell works out the value, unless the variable has become an array or a
+    /// reference: see `live`.
+    pub(crate) live: bool,
     /// Whether it has the value of an assignment in front of the command that runs.
     pub(crate) temporary: Temporary,
     /// Whether an assignment in front of a command that runs other commands made it.
@@ -114,6 +117,14 @@ impl Var {
             .filter(|(set, _)| *set)
             .map(|&(_, letter)| letter)
             .collect()
+    }
+
+    /// Whether the shell works out the value: see `live`.
+    #[inline]
+    pub(crate) fn is_live(&self) -> bool {
+        self.live
+            && !self.nameref
+            && !matches!(self.value, Some(Value::Indexed(_) | Value::Assoc(_)))
     }
 
     /// The value, if the variable is exported and has one.
@@ -532,6 +543,13 @@ impl Vars {
     #[inline]
     pub(crate) fn is_reference(&self, name: &str) -> bool {
         self.table.get(name).is_some_and(|var| var.nameref)
+    }
+
+    /// Whether `name` is a variable whose value the shell works out: see `live`.
+    #[inline]
+    pub(crate) fn is_live(&self, name: &str) -> bool {
+        // Most names need no look into the table.
+        matches!(name, "RANDOM" | "SECONDS") && self.table.get(name).is_some_and(Var::is_live)
     }
 
     /// Returns whether `name` is a global variable that cannot be assigned. As in bash, no

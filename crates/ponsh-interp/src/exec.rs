@@ -1906,12 +1906,14 @@ impl Shell {
             let leads_nowhere = self.vars.uncover_reference(&name) || leads_nowhere;
             // With two assignments to it, what is hidden is what was there before both.
             let again = hidden.iter().any(|(hidden, _)| *hidden == name);
+            self.read_live(&name);
             let outer = self.vars.get(&name).filter(|_| !again).cloned();
             if leads_nowhere {
                 // The command gets a variable of the name of the reference: an element cannot be
                 // there for a command only.
                 self.vars.remove(&name);
             }
+            self.suspend_live(&name, assign.append);
             if let Some(computed) = self.computed(&name).filter(|found| found.is_array()) {
                 if !computed.can_be_local() {
                     continue;
@@ -2057,6 +2059,9 @@ impl Shell {
             && self.is_posix();
         if stay {
             self.vars.mark_as_lasting(&hidden);
+            for (name, outer) in &hidden {
+                self.resume_live(name, outer.as_ref());
+            }
         } else {
             self.pop_temporary(hidden);
         }
@@ -3254,6 +3259,7 @@ impl Shell {
         if let Some(computed) = self.computed(&name).filter(|found| found.is_array()) {
             return self.assign_computed_elements(computed, items);
         }
+        self.read_live(&name);
         let associative = matches!(
             self.vars.get(&name).and_then(|var| var.value.as_ref()),
             Some(Value::Assoc(_))
