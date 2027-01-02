@@ -717,6 +717,18 @@ impl Shell {
         // What `fc` ran took the place of the line that was written as started.
         self.history()?.end().and(written)
     }
+
+    /// Remembers the command line `line`, which has just ended and does not go into the
+    /// history, for the keys that step through earlier lines. It may be a secret, and is
+    /// written nowhere.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading the history file, if it was not read before.
+    pub fn remember_unsaved(&mut self, line: &str) -> io::Result<()> {
+        self.history()?.remember_unsaved(line);
+        Ok(())
+    }
 }
 
 /// `time` as the history keeps it.

@@ -133,12 +133,13 @@ change what the interactive shell does. They need not be exported.
 - `HISTCONTROL`: What is left out of the history, as words separated by colons:
   `ignorespace` for lines that start with a blank, `ignoredups` for a command that is
   the same as the one before, `ignoreboth` for both, and `erasedups` for all earlier
-  runs of a command. Not set, it is `ignorespace:erasedups`.
+  runs of a command. Not set, it is `ignorespace:erasedups`. A line that is left out can
+  be recalled in the same shell all the same: see [ponshline(1)](ponshline.md).
 - `HISTFILESIZE`: How many commands the history file is left with when it is tidied. Not
   set, it is as `HISTSIZE`, and where that is not set either, nothing is cut from the
   file.
 - `HISTSIZE`: How many commands are remembered. The default is 100000, and a negative
-  number means all.
+  number means all. With 0 nothing is, not even the lines that are left out of the history.
 - `LC_ALL`, `LC_CTYPE`, `LANG`: The locale, of which the first that is not empty counts.
   In the locales `C` and `POSIX` each byte of a value is a character to the script: for
   the length and the parts of a value, patterns, the regular expressions of `=~`, the case

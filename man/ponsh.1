@@ -185,6 +185,8 @@ blank, \f[B]ignoredups\f[R] for a command that is the same as the one
 before, \f[B]ignoreboth\f[R] for both, and \f[B]erasedups\f[R] for all
 earlier runs of a command.
 Not set, it is \f[B]ignorespace:erasedups\f[R].
+A line that is left out can be recalled in the same shell all the same:
+see ponshline(1).
 .IP \(bu 2
 \f[B]HISTFILESIZE\f[R]: How many commands the history file is left with
 when it is tidied.
@@ -193,6 +195,7 @@ nothing is cut from the file.
 .IP \(bu 2
 \f[B]HISTSIZE\f[R]: How many commands are remembered.
 The default is 100000, and a negative number means all.
+With 0 nothing is, not even the lines that are left out of the history.
 .IP \(bu 2
 \f[B]LC_ALL\f[R], \f[B]LC_CTYPE\f[R], \f[B]LANG\f[R]: The locale, of
 which the first that is not empty counts.

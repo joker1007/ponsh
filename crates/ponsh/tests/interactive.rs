@@ -1025,6 +1025,264 @@ fn a_line_that_starts_with_a_blank_is_kept_out_unless_the_variable_says_otherwis
     );
 }
 
+/// Starts a shell with a history file of its own, at a terminal of the kind `term`.
+fn with_history_file(home: &Path, term: &str) -> (Terminal, std::path::PathBuf) {
+    let path = home.join("kept");
+    let file = path.display().to_string();
+    let environment = [("PONSH_HISTFILE", file.as_str()), ("TERM", term)];
+    (Terminal::start_with(home, &environment, PROMPT), path)
+}
+
+#[test]
+fn a_line_that_is_kept_out_of_the_history_comes_back_where_it_ran() {
+    const CTRL_N: &str = "\x0e";
+    const CTRL_P: &str = "\x10";
+    for (term, older, newer) in [
+        ("xterm", UP, "\x1b[B"),
+        ("xterm", CTRL_P, CTRL_N),
+        ("dumb", UP, "\x1b[B"),
+        ("dumb", CTRL_P, CTRL_N),
+    ] {
+        let home = home();
+        let (mut terminal, _) = with_history_file(home.path(), term);
+        terminal.run("echo o'n'e", "one");
+        terminal.run(" echo hid'd'en", "hidden");
+        terminal.run("echo t'w'o", "two");
+        terminal.send(&older.repeat(2));
+        terminal.run("", "hidden");
+        // It is the last one that ran now, and there once.
+        terminal.send(&older.repeat(3));
+        terminal.run("", "one");
+        terminal.send(&older.repeat(3));
+        terminal.send(newer);
+        terminal.run("", "hidden");
+        // It came back with its blank, or it would have been kept.
+        terminal.run("history", "    1  echo t'w'o\r\n    2  echo o'n'e");
+        terminal.send("set +o history\r");
+        terminal.expect(PROMPT);
+        terminal.run("echo qui'e't", "quiet");
+        terminal.send("set -o history\r");
+        terminal.expect(PROMPT);
+        terminal.send(&older.repeat(2));
+        terminal.run("", "quiet");
+        // Without the blank it is a line like any other.
+        terminal.send(&older.repeat(5));
+        terminal.send(CTRL_A);
+        terminal.send("\x04");
+        terminal.run("", "hidden");
+        terminal.run(
+            "history",
+            "    1  echo t'w'o\r\n    2  echo o'n'e\r\n    3  history\r\n    4  set +o history\r\n    \
+             5  echo qui'e't\r\n    6  echo hid'd'en",
+        );
+    }
+}
+
+#[test]
+fn a_line_that_is_kept_out_of_the_history_is_found_by_what_it_starts_with() {
+    let home = home();
+    let (mut terminal, _) = with_history_file(home.path(), "xterm");
+    terminal.run(" echo hid'd'en", "hidden");
+    terminal.run(" printf 'ot%s\\n' her", "other");
+    terminal.run("echo o'n'e", "one");
+    terminal.send(" ec");
+    terminal.send(UP);
+    terminal.run("", "hidden");
+    terminal.send("bindkey '^Xp' history-beginning-search-backward\r");
+    terminal.expect(PROMPT);
+    terminal.send(" pr\x18p");
+    terminal.run("", "other");
+    // A command of several lines is one.
+    terminal.send(" for x in 1 2; do\r");
+    terminal.run("echo \"<$x>\"; done", "<1>\r\n<2>");
+    terminal.send(UP);
+    terminal.run("", "<1>\r\n<2>");
+    // What a function of the user keeps out comes back too.
+    terminal.send("quiet() { [[ $1 != *tok'en'* ]]; }; hook add addhistory quiet\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo token | tr t T", "Token");
+    terminal.send(UP);
+    terminal.run("", "Token");
+}
+
+#[test]
+fn a_line_that_is_kept_out_of_the_history_is_shown_to_nobody_who_does_not_step_to_it() {
+    let home = home();
+    let (mut terminal, _) = with_history_file(home.path(), "xterm");
+    terminal.run("echo fir's't", "first");
+    terminal.run("echo sec'o'nd", "second");
+    terminal.run(" echo hid'd'en", "hidden");
+    terminal.run("fc -l -1 -1", "2\t echo sec'o'nd");
+    terminal.run(" echo hid'd'en", "hidden");
+    terminal.send("!echo\r");
+    terminal.expect("nd");
+    terminal.run("", "second");
+    terminal.run(" echo hid'd'en", "hidden");
+    // The last word is that of the last command of the history.
+    terminal.send("echo ");
+    terminal.send("\x1b.");
+    terminal.run("", "second");
+    terminal.run(" echo hid'd'en", "hidden");
+    terminal.send(CTRL_R);
+    terminal.send("hid");
+    terminal.expect("failing bck-i-search: hid_");
+    terminal.send(CTRL_C);
+    // The search goes on from a line that was stepped to, past the others.
+    terminal.send(UP);
+    terminal.send(CTRL_R);
+    terminal.send("echo");
+    terminal.expect("bck-i-search: echo_");
+    terminal.run("", "second");
+    // Nothing is suggested: the end of the line takes nothing in.
+    terminal.run(" echo hid'd'en", "hidden");
+    terminal.send(" echo hi");
+    terminal.send(CTRL_E);
+    terminal.run("", "hi");
+    terminal.run(
+        "history",
+        "    1  echo fir's't\r\n    2  fc -l -1 -1\r\n    3  echo sec'o'nd",
+    );
+}
+
+/// Whether any file below `directory` has `text` in it.
+fn any_file_has(directory: &Path, text: &str) -> bool {
+    let entries = std::fs::read_dir(directory).expect("the directory is there");
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            return any_file_has(&path, text);
+        }
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        bytes
+            .windows(text.len())
+            .any(|window| window == text.as_bytes())
+    })
+}
+
+#[test]
+fn a_line_that_is_kept_out_of_the_history_is_never_in_a_file() {
+    let home = home();
+    let temporary = home.path().join("tmp");
+    std::fs::create_dir(&temporary).expect("the directory is made");
+    let (mut terminal, path) = with_history_file(home.path(), "xterm");
+    terminal.send(&format!("export TMPDIR='{}'\r", temporary.display()));
+    terminal.expect(PROMPT);
+    terminal.run("echo fir's't", "first");
+    terminal.run(" echo pass'word'", "password");
+    terminal.send("set +o history\r");
+    terminal.expect(PROMPT);
+    terminal.run("echo pass'word'", "password");
+    terminal.send("set -o history\r");
+    terminal.expect(PROMPT);
+    for line in [
+        "history -w",
+        "history -a",
+        "history -d 1",
+        "history export --bash exported",
+        // The editor is given the last command of the history.
+        "fc -e 'cp -t .' -1",
+        "history -w",
+    ] {
+        assert!(!any_file_has(home.path(), "pass'word'"), "before {line}");
+        // The line is stepped to and left again first.
+        terminal.send(&UP.repeat(4));
+        terminal.send("\x15");
+        terminal.send(&format!("{line}\r"));
+        terminal.expect(PROMPT);
+        terminal.run(" echo pass'word'", "password");
+        assert!(!any_file_has(home.path(), "pass'word'"), "after {line}");
+    }
+    terminal.send(UP);
+    terminal.run("", "password");
+    terminal.send("exit\r");
+    let closed = terminal.session.wait_for(b"never printed", 0, TIMEOUT);
+    assert!(matches!(closed, Err(WaitError::Closed)), "{closed:?}");
+    assert!(history_with(&path, "exit").contains(&"exit".to_owned()));
+    assert!(!any_file_has(home.path(), "pass'word'"));
+}
+
+#[test]
+fn lines_that_are_kept_out_are_forgotten_with_the_history() {
+    let home = home();
+    let (mut terminal, _) = with_history_file(home.path(), "xterm");
+    terminal.run("echo fir's't", "first");
+    terminal.run(" echo hid'd'en", "hidden");
+    terminal.send("history -c\r");
+    terminal.expect(PROMPT);
+    terminal.send(" echo hi");
+    terminal.send(UP);
+    terminal.run("", "hi");
+    // A shell that remembers nothing does not remember these either.
+    terminal.send("HISTSIZE=0\r");
+    terminal.expect(PROMPT);
+    terminal.run(" echo hid'd'en", "hidden");
+    terminal.send(UP);
+    terminal.run("echo empty", "empty");
+}
+
+#[test]
+fn a_line_that_is_kept_out_stays_in_its_place_when_other_shells_add_to_the_history() {
+    let home = home();
+    let (mut terminal, path) = with_history_file(home.path(), "xterm");
+    terminal.run("echo fir's't", "first");
+    terminal.run(" echo hid'd'en", "hidden");
+    let mut other = ponsh_history::History::open(&path, 7).expect("the history opens");
+    let entry = ponsh_history::Entry {
+        started: other.entries()[0].started + 1,
+        ..ponsh_history::Entry::new("echo else'w'here")
+    };
+    other.add(entry).expect("the entry is written");
+    terminal.run(" :; echo a'g'ain", "again");
+    // From the newest: the line before this one, what the other shell ran, the line.
+    terminal.send(&UP.repeat(3));
+    terminal.run("", "hidden");
+    // The file is written anew, without the command before the line.
+    other.delete(0..1).expect("the file is written anew");
+    terminal.run(" :; echo a'g'ain", "again");
+    terminal.send(&UP.repeat(3));
+    terminal.run("", "elsewhere");
+}
+
+#[test]
+fn a_command_that_went_wrong_comes_back() {
+    let home = home();
+    let (mut terminal, _) = with_history_file(home.path(), "xterm");
+    for (line, shown) in [
+        ("echo syn'tax' )", "syntax error"),
+        ("no-such-command", "command not found"),
+        ("false", ""),
+    ] {
+        terminal.send(line);
+        terminal.send("\r");
+        terminal.expect(shown);
+        terminal.expect(PROMPT);
+        terminal.send(UP);
+        terminal.send(CTRL_A);
+        terminal.send("echo '<");
+        terminal.send(CTRL_E);
+        terminal.send(">' # ");
+        terminal.expect("#");
+        terminal.send(CTRL_C);
+        terminal.expect(PROMPT);
+        terminal.send("history 1\r");
+        terminal.expect(line);
+        terminal.expect(PROMPT);
+    }
+    terminal.send("sh -c 'echo \"<$0>\"; exec sleep 30' up\r");
+    terminal.expect("<up>");
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    // A line that was given up does not come back.
+    terminal.send("echo given up");
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+    terminal.send(UP);
+    terminal.send("\r");
+    terminal.expect("<up>");
+    terminal.send(CTRL_C);
+    terminal.expect(PROMPT);
+}
+
 /// The commands that the history file at `path` has, once `wanted` is among them.
 fn history_with(path: &Path, wanted: &str) -> Vec<String> {
     let mut commands = Vec::new();

@@ -16,7 +16,7 @@ use ponsh_interp::{CommandSearch, Shell};
 use ponsh_line::buffer::Buffer;
 use ponsh_line::keymap::Keymap;
 use ponsh_line::layout::Prompts;
-use ponsh_line::{Asked, Context, Custom, Editor, Outcome, Plain, Request, Span, Styles};
+use ponsh_line::{Asked, Context, Custom, Editor, Outcome, Plain, Recalled, Request, Span, Styles};
 
 use crate::complete::Completer;
 use crate::files::Files;
@@ -122,6 +122,17 @@ impl Context for Typing<'_> {
     fn history(&self, index: usize) -> Option<&str> {
         let entry = self.shell.loaded_history()?.entries().get(index)?;
         Some(&entry.command)
+    }
+
+    fn recall_len(&self) -> usize {
+        self.shell.loaded_history().map_or(0, History::recall_len)
+    }
+
+    fn recall(&self, index: usize) -> Option<Recalled<'_>> {
+        Some(match self.shell.loaded_history()?.recall(index)? {
+            ponsh_history::Recalled::Kept(entry) => Recalled::Kept(&entry.command),
+            ponsh_history::Recalled::Unsaved(line) => Recalled::Unsaved(line),
+        })
     }
 
     fn keymap(&self) -> &Keymap {
@@ -505,7 +516,12 @@ fn read_commands(shell: &mut Shell, startup: &Startup, editing: Editing) {
         let clock = Instant::now();
         let next = shell.run_line(line.as_bytes());
         prompter.duration = Some(clock.elapsed());
-        if kept && let Err(error) = shell.remember(&line, started) {
+        let remembered = if kept {
+            shell.remember(&line, started)
+        } else {
+            shell.remember_unsaved(&line)
+        };
+        if let Err(error) = remembered {
             warn("cannot write the history", &error);
         }
         if next.is_break() {

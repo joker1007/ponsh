@@ -5,6 +5,7 @@
 //! is in [`record`]; [`zsh`] reads the history of zsh so that it can be imported.
 
 pub mod expand;
+mod lines;
 pub mod record;
 pub mod store;
 pub mod zsh;
@@ -14,7 +15,10 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use lines::Lines;
+
 pub use expand::{ExpandError, Expansion};
+pub use lines::Recalled;
 pub use record::{Entry, Stage};
 pub use store::{Found, Store};
 
@@ -60,10 +64,12 @@ impl Default for Keeping {
     }
 }
 
-/// The commands a shell remembers, oldest first.
+/// The commands a shell remembers, oldest first. Lines that were run and are not to be kept
+/// can be stepped back to as well, but are no commands of the history: see
+/// [`History::recall`].
 #[derive(Debug)]
 pub struct History {
-    entries: Vec<Entry>,
+    lines: Lines,
     store: Option<Store>,
     session: u64,
     keeping: Keeping,
@@ -83,7 +89,7 @@ impl History {
     #[must_use]
     pub fn in_memory() -> Self {
         History {
-            entries: Vec::new(),
+            lines: Lines::default(),
             store: None,
             session: 0,
             keeping: Keeping::default(),
@@ -114,7 +120,7 @@ impl History {
         let mut store = Store::new(path);
         let entries = store.read_new()?;
         let mut history = History {
-            entries: Vec::new(),
+            lines: Lines::default(),
             store: Some(store),
             session,
             keeping,
@@ -130,19 +136,19 @@ impl History {
     /// The commands, oldest first.
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
-        &self.entries
+        self.lines.entries()
     }
 
     /// How many commands there are.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries().len()
     }
 
     /// Whether there is no command.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries().is_empty()
     }
 
     /// Sets how commands are kept from now on. Duplicates that are there already stay until
@@ -209,6 +215,36 @@ impl History {
         self.append(&running)
     }
 
+    /// Remembers `line`, which ran and is not to be kept, so that it can be stepped back to
+    /// with [`History::recall`]. It is in memory only, and no command of this history: nothing
+    /// else tells of it. It may be a secret.
+    pub fn remember_unsaved(&mut self, line: &str) {
+        // As commands are kept: a blank at the end makes no other line.
+        let line = line.trim_end();
+        if line.is_empty() {
+            return;
+        }
+        if self.keeping.duplicates == Duplicates::Erase {
+            self.lines.retain_unsaved(|other| other != line);
+        }
+        self.lines.push_unsaved(line.to_owned());
+        self.trim();
+    }
+
+    /// How many lines there are to step back through: the commands, and the lines that
+    /// were not to be kept.
+    #[must_use]
+    pub fn recall_len(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// The line at `index` of those to step back through, oldest first. They are in the
+    /// order in which they ran.
+    #[must_use]
+    pub fn recall(&self, index: usize) -> Option<Recalled<'_>> {
+        self.lines.get(index)
+    }
+
     /// Appends `entry` to the file. A history that is to keep nothing keeps nothing in
     /// its file either.
     fn append(&self, entry: &Entry) -> io::Result<()> {
@@ -222,8 +258,8 @@ impl History {
     /// remembered.
     fn settle_start(&mut self, entry: &Entry) {
         let start = |other: &Entry| other.stage == Stage::Started && other.is_same_run(entry);
-        if let Some(at) = self.entries.iter().rposition(start) {
-            self.entries.remove(at);
+        if let Some(at) = self.entries().iter().rposition(start) {
+            self.lines.remove(at);
         }
     }
 
@@ -244,7 +280,7 @@ impl History {
             // file has now is what there is.
             Found::Whole(entries) => {
                 self.reload(entries);
-                Ok(self.entries.len())
+                Ok(self.len())
             }
         }
     }
@@ -261,8 +297,12 @@ impl History {
     /// Makes `entries`, which are what the file has, what is remembered.
     fn load(&mut self, entries: Vec<Entry>) {
         let read = entries.len();
-        self.entries = tidied(settled(entries), self.keeping.duplicates, usize::MAX);
-        self.left = self.entries.len().min(self.keeping.file_limit);
+        self.lines.replace(tidied(
+            settled(entries),
+            self.keeping.duplicates,
+            usize::MAX,
+        ));
+        self.left = self.len().min(self.keeping.file_limit);
         self.surplus = read - self.left;
         self.trim();
     }
@@ -325,13 +365,13 @@ impl History {
         let Some(store) = &mut self.store else {
             return Ok(());
         };
-        let (session, remembered) = (self.session, &self.entries);
+        let (session, remembered) = (self.session, self.lines.entries());
         let limit = self.keeping.file_limit;
         let found = store.replace(|entries, read_before| {
             // A file that took the place of the one just read has nothing that is known to
             // be new: what is remembered is what there is.
             let others = entries.into_iter().skip(read_before.unwrap_or(usize::MAX));
-            let mut all = remembered.clone();
+            let mut all = remembered.to_vec();
             all.extend(others.filter(|entry| entry.session != session));
             let mut all = settled(all);
             let excess = all.len().saturating_sub(limit);
@@ -383,8 +423,8 @@ impl History {
     /// Returns the error of writing the file anew. Nothing is forgotten then, so that the
     /// same positions can be named again.
     pub fn delete(&mut self, range: std::ops::Range<usize>) -> io::Result<()> {
-        let end = range.end.min(self.entries.len());
-        let Some(gone) = self.entries.get(range.start..end) else {
+        let end = range.end.min(self.len());
+        let Some(gone) = self.entries().get(range.start..end) else {
             return Ok(());
         };
         let gone: HashSet<String> = gone.iter().map(|entry| entry.command.clone()).collect();
@@ -399,15 +439,17 @@ impl History {
             })?,
             None => Found::Added(Vec::new()),
         };
+        self.lines.retain_unsaved(|line| !gone.contains(line));
         match found {
             // What other shells added meanwhile is read here, as the next look at the file
             // would have read it.
             Found::Added(unseen) => {
-                self.entries.retain(stays);
+                self.lines.retain(stays);
                 self.take_in(unseen.into_iter().filter(stays).collect());
             }
             Found::Whole(entries) => self.reload(entries),
         }
+        self.trim();
         Ok(())
     }
 
@@ -421,7 +463,7 @@ impl History {
     pub fn import(&mut self, entries: &[Entry]) -> io::Result<usize> {
         let on_file = match &self.store {
             Some(store) => Store::new(store.path()).read_new()?,
-            None => self.entries.clone(),
+            None => self.entries().to_vec(),
         };
         let mut known: HashSet<(i64, &str)> = on_file
             .iter()
@@ -439,16 +481,17 @@ impl History {
         let added = fresh.len();
         let fresh: Vec<Entry> = fresh.into_iter().cloned().collect();
         // Imported commands are older than what this shell has seen: they go in by time.
-        let mut all = std::mem::take(&mut self.entries);
+        let mut all = self.entries().to_vec();
         all.extend(fresh);
         self.load(all);
         Ok(added)
     }
 
     /// Forgets every command. The file keeps them, until [`History::write`], but this
-    /// history does not take them back from it.
+    /// history does not take them back from it. The lines that were not to be kept are
+    /// forgotten as well.
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.lines.clear();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -462,7 +505,7 @@ impl History {
     ///
     /// Returns the error of writing to `out`.
     pub fn write_bash(&self, out: &mut impl io::Write) -> io::Result<()> {
-        for entry in &self.entries {
+        for entry in self.entries() {
             if entry.started > 0 {
                 writeln!(out, "#{}", entry.started)?;
             }
@@ -481,7 +524,7 @@ impl History {
             return Ok(None);
         }
         let commands: Vec<&str> = self
-            .entries
+            .entries()
             .iter()
             .map(|entry| entry.command.as_str())
             .collect();
@@ -491,8 +534,8 @@ impl History {
     /// The newest command before position `before` that starts with `prefix`.
     #[must_use]
     pub fn search_backward(&self, prefix: &str, before: usize) -> Option<usize> {
-        let before = before.min(self.entries.len());
-        self.entries[..before]
+        let before = before.min(self.len());
+        self.entries()[..before]
             .iter()
             .rposition(|entry| entry.command.starts_with(prefix))
     }
@@ -501,7 +544,7 @@ impl History {
     #[must_use]
     pub fn search_forward(&self, prefix: &str, after: usize) -> Option<usize> {
         let from = after.checked_add(1)?;
-        let later = self.entries.get(from..)?;
+        let later = self.entries().get(from..)?;
         let found = later
             .iter()
             .position(|entry| entry.command.starts_with(prefix))?;
@@ -513,18 +556,25 @@ impl History {
         match self.keeping.duplicates {
             Duplicates::Keep => {}
             Duplicates::Adjacent => {
-                self.entries.pop_if(|last| same(last));
+                if self.entries().last().is_some_and(same) {
+                    self.lines.remove(self.len() - 1);
+                }
             }
             // Every earlier run: there are several after a time in which all were kept.
-            Duplicates::Erase => self.entries.retain(|other| !same(other)),
+            Duplicates::Erase => {
+                self.lines.retain(|other| !same(other));
+                self.lines.retain_unsaved(|line| line != entry.command);
+            }
         }
-        self.entries.push(entry);
+        self.lines.push(entry);
         self.trim();
     }
 
     fn trim(&mut self) {
-        let excess = self.entries.len().saturating_sub(self.keeping.limit);
-        self.entries.drain(..excess);
+        self.lines.limit(self.keeping.limit);
+        if self.keeping.duplicates != Duplicates::Keep {
+            self.lines.drop_repeated();
+        }
     }
 }
 

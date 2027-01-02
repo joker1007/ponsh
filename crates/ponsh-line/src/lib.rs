@@ -58,6 +58,26 @@ pub enum Custom {
     Done(Vec<Request>),
 }
 
+/// A line to step back to through those that ran before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recalled<'a> {
+    /// A command of the history.
+    Kept(&'a str),
+    /// A line that is not in the history. It is shown when it is stepped to, and never found
+    /// by what it holds: it may be a secret.
+    Unsaved(&'a str),
+}
+
+impl<'a> Recalled<'a> {
+    /// What was typed.
+    #[must_use]
+    pub fn text(self) -> &'a str {
+        match self {
+            Recalled::Kept(text) | Recalled::Unsaved(text) => text,
+        }
+    }
+}
+
 /// What the editor asks of the shell it reads for.
 pub trait Context {
     /// How many commands the history holds.
@@ -65,6 +85,17 @@ pub trait Context {
 
     /// The command at `index` of the history, oldest first.
     fn history(&self, index: usize) -> Option<&str>;
+
+    /// How many lines there are to step back through: the commands of the history and, where
+    /// the shell remembers such, lines that are not in it.
+    fn recall_len(&self) -> usize {
+        self.history_len()
+    }
+
+    /// The line at `index` of those to step back through, oldest first.
+    fn recall(&self, index: usize) -> Option<Recalled<'_>> {
+        self.history(index).map(Recalled::Kept)
+    }
 
     /// The keys and what they do.
     fn keymap(&self) -> &Keymap;
@@ -301,7 +332,7 @@ pub struct Editor {
     continuation: Option<Prompt>,
     /// The modes of the terminal while a line is read.
     editing: Option<TerminalModes>,
-    /// The place in the history that is shown; its length while the new line is.
+    /// Which of the lines to step back through is shown; their number while the new line is.
     index: usize,
     /// The new line, kept while the history is shown.
     stash: String,
@@ -535,7 +566,7 @@ impl Editor {
         self.continuation = None;
         self.buffer.set("");
         self.buffer.set_word_chars(&context.word_chars());
-        self.index = context.history_len();
+        self.index = context.recall_len();
         self.stash.clear();
         self.cursor_row = 0;
         self.end_row = 0;
@@ -1284,15 +1315,15 @@ impl Editor {
         Step::Done(Outcome::Line(self.buffer.text().to_owned()))
     }
 
-    /// Shows the command of the history at `index`, or the new line for the index after
-    /// the last.
+    /// Shows the line at `index` of those to step back through, or the new line for the
+    /// index after the last.
     fn show(&mut self, index: usize, context: &dyn Context) {
-        if self.index == context.history_len() {
+        if self.index == context.recall_len() {
             self.buffer.text().clone_into(&mut self.stash);
         }
         self.index = index;
-        match context.history(index) {
-            Some(command) => self.buffer.set(command),
+        match context.recall(index) {
+            Some(line) => self.buffer.set(line.text()),
             None => self.buffer.set(&self.stash),
         }
     }
@@ -1300,7 +1331,7 @@ impl Editor {
     fn step_history(&mut self, toward: Toward, context: &dyn Context) {
         let index = match toward {
             Toward::Older => self.index.checked_sub(1),
-            Toward::Newer => (self.index < context.history_len()).then_some(self.index + 1),
+            Toward::Newer => (self.index < context.recall_len()).then_some(self.index + 1),
         };
         if let Some(index) = index {
             self.show(index, context);
@@ -1312,7 +1343,7 @@ impl Editor {
     fn search_prefix(&mut self, toward: Toward, leave: Leave, context: &dyn Context) {
         let typed = &self.buffer.text()[..self.buffer.cursor()];
         let prefix = self.prefix.get_or_insert_with(|| typed.to_owned()).clone();
-        let length = context.history_len();
+        let length = context.recall_len();
         let mut index = self.index;
         let found = loop {
             index = match toward {
@@ -1323,7 +1354,7 @@ impl Editor {
                 Toward::Newer if index >= length => return,
                 Toward::Newer => index + 1,
             };
-            match context.history(index) {
+            match context.recall(index).map(Recalled::text) {
                 Some(command) if !command.starts_with(&prefix) => {}
                 Some(command) if command == self.buffer.text() => {}
                 _ => break index,
@@ -1381,7 +1412,7 @@ impl Editor {
                     "backward-delete-char" => {
                         query.pop();
                         self.index = saved.2;
-                        (context.history_len().saturating_sub(1), None)
+                        (context.recall_len().saturating_sub(1), None)
                     }
                     _ => (0, Some(name)),
                 },
@@ -1400,12 +1431,8 @@ impl Editor {
                 }
                 return self.widget(&name, context, modes);
             }
-            let last = context.history_len().saturating_sub(1);
-            let holds = |index: &usize| {
-                context
-                    .history(*index)
-                    .is_some_and(|command| command.contains(&query))
-            };
+            let last = context.recall_len().saturating_sub(1);
+            let holds = |index: &usize| matches!(context.recall(*index), Some(Recalled::Kept(command)) if command.contains(&query));
             let found = match toward {
                 Toward::Older => (0..=from.min(last)).rev().find(holds),
                 Toward::Newer => (from..=last).find(holds),
