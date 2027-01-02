@@ -2813,12 +2813,14 @@ pub(crate) fn declare(
         return Ok(print(shell, &lines.concat()).max(status));
     }
     clear.exported |= unexport;
-    let local = command == b"local"
-        || matches!(command, b"declare" | b"typeset") && shell.vars.in_scope() && !set.global;
     if command == b"local" && !shell.vars.in_scope() {
         shell.report(format_args!("local: can only be used in a function"));
         return Ok(1);
     }
+    // As in bash, `local -g` is `declare -g`.
+    let local = matches!(command, b"declare" | b"typeset" | b"local")
+        && shell.vars.in_scope()
+        && !set.global;
     let declaration = Declaration {
         command,
         set,
