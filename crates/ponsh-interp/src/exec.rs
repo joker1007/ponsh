@@ -2012,7 +2012,12 @@ impl Shell {
                 }
                 // The command runs without it.
                 Err(error) => {
-                    self.report(format_args!("{error}"));
+                    if error.is_stopped() {
+                        // That was reported. As in bash, it ends neither the command nor the shell.
+                        self.subscripts.stopped = None;
+                    } else {
+                        self.report(format_args!("{error}"));
+                    }
                     if error.is_refused() {
                         let status = self.status;
                         if let Err(flow) = self.refuse() {
@@ -3001,6 +3006,7 @@ impl Shell {
     /// Runs `commands` in a subshell and returns what they wrote, without the line breaks at
     /// the end.
     pub(crate) fn command_subst(&mut self, chunk: &Chunk, commands: Commands) -> Exec<Bytes> {
+        self.admit_substitution()?;
         self.nested(|shell| {
             let text = match &commands {
                 // Of several commands, one can change the aliases for the next.
@@ -3245,6 +3251,7 @@ impl Shell {
         direction: ProcessDirection,
         commands: Commands,
     ) -> Exec<Bytes> {
+        self.admit_substitution()?;
         let (read, write) = self.pipe()?;
         let (ours, theirs, their_target) = match direction {
             ProcessDirection::In => (read, write, ponsh_sys::STDOUT),

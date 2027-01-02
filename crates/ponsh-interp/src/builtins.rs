@@ -1189,20 +1189,12 @@ fn unset_named(
     if !shell.is_associative(name) {
         if !is_plain(text)
             && shell.vars.get(name).is_some()
-            && let Some(index) = shell.expand_harmless_index(text)?
+            && let Some(removed) =
+                shell.without_substitutions(|shell| unset_expanded(shell, name, text))
         {
-            if matches!(index.as_slice(), b"@" | b"*") {
-                // What a value brings in is an expression, and does not stand for all elements.
-                shell.index(&index)?;
-            }
-            // Unlike `a[]`, a subscript that expands to nothing is the expression 0.
-            let index = if index.is_empty() {
-                b"0"
-            } else {
-                index.as_slice()
-            };
-            return shell.unset(name, Some(index));
+            return removed;
         }
+        // With an expansion in it, this is an error in the expression.
         return shell.unset(name, Some(text));
     }
     if !is_subscript(text) {
@@ -1217,6 +1209,25 @@ fn unset_named(
         )));
     }
     shell.unset(name, Some(&key))
+}
+
+/// Expands `text`, and removes the element of `name`, which is no associative array, whose
+/// subscript this gives.
+fn unset_expanded(shell: &mut Shell, name: &str, text: &[u8]) -> Result<(), ArithError> {
+    let Some(index) = shell.expand_harmless_index(text)? else {
+        return shell.unset(name, Some(text));
+    };
+    if matches!(index.as_slice(), b"@" | b"*") {
+        // What a value brings in is an expression, and does not stand for all elements.
+        shell.index(&index)?;
+    }
+    // Unlike `a[]`, a subscript that expands to nothing is the expression 0.
+    let index = if index.is_empty() {
+        b"0"
+    } else {
+        index.as_slice()
+    };
+    shell.unset(name, Some(index))
 }
 
 /// Removes what the reference `name` stands for, or the element `subscript` of it. A

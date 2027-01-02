@@ -124,8 +124,12 @@ fn parse_subscript(text: &[u8]) -> Option<(Chunk, Word)> {
 }
 
 /// Whether the expansion of `word` runs no commands: neither those written in it, nor those that
-/// the value of a variable would bring in by `${name@P}` or `${!name}`. One with single quotes or
-/// backslashes counts as if it did: as in bash, they stay in an expression and are a mistake there.
+/// the value of a variable would bring in by `${name@P}` or `${!name}`. What a reference leads to
+/// is not seen here, see [`Shell::without_substitutions`].
+///
+/// One with single quotes or backslashes counts as if it ran some. Outside of `${…}`, they stay in
+/// an expression, as in bash, and are a mistake there. Inside, as in `${h['k']}`, they are none in
+/// bash, but this does not tell the two apart.
 fn is_harmless(chunk: &Chunk, word: &Word) -> bool {
     word.parts.iter().all(|part| is_harmless_part(chunk, part))
 }

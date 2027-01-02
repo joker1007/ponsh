@@ -383,6 +383,19 @@ m=(a>(cat)b 1); echo "${!m[@]}"
 a>(cat)b
 ## END
 
+#### an empty key in such a list in front of a command ends nothing under set -e
+declare -A m
+f() { (set -e; m=("" 1) $1; echo "after $?") 2>&1; }
+for command in true : /bin/true; do
+  out=$(f $command); echo "${out##*$'\n'}"
+  case $out in *'given up'*) echo "$out" ;; esac
+done
+## STDOUT:
+after 0
+after 0
+after 0
+## END
+
 #### an empty key in such a list loses only its pair
 declare -A m; e=
 m=($e 1 a 2); echo "$? ${!m[@]}"
