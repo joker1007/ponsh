@@ -1,6 +1,6 @@
 [package]
 name = "ponsh-testkit"
-version = "0.0.0"
+version.workspace = true
 description = "Test and benchmark infrastructure for ponsh: spec tests and a pty harness"
 edition.workspace = true
 license.workspace = true

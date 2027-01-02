@@ -182,6 +182,11 @@ make release-mit    # target/mit/release/ponsh, without ponsh-bashfmt
 
 That build shows a function in a layout of its own, and a job as it was typed.
 
+There are no binaries to download: a release is a tag, such as `0.1.0`. `ponsh --version`
+says `0.1.0` for a build of the tag, and `0.1.0+12.gd9f6d08` for one of the commit
+`d9f6d08`, 12 commits later. Without the tag in the history, as in a shallow clone, it is
+`0.1.0+gd9f6d08`. `.dirty` at the end means that the sources were changed.
+
 To try it, start `ponsh`; `ponsh --norc` starts without your configuration. A minimal
 `~/.config/ponsh/config.ponsh`:
 

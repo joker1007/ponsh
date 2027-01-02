@@ -318,7 +318,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "ponsh"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ponsh-complete",
  "ponsh-history",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "ponsh-bashfmt"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ponsh-syntax",
  "proptest",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "ponsh-complete"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "unicode-width",
@@ -349,14 +349,14 @@ dependencies = [
 
 [[package]]
 name = "ponsh-expand"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "ponsh-history"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "tempfile",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "ponsh-interp"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "memchr",
  "ponsh-bashfmt",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "ponsh-line"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ponsh-complete",
  "ponsh-sys",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "ponsh-pattern"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ponsh-sys",
  "proptest",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "ponsh-prompt"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ponsh-sys",
  "tempfile",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "ponsh-syntax"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "memchr",
  "proptest",
@@ -414,14 +414,14 @@ dependencies = [
 
 [[package]]
 name = "ponsh-sys"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "ponsh-testkit"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",

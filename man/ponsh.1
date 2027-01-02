@@ -107,6 +107,12 @@ There is a line for each finding.
 options.
 .IP \(bu 2
 \f[B]\-\-version\f[R]: Writes the version and the license of this build.
+A build of another commit than the one of the release has the number of
+commits since and the commit after the version, as in
+\f[B]0.1.0+12.gd9f6d08\f[R], and \f[B].dirty\f[R] if its sources were
+changed.
+The number is left out, as in \f[B]0.1.0+gd9f6d08\f[R], if the release
+is not in the history of the commit.
 .PP
 Letters can be written together, as in \f[B]\-lc\f[R] and
 \f[B]\-eo pipefail\f[R].
@@ -234,7 +240,8 @@ that program before the last one is shown in its place.
 The default is 50.
 The first prompt waits for up to two seconds.
 .IP \(bu 2
-\f[B]PONSH_VERSION\f[R]: The version of ponsh.
+\f[B]PONSH_VERSION\f[R]: The version of ponsh, without what
+\f[B]\-\-version\f[R] adds about the commit.
 It is set by the shell, and tells it apart from bash.
 .IP \(bu 2
 \f[B]PROMPT_COMMAND\f[R]: A command that runs before each prompt, or an

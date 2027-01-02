@@ -1,6 +1,6 @@
 [package]
 name = "ponsh-history"
-version = "0.0.0"
+version.workspace = true
 description = "The command history of ponsh: its file, the import from zsh, and history expansion"
 edition.workspace = true
 license.workspace = true

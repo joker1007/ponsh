@@ -1,6 +1,6 @@
 [package]
 name = "ponsh-complete"
-version = "0.0.0"
+version.workspace = true
 description = "Completion for the ponsh shell: candidates, matching, the words of a line, and the menu"
 edition.workspace = true
 license.workspace = true

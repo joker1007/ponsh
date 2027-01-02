@@ -1,6 +1,6 @@
 [package]
 name = "ponsh-prompt"
-version = "0.0.0"
+version.workspace = true
 description = "Prompts for the ponsh shell that another program draws"
 edition.workspace = true
 license.workspace = true

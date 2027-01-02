@@ -1,6 +1,6 @@
 [package]
 name = "ponsh-expand"
-version = "0.0.0"
+version.workspace = true
 description = "The pure parts of word expansion for the ponsh shell: arithmetic, field splitting, brace expansion"
 edition.workspace = true
 license.workspace = true

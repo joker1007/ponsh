@@ -1,6 +1,6 @@
 [package]
 name = "ponsh"
-version = "0.0.0"
+version.workspace = true
 description = "A fast shell that is compatible with bash"
 edition.workspace = true
 license.workspace = true

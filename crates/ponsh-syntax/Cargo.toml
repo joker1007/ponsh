@@ -1,6 +1,6 @@
 [package]
 name = "ponsh-syntax"
-version = "0.0.0"
+version.workspace = true
 description = "Lexer, parser, syntax tree and printer for the ponsh shell language"
 edition.workspace = true
 license.workspace = true
