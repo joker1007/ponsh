@@ -162,6 +162,32 @@ try() {
 }
 
 #[test]
+fn what_completion_writes_reads_back_as_an_argument_and_as_a_value() {
+    let mut script = String::from(
+        r#"check() {
+    [[ $# == 1 && $1 == "$x" ]] || printf '%s: %q -> %q\n' "$how" "$x" "$*"
+}
+"#,
+    );
+    for text in texts() {
+        // Completion has only names that are text, and none that is empty.
+        let Some(name) = std::str::from_utf8(&text)
+            .ok()
+            .filter(|text| !text.is_empty())
+        else {
+            continue;
+        };
+        let written = ponsh_complete::parse::quote(name, &[]);
+        script.push_str(&assignment(&text));
+        writeln!(script, "how=argument; check {written}").expect("a string can be written to");
+        writeln!(script, "how=value; y={written}; check \"$y\"")
+            .expect("a string can be written to");
+    }
+    let wrong = output(script.as_bytes());
+    assert!(wrong.is_empty(), "{}", String::from_utf8_lossy(&wrong));
+}
+
+#[test]
 fn the_shell_quotes_as_the_model_does() {
     let texts = texts();
     let questions: Vec<(char, &[u8])> = texts

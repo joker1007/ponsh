@@ -1713,7 +1713,7 @@ impl Shell {
                 {
                     return Err(flow);
                 }
-                let subject = self.expand_string(chunk, &head.subject)?;
+                let subject = self.expand_unsplit(chunk, &head.subject)?.text;
                 let mut options = self.match_options();
                 options.ignore_case = self.shopts.nocasematch;
                 // The commands see the status from before; without any it is 0.
@@ -1725,7 +1725,7 @@ impl Shell {
                         if matched {
                             break;
                         }
-                        let pattern = self.expand_pattern(chunk, pattern)?;
+                        let pattern = self.expand_unsplit(chunk, pattern)?.pattern();
                         matched = Pattern::new(&pattern, options).matches(&subject);
                     }
                     if !matched {
@@ -1825,7 +1825,7 @@ impl Shell {
                         items.push((Some(key), self.expand_assignment(chunk, &element.value)?));
                     } else {
                         let mut values = Vec::new();
-                        self.expand_word_into(chunk, &element.value, &mut values)?;
+                        self.expand_element_into(chunk, &element.value, &mut values)?;
                         items.extend(values.into_iter().map(|value| (None, value)));
                     }
                 }
@@ -3092,7 +3092,7 @@ impl Shell {
         {
             return Ok(None);
         }
-        let path = self.expand_string(chunk, word)?;
+        let path = self.expand_unsplit(chunk, word)?.text;
         match ponsh_sys::open(&c_string(&path), ponsh_sys::OpenMode::Read) {
             Ok(fd) => {
                 let mut output = Bytes::new();

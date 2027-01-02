@@ -6,7 +6,7 @@ use ponsh_complete::colors::{FileKind, LsColors};
 use ponsh_complete::json::{self, Value};
 use ponsh_complete::matcher::{self, Fit};
 use ponsh_complete::menu::{Menu, MenuStyles, drawn_width};
-use ponsh_complete::parse::{Role, Tilde, parse, quote};
+use ponsh_complete::parse::{Role, parse, quote, typed_tildes};
 use ponsh_complete::{Candidate, Completion, End, Quoting, common_prefix};
 use proptest::prelude::*;
 
@@ -114,6 +114,19 @@ fn candidates_fit_in_order_of_closeness() {
 }
 
 #[test]
+fn tildes_for_a_home_directory_are_told_apart() {
+    assert_eq!(typed_tildes("~/x~"), [0]);
+    assert_eq!(typed_tildes("PATH=~/a\\ b:~/c"), [5, 11]);
+    // A quote before or around one makes it a character.
+    for typed in ["\\~/x", "'~/x", "\"~/x", "x\\=~", "x=''~", "a~", ""] {
+        assert!(typed_tildes(typed).is_empty(), "{typed}");
+    }
+    assert_eq!(parse("dd if=~/x").tildes, [3]);
+    // The value of an assignment is a word of its own.
+    assert_eq!(parse("PATH=~/a:~/b").tildes, [0, 4]);
+}
+
+#[test]
 fn a_reference_that_starts_a_word_is_told_apart() {
     let reference = |text: &str| {
         let line = parse(text);
@@ -149,13 +162,13 @@ fn a_reference_that_starts_a_word_is_told_apart() {
 
 #[test]
 fn words_are_quoted_for_the_shell() {
-    assert_eq!(
-        quote("my file (1).txt", Tilde::Literal),
-        "my\\ file\\ \\(1\\).txt"
-    );
-    assert_eq!(quote("~/x", Tilde::Home), "~/x");
-    assert_eq!(quote("~x", Tilde::Literal), "\\~x");
-    assert_eq!(quote("#a#", Tilde::Literal), "\\#a#");
+    assert_eq!(quote("my file (1).txt", &[]), "my\\ file\\ \\(1\\).txt");
+    assert_eq!(quote("~/x", &[0]), "~/x");
+    assert_eq!(quote("~x", &[]), "\\~x");
+    assert_eq!(quote("x=~", &[]), "x=\\~");
+    assert_eq!(quote("k=a:~b~", &[]), "k=a:\\~b~");
+    assert_eq!(quote("~a:~/b c", &[3]), "\\~a:~/b\\ c");
+    assert_eq!(quote("#a#", &[]), "\\#a#");
 }
 
 #[test]
@@ -393,7 +406,7 @@ proptest! {
 
     #[test]
     fn a_quoted_word_reads_as_itself(word in "[ -~\u{3042}]{1,12}") {
-        let quoted = quote(&word, Tilde::Literal);
+        let quoted = quote(&word, &[]);
         let line = format!("echo {quoted}");
         let parsed = parse(&line);
         prop_assert_eq!(parsed.current, word.clone());

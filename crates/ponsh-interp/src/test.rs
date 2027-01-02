@@ -251,7 +251,7 @@ impl Shell {
             }
             CondExpr::Group(inner) => return self.eval_cond(chunk, inner),
             CondExpr::Word(word) => {
-                let text = self.expand_string(chunk, word)?;
+                let text = self.expand_unsplit(chunk, word)?.text;
                 if self.options.xtrace {
                     self.trace_test(sign, &[b"-n", &text]);
                 }
@@ -259,7 +259,7 @@ impl Shell {
             }
             CondExpr::Unary(operator, word) => {
                 let operator = chunk.word(*operator).as_bytes();
-                let operand = self.expand_string(chunk, word)?;
+                let operand = self.expand_unsplit(chunk, word)?.text;
                 if self.options.xtrace {
                     self.trace_test(sign, &[operator, &operand]);
                 }
@@ -278,10 +278,10 @@ impl Shell {
             }
             CondExpr::Binary(left, operator, right) => {
                 let operator = chunk.word(*operator).as_bytes();
-                let left = self.expand_string(chunk, left)?;
+                let left = self.expand_unsplit(chunk, left)?.text;
                 let right = match operator {
-                    b"==" | b"=" | b"!=" | b"=~" => self.expand_field(chunk, right)?,
-                    _ => Field::plain(self.expand_string(chunk, right)?),
+                    b"==" | b"=" | b"!=" | b"=~" => self.expand_unsplit(chunk, right)?,
+                    _ => Field::plain(self.expand_unsplit(chunk, right)?.text),
                 };
                 if self.options.xtrace {
                     let right = match operator {

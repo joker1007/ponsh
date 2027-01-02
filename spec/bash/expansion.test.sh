@@ -775,3 +775,154 @@ shopt -s promptvars; PS1='$v'; echo "${PS1@P}"
 "a"$v" $v $v \$v `echo` $(echo "x") $v$ x\"
 abc
 ## END
+
+#### tildes in an argument that looks like an assignment
+HOME=/h v=V; a=x
+printf '<%s>' PREFIX=~/local x=~ x=a:~/b:~ x=~:~/b x+=~/a _1=~ x=~root if=~; echo
+printf '<%s>' a[1]=~/b a[1]+=~/b a[]=~ a["x y"]=~ a[$v]=~ a[b[1]]=~ a["="]=~ a[:~/b]=c; echo
+printf '<%s>' x=~/"y z" x=~/$v:~ x=$v:~ x="a":~ x=~/{a} x=~/b{; echo
+PWD=/p OLDPWD=/o; printf '<%s>' x=~+/a x=~-:~+; echo
+set -- x=~/a:~; echo "$1"; for i in x=~ a-b=~; do echo "$i"; done; : x=~/b; echo "$_"
+d=declare; $d y=~/a:~; echo "$y"; env z=~/a:~ printenv z; alias n=~/a:~/b; alias n
+[ x=~ = x=/h ]; echo $?; echo $(echo x=~/y) "$(echo x=~)"
+## STDOUT:
+<PREFIX=/h/local><x=/h><x=a:/h/b:/h><x=/h:/h/b><x+=/h/a><_1=/h><x=/root><if=/h>
+<a[1]=/h/b><a[1]+=/h/b><a[]=/h><a[x y]=/h><a[V]=/h><a[b[1]]=/h><a[=]=/h><a[:/h/b]=c>
+<x=/h/y z><x=/h/V:/h><x=V:/h><x=a:/h><x=/h/{a}><x=/h/b{>
+<x=/p/a><x=/o:/p>
+x=/h/a:/h
+x=/h
+a-b=~
+x=/h/b
+/h/a:/h
+/h/a:/h
+alias n='/h/a:/h/b'
+0
+x=/h/y x=/h
+## END
+
+#### tildes in an argument that does not
+HOME=/h v=V t='~/b'; unset u OLDPWD
+printf '<%s>' a-b=~/x --prefix=~/x 1a=~/x =~/x a.b=~/x a:~/x x:y=~/x a[1]b=~ a[1]]=~ a[b=c]=~; echo
+printf '<%s>' "x"=~/y x"y"=~/y \x=~/y x\=~/y x"="~/y x="~"/y x=\~/y x=""~/y x=a":"~/y x=a\:~/y; echo
+printf '<%s>' x=~"/y" x=~""/y x=~$v x=$v~/y $v=~/y a$v=~/y x=$t x=~no_such_user/b x=~-; echo
+printf '<%s>' x=b~/c x=a=~/b x=~/a=~/b x=*~/; echo
+printf '<%s>' x={~/a,~/b} x=~/{a,b} {x,y}=~ x={a,b}:~ ${u:-x=~/y} x=${u:-a:~} "x=~"; echo
+a=(x=~/y [3]=x=~); echo "${a[@]}"; compgen -W 'x=~/y ~'
+cat <<E
+x=~/y a:~ ${u:-~/y}
+E
+## STDOUT:
+<a-b=~/x><--prefix=~/x><1a=~/x><=~/x><a.b=~/x><a:~/x><x:y=~/x><a[1]b=~><a[1]]=~><a[b=c]=~>
+<x=~/y><xy=~/y><x=~/y><x=~/y><x=~/y><x=~/y><x=~/y><x=~/y><x=a:~/y><x=a:~/y>
+<x=~/y><x=~/y><x=~V><x=V~/y><V=~/y><aV=~/y><x=~/b><x=~no_such_user/b><x=~->
+<x=b~/c><x=a=~/b><x=/h/a=~/b><x=*~/>
+<x=~/a><x=~/b><x=~/a><x=~/b><x=~><y=~><x=a:~><x=b:~><x=~/y><x=a:~><x=~>
+x=~/y x=~
+x=~/y
+/h
+x=~/y a:~ ~/y
+## END
+
+#### before =~ a tilde prefix in an argument ends
+HOME=/h
+printf '<%s>' ~=~ ~=~/b ~=b ~root=~ ~no_such_user=~ ~/=~ x=~=~ x=~=~/b x=~a=~ x=~a=b=~ x=a=~b=~ x=a:~b=~ x=~a/b=~; echo
+x=~=~ y=~a=~; echo "$x" "$y"; cat <<< ~=~
+## STDOUT:
+</h=~></h=~/b><~=b></root=~><~no_such_user=~></h/=~><x=/h=/h><x=/h=/h/b><x=~a=/h><x=~a=b=/h><x=a=~b=~><x=a:~b=/h><x=~a/b=~>
+~=~ ~a=~
+~=~
+## END
+
+#### the home directory of an argument is neither split nor a pattern
+HOME='/u*  /'; printf '<%s>' x=~ x=~/a x=a:~ ~; echo
+HOME=/h IFS=/=; printf '<%s>' x=~/a:~ ~/a; echo; unset IFS
+mkdir d x=d; touch d/f x=d/f; HOME=d; echo ~/* x=~/* ~/[f]
+HOME=; printf '<%s>' x=~ x=~/a x=b:~:c ~; echo
+## STDOUT:
+<x=/u*  /><x=/u*  //a><x=a:/u*  /></u*  />
+<x=/h/a:/h></h/a>
+d/f x=d/f d/f
+<x=><x=/a><x=b::c><>
+## END
+
+#### a tilde without HOME is the home directory of the user
+name=$(id -un); eval "home=~$name"; unset HOME
+for dir in ~ ~/; do [[ $dir == "$home" || $dir == "$home/" ]]; echo $?; done
+x=~/a:~; [[ $x == "$home/a:$home" ]]; echo $? "${HOME-unset}"; case $home in ~) echo same;; esac
+## STDOUT:
+0
+0
+0 unset
+same
+## END
+
+#### tildes in a here-string
+HOME=/h v=V; cat <<< host:~/x; cat <<< ~:~/x; cat <<< "a":~; cat <<< $v:~; cat <<< {a,~}:~
+cat <<< x=~/x; cat <<< 'a:~/x'; cat <<< "a:~/x"; cat <<< a:\~; cat <<< a:~$v; cat <<< a~
+## STDOUT:
+host:/h/x
+/h:/h/x
+a:/h
+V:/h
+{a,~}:/h
+x=~/x
+a:~/x
+a:~/x
+a:~
+a:~V
+a~
+## END
+
+#### tildes in case and [[ ]]
+HOME=/h
+case x=~:~ in x=/h:/h) echo subject;; esac; case x=/h/b in x=~/*) echo pattern;; esac
+case 'x=~' in x=~) echo wrong;; x='~') echo literal;; esac; case a:~ in a:/h) echo wrong;; 'a:~') echo none;; esac
+[[ x=~ == x=/h ]]; echo $?; [[ x=/h == x=~ ]]; echo $?; [[ x=/h =~ x=~$ ]]; echo $?; [[ -n x=~ && a:~ == 'a:~' ]]; echo $?
+## STDOUT:
+subject
+pattern
+literal
+none
+0
+0
+1
+0
+## END
+
+#### what follows a tilde up to the slash is no pattern
+HOME=/h; w=/h:b
+case $w in ~:*) echo wrong;; ~:?) echo wrong;; ~:[b]) echo wrong;; ~:b) echo text;; esac
+case '/h:*' in ~:*) echo star;; esac; case /h:b/c in ~:b/*) echo behind;; esac; case '~no_such_user:b' in ~no_such_user:*) echo none;; esac
+[[ $w == ~:* ]]; echo $?; [[ x=$w == x=~:* ]]; echo $?; echo "${w#~:*}" "${w#~:}"
+## STDOUT:
+text
+star
+behind
+none
+1
+0
+/h:b b
+## END
+
+#### tildes in the name of a file
+HOME=$PWD; mkdir x=$PWD 2>/dev/null; mkdir -p "x=$PWD"; echo hi > x=~/f; cat "x=$PWD/f"; echo "$(< x=~/f)"
+## STDOUT:
+hi
+hi
+## END
+
+#### tildes of arguments under set -o posix
+set -o posix; HOME=/h; unset u
+printf '<%s>' x=~/a x=a:~ ~/a a[1]=~ ~=~; echo; x=~/a:~; echo "$x"; export y=~/a:~; echo "$y"; cat <<< a:~
+case 'x=~' in x=~) echo literal;; esac; [[ x=~ == 'x=~' ]]; echo $?; x=${u:-a:~}; echo "$x"; x=${u:-~:~}; echo "$x"
+## STDOUT:
+<x=~/a><x=a:~></h/a><a[1]=~></h=~>
+/h/a:/h
+/h/a:/h
+a:/h
+literal
+0
+a:~
+/h:~
+## END
