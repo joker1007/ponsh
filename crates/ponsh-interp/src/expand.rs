@@ -480,14 +480,10 @@ impl Shell {
         };
         let mut fields = Fields::new(true);
         // One look at the text for both: most words have neither.
-        let (mut brace, mut tilde) = (false, false);
-        for part in word.parts.iter().filter(|part| is_literal(part)) {
-            for &byte in &source[part.span.range()] {
-                brace |= byte == b'{';
-                tilde |= byte == b'~';
-            }
-        }
-        let alternatives = if brace && self.options.braceexpand {
+        let marked = word.parts.iter().any(|part| {
+            is_literal(part) && memchr::memchr2(b'{', b'~', &source[part.span.range()]).is_some()
+        });
+        let alternatives = if marked && self.options.braceexpand {
             Self::brace_words(cx, word)
         } else {
             None
@@ -497,7 +493,7 @@ impl Shell {
                 self.units_into(cx, word, units, &mut fields)?;
                 fields.end_field();
             }
-        } else if tilde && place == Place::Argument {
+        } else if marked && place == Place::Argument {
             self.word_into(cx, &word.parts, &mut fields)?;
         } else {
             self.parts_into(cx, &word.parts, &mut fields)?;

@@ -442,6 +442,7 @@ impl Shell {
     }
 
     /// Says how `pipeline`, the last that runs at `place`, is started if it is a program.
+    #[cold]
     fn prepare_last(&mut self, pipeline: &Pipeline, place: Place) {
         let level = if place == Place::EndOfSubshell && self.enclosure != Enclosure::Pipeline {
             ProgramLevel::OfShell
@@ -990,7 +991,9 @@ impl Shell {
     fn run_and_or_at(&mut self, chunk: &Chunk, list: &AndOrList, place: Place) -> Exec {
         self.reap();
         let Some(final_index) = list.rest.len().checked_sub(1) else {
-            self.prepare_last(&list.first, place);
+            if place != Place::Amid {
+                self.prepare_last(&list.first, place);
+            }
             return self.run_pipeline(chunk, &list.first);
         };
         self.tested(|shell| shell.run_pipeline(chunk, &list.first))?;
@@ -1008,7 +1011,9 @@ impl Shell {
             if index < final_index {
                 self.tested(|shell| shell.run_pipeline(chunk, pipeline))?;
             } else {
-                self.prepare_last(pipeline, place);
+                if place != Place::Amid {
+                    self.prepare_last(pipeline, place);
+                }
                 self.run_pipeline(chunk, pipeline)?;
             }
         }
