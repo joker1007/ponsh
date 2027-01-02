@@ -14,7 +14,8 @@ use crate::interactive::CommandSearch;
 use crate::jobs::Ground;
 use crate::shell::{Exec, Flow, Shell, TrapStatus};
 use crate::targets::{
-    Assigned, Key, Referent, Target, invalid_name, is_subscript, no_variable, split_subscript,
+    Assigned, Key, Referent, Target, invalid_name, is_plain, is_subscript, no_variable,
+    split_subscript,
 };
 use crate::util::{Bytes, describe, int_bytes, is_name, lossy, os_str, parse_int};
 use crate::vars::{Hidden, Value, Var};
@@ -1181,8 +1182,27 @@ fn unset_named(
         return Ok(());
     }
     // What is read-only is refused before the subscript runs any commands.
-    let is_final = key == Key::Expanded || shell.expands_once() || !shell.is_associative(name);
+    let is_final = key == Key::Expanded || shell.expands_once();
     if is_final || shell.vars.is_readonly(name) {
+        return shell.unset(name, Some(text));
+    }
+    if !shell.is_associative(name) {
+        if !is_plain(text)
+            && shell.vars.get(name).is_some()
+            && let Some(index) = shell.expand_harmless_index(text)?
+        {
+            if matches!(index.as_slice(), b"@" | b"*") {
+                // What a value brings in is an expression, and does not stand for all elements.
+                shell.index(&index)?;
+            }
+            // Unlike `a[]`, a subscript that expands to nothing is the expression 0.
+            let index = if index.is_empty() {
+                b"0"
+            } else {
+                index.as_slice()
+            };
+            return shell.unset(name, Some(index));
+        }
         return shell.unset(name, Some(text));
     }
     if !is_subscript(text) {

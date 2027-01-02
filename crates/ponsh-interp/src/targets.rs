@@ -9,7 +9,9 @@ use std::rc::Rc;
 
 use ponsh_expand::arith::ArithError;
 use ponsh_syntax::ParseOptions;
-use ponsh_syntax::ast::{Arg, AssignValue, Assignment, CommandKind, Word, WordPart, WordPartKind};
+use ponsh_syntax::ast::{
+    Arg, AssignValue, Assignment, CommandKind, ParamOp, Subscript, Word, WordPart, WordPartKind,
+};
 
 use crate::exec::{ListKind, Rhs};
 use crate::shell::{Chunk, Exec, Flow, Shell};
@@ -103,7 +105,7 @@ pub(crate) fn is_subscript(text: &[u8]) -> bool {
 }
 
 /// Whether `text` stands for itself: there is nothing in it to expand, and no bracket or quote.
-fn is_plain(text: &[u8]) -> bool {
+pub(crate) fn is_plain(text: &[u8]) -> bool {
     !text.starts_with(b"~") && !text.iter().any(|byte| b"[]\\'\"$`".contains(byte))
 }
 
@@ -118,6 +120,53 @@ fn parse_subscript(text: &[u8]) -> Option<(Chunk, Word)> {
             Some((chunk, assignment.subscript?))
         }
         _ => None,
+    }
+}
+
+/// Whether the expansion of `word` runs no commands: neither those written in it, nor those that
+/// the value of a variable would bring in by `${name@P}` or `${!name}`. One with single quotes or
+/// backslashes counts as if it did: as in bash, they stay in an expression and are a mistake there.
+fn is_harmless(chunk: &Chunk, word: &Word) -> bool {
+    word.parts.iter().all(|part| is_harmless_part(chunk, part))
+}
+
+fn is_harmless_part(chunk: &Chunk, part: &WordPart) -> bool {
+    let word = |word: &Word| is_harmless(chunk, word);
+    match &part.kind {
+        WordPartKind::Literal => true,
+        WordPartKind::DoubleQuoted(parts) | WordPartKind::Locale(parts) => {
+            parts.iter().all(|part| is_harmless_part(chunk, part))
+        }
+        WordPartKind::Arith(expression) => word(expression),
+        WordPartKind::Param(param) => {
+            let subscript = match &param.subscript {
+                None | Some(Subscript::At | Subscript::Star) => true,
+                Some(Subscript::Index(index)) => word(index),
+            };
+            let operator = match &param.op {
+                None | Some(ParamOp::Length | ParamOp::PrefixNames { .. }) => true,
+                Some(ParamOp::Test { word: operand, .. }) => word(operand),
+                Some(ParamOp::Trim { pattern, .. }) => word(pattern),
+                Some(ParamOp::Replace {
+                    pattern,
+                    replacement,
+                    ..
+                }) => word(pattern) && replacement.as_ref().is_none_or(word),
+                Some(ParamOp::Substring { offset, length }) => {
+                    word(offset) && length.as_ref().is_none_or(word)
+                }
+                Some(ParamOp::Case { pattern, .. }) => pattern.as_ref().is_none_or(word),
+                Some(ParamOp::Transform(letter)) => letter.bytes(&chunk.source) != b"P",
+            };
+            !param.indirect && subscript && operator
+        }
+        WordPartKind::Escaped
+        | WordPartKind::SingleQuoted
+        | WordPartKind::AnsiC
+        | WordPartKind::CommandSubst(_)
+        | WordPartKind::Backquote
+        | WordPartKind::ProcessSubst(..)
+        | WordPartKind::BadSubstitution => false,
     }
 }
 
@@ -262,6 +311,22 @@ impl Shell {
         self.expand_subscript_by(text, Shell::expand_quoted)
     }
 
+    /// Does what [`Shell::expand_index`] does if the expansions in `text` run no commands that it
+    /// contains. Returns `None` if they could.
+    pub(crate) fn expand_harmless_index(
+        &mut self,
+        text: &[u8],
+    ) -> Result<Option<Bytes>, ArithError> {
+        let Some((chunk, word)) = parse_subscript(text) else {
+            return Ok(None);
+        };
+        if !is_harmless(&chunk, &word) {
+            return Ok(None);
+        }
+        self.expand_parsed(chunk, &word, Shell::expand_quoted)
+            .map(Some)
+    }
+
     fn expand_subscript_by<'t>(
         &mut self,
         text: &'t [u8],
@@ -270,14 +335,21 @@ impl Shell {
         if is_plain(text) {
             return Ok(Cow::Borrowed(text));
         }
-        let Some((mut chunk, word)) = parse_subscript(text) else {
+        let Some((chunk, word)) = parse_subscript(text) else {
             return Err(invalid_name(text));
         };
+        self.expand_parsed(chunk, &word, expand).map(Cow::Owned)
+    }
+
+    /// Expands `word`, a subscript that was parsed from text.
+    fn expand_parsed(
+        &mut self,
+        mut chunk: Chunk,
+        word: &Word,
+        expand: fn(&mut Shell, &Chunk, &Word) -> Exec<Bytes>,
+    ) -> Result<Bytes, ArithError> {
         chunk.charset = self.vars.charset();
-        self.within_subscript(|shell| match expand(shell, &chunk, &word) {
-            Ok(key) => Ok(Cow::Owned(key)),
-            Err(flow) => Err(shell.stop(flow)),
-        })
+        self.within_subscript(|shell| expand(shell, &chunk, word).map_err(|flow| shell.stop(flow)))
     }
 
     /// Reads `text`, a list in parentheses that was given as text, and expands what is in it, which

@@ -1299,3 +1299,53 @@ declare -A h=([a]="1" )
 0
 declare -A h=([a]="1" )
 ## END
+
+#### the subscript of an indexed array that unset gets as text is expanded
+i=1 x=y y=2 n=-1; b=(2 1); set -- p q
+try() { a=(0 1 2 3); unset "$1"; echo "$? ${!a[*]}"; }
+try 'a[$i]'; try 'a[${i}]'; try 'a["$i"]'; try 'a[$i+1]'; try 'a[$((i + 2))]'; try 'a[-$i]'; try 'a[$n]'
+try 'a[$x]'; try 'a[${b[0]}]'; try 'a[${b[i]}]'; try 'a[${#b[@]}]'; try 'a[${none:-3}]'; try 'a[$none]'
+try 'none[$i]'
+f() { local a=(7 8 9) i=2; unset 'a[$i]'; echo "${a[*]}"; }; a=(1 2 3); f; echo "${a[*]}"
+declare -n r=a; unset 'r[$i]'; echo "${!a[*]}"
+s=5 z=0; unset 's[$i]' 2> /dev/null; echo "$? $s"; unset 's[$z]'; echo "$? ${s-unset}"; s=5; unset 's[$none]'; echo "$? ${s-unset}"
+## STDOUT:
+0 0 2 3
+0 0 2 3
+0 0 2 3
+0 0 1 3
+0 0 1 2
+0 0 1 2
+0 0 1 2
+0 0 1 3
+0 0 1 3
+0 0 2 3
+0 0 1 3
+0 0 1 2
+0 1 2 3
+0 0 1 2 3
+7 8
+1 2 3
+0 2
+1 5
+0 unset
+0 unset
+## END
+
+#### a value in the subscript that unset gets does not stand for all elements
+a=(1 2 3) i=@
+(unset 'a[$i]') 2> /dev/null; i='*'; (unset 'a[$i]'; echo "${#a[@]}") 2> /dev/null | grep -v 3
+echo "${#a[@]}"
+## STDOUT:
+3
+## END
+
+#### unset with the keys of an associative array that have a meaning elsewhere
+declare -A h
+for k in 'a b' ']' '[' @ '*' "'" '"' '$' '\' 'a]b' '~' 'x=y' '$(echo no >&2)' '$k'; do
+  h=([z]=1); h[$k]=2; unset 'h[$k]'; echo -n "$? ${!h[*]} "
+  h[$k]=2; unset h["$k"]; echo "$? ${!h[*]}"
+done | sort | uniq -c | tr -s ' '
+## STDOUT:
+ 14 0 z 0 z
+## END
