@@ -1,7 +1,7 @@
 //! Running commands: lists, pipelines, compound commands, simple commands and functions.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -2632,56 +2632,85 @@ impl Shell {
     /// The environment a program started now gets: the exported variables. It is built
     /// again only after one of them may have changed.
     pub(crate) fn environment(&self) -> Rc<Strings> {
-        // The text of an exported function is not watched for changes.
-        if !self.exported_functions.is_empty() {
-            *self.environment.borrow_mut() = None;
-            return Rc::new(self.build_environment());
-        }
-        let stamp = self.vars.export_changes();
-        let cached = self.environment.borrow().clone();
-        if let Some((_, environment)) = cached.filter(|(cached, _)| *cached == stamp) {
-            debug_assert_eq!(
-                sorted(&environment),
-                sorted(&self.build_environment()),
-                "an exported variable changed unseen"
-            );
-            return environment;
-        }
-        let environment = Rc::new(self.build_environment());
-        *self.environment.borrow_mut() = Some((stamp, Rc::clone(&environment)));
-        environment
+        self.environment_with(None, &self.environment)
     }
 
     /// The environment that a program started now gets if it counts as being at `level`.
     pub(crate) fn environment_at(&self, level: ProgramLevel) -> Rc<Strings> {
-        let environment = self.environment();
-        if level == ProgramLevel::Below || self.vars.is_readonly("SHLVL") {
-            return environment;
+        match level {
+            ProgramLevel::Below => self.environment(),
+            ProgramLevel::OfShell => match self.level_of_shell() {
+                Some(level) => self.environment_with(Some(level), &self.environment_in_place),
+                None => self.environment(),
+            },
         }
-        let value = match self.vars.get("SHLVL").and_then(|var| var.value.as_ref()) {
+    }
+
+    /// The `SHLVL` for a program that stands for the shell, if it is another than that of any
+    /// program. The variable stays as it is: the shell goes on with it if the program does not
+    /// start.
+    fn level_of_shell(&self) -> Option<i64> {
+        let var = self.vars.get("SHLVL");
+        if var.is_some_and(|var| var.readonly) {
+            return None;
+        }
+        let value = match var.and_then(|var| var.value.as_ref()) {
             // There is no form for it in the environment.
-            Some(Value::Indexed(_) | Value::Assoc(_)) => return environment,
+            Some(Value::Indexed(_) | Value::Assoc(_)) => return None,
             Some(Value::Scalar(value)) => parse_int(value).unwrap_or(0),
             None => 0,
         };
-        // The variable stays as it is: the shell goes on with it if the program does not start. As
-        // in bash, the program gets it even if it is not exported.
-        let others = environment
-            .slices()
-            .filter(|entry| !entry.starts_with(b"SHLVL="));
-        let mut lowered = Strings::new();
-        others.for_each(|entry| lowered.push(&[entry]));
-        lowered.push(&[b"SHLVL=", &int_bytes(value.saturating_sub(1).max(0))]);
-        Rc::new(lowered)
+        Some(value.saturating_sub(1).max(0))
     }
 
-    fn build_environment(&self) -> Strings {
+    /// The environment with `level` as `SHLVL`, or with the variable if that is `None`. It is the
+    /// one in `kept` if that still holds, and is kept there if not.
+    fn environment_with(
+        &self,
+        level: Option<i64>,
+        kept: &RefCell<Option<KeptEnvironment>>,
+    ) -> Rc<Strings> {
+        // The text of an exported function is not watched for changes.
+        if !self.exported_functions.is_empty() {
+            *kept.borrow_mut() = None;
+            return Rc::new(self.build_environment(level));
+        }
+        let changes = self.vars.export_changes();
+        if let Some(kept) = &*kept.borrow()
+            // A level that is not exported changes without being counted.
+            && (kept.changes, kept.level) == (changes, level)
+        {
+            debug_assert_eq!(
+                sorted(&kept.strings),
+                sorted(&self.build_environment(level)),
+                "an exported variable changed unseen"
+            );
+            return Rc::clone(&kept.strings);
+        }
+        let strings = Rc::new(self.build_environment(level));
+        *kept.borrow_mut() = Some(KeptEnvironment {
+            changes,
+            level,
+            strings: Rc::clone(&strings),
+        });
+        strings
+    }
+
+    /// The exported variables and functions. With a `level`, that is `SHLVL`, which as in bash is
+    /// there even if the variable is not exported.
+    fn build_environment(&self, level: Option<i64>) -> Strings {
         let mut environment = Strings::new();
         for (name, value) in self.vars.for_programs() {
+            if level.is_some() && name == "SHLVL" {
+                continue;
+            }
             // Arrays stay behind: the environment has no form for them.
             if let Value::Scalar(value) = value {
                 environment.push(&[name.as_bytes(), b"=", value]);
             }
+        }
+        if let Some(level) = level {
+            environment.push(&[b"SHLVL=", &int_bytes(level)]);
         }
         // Functions go the way bash sends them, so that it and this shell read each
         // other's.
@@ -3352,6 +3381,16 @@ pub(crate) enum ProgramLevel {
     Below,
     /// The value that the shell was started with.
     OfShell,
+}
+
+/// An environment that was built for a program, for the next one.
+#[derive(Debug)]
+pub(crate) struct KeptEnvironment {
+    /// What [`Vars::export_changes`](crate::vars::Vars::export_changes) was.
+    changes: u64,
+    /// The `SHLVL` in it, if that is not the one of the variable.
+    level: Option<i64>,
+    strings: Rc<Strings>,
 }
 
 /// The arguments `args` as a program takes them.
