@@ -158,8 +158,10 @@ fn the_interrupt_key_leaves_alone_what_runs_in_the_background() {
 fn the_interrupt_key_ends_a_script_unless_its_program_makes_something_else_of_it() {
     let home = tempfile::tempdir().expect("a scratch directory");
     let typed = |text: &str, keys: &str| typed(home.path(), text, keys, "");
+    // A key that comes before the script waits for its program ends it at once.
     let shown = typed(
-        "sh -c 'trap \"exit 3\" INT; printf ready; while :; do sleep 0.05; done'; echo \"after $?\"",
+        "sh -c 'trap \"exit 3\" INT; while cat /proc/$PPID/task/*/status | grep -q \"^State:.[^S]\"; do :; done; \
+         printf ready; while :; do sleep 0.05; done'; echo \"after $?\"",
         "\x03",
     );
     assert_eq!(shown, "^Cafter 3\n[0]\nover\n");
