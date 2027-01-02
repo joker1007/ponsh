@@ -133,8 +133,9 @@ These options of bash are taken and listed, so that scripts go on, but change no
 - `physical`: Use `cd -P`.
 - `posix`: The rules are always those of bash, but an assignment in front of a special
   builtin, such as `:`, `eval` or `export`, stays after it, as POSIX asks, and in
-  `"${x:-'}'}"` the first brace ends the expansion. Turning it on turns on
-  `expand_aliases` too.
+  `"${x:-'}'}"` the first brace ends the expansion. That holds for what is read after
+  the option is set, not for the rest of its line or for functions defined before. Turning
+  it on turns on `expand_aliases` too.
 - `privileged`: It changes nothing.
 - `vi`: There is no vi mode.
 

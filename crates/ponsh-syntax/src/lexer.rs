@@ -1012,6 +1012,8 @@ impl<S: Text> Parser<S> {
                     ..
                 }
             );
+        // In the word of an expansion that is in quotes, also between double quotes there.
+        let in_word = in_operand || mode == Mode::OperandQuote;
         let quotes = matches!(
             mode,
             Mode::Normal
@@ -1227,6 +1229,15 @@ impl<S: Text> Parser<S> {
                             self.give_up_to(self.end, before);
                             Some(WordPartKind::BadSubstitution)
                         }
+                        // Single quotes can hide the start of an expansion and not its end, as in
+                        // `"${x:+'}$x${x:+'}"`. That does not matter either if the word is not used.
+                        Err(ParseError {
+                            kind: ParseErrorKind::Unterminated(_),
+                            ..
+                        }) if let (true, Some(brace)) = (in_word, self.brace) => {
+                            self.give_up_to(brace, before);
+                            Some(WordPartKind::BadSubstitution)
+                        }
                         found => found?,
                     }
                 }
@@ -1426,10 +1437,15 @@ impl<S: Text> Parser<S> {
                 // Like bash, find the closing brace first and read the content only up to
                 // it, so that nothing behind the brace decides how the expansion is read.
                 let brace = self.closing_brace(start + 2, quoting);
-                let (close, single_quotes) = match brace {
-                    Brace::Before(close, single_quotes) => (Some(close), single_quotes),
-                    Brace::Unknown => (None, self.single_quotes),
-                    Brace::Missing => return self.unterminated(start, "parameter expansion"),
+                let (close, single_quotes) = match (brace, self.brace) {
+                    // The brace of the expansion around this one is not the one of this.
+                    (Brace::Before(close, single_quotes), outer)
+                        if outer.is_none_or(|outer| close <= outer) =>
+                    {
+                        (Some(close), single_quotes)
+                    }
+                    (Brace::Unknown, None) => (None, self.single_quotes),
+                    _ => return self.unterminated(start, "parameter expansion"),
                 };
                 let outer = (self.end, self.brace, self.single_quotes);
                 self.end = close.unwrap_or(self.end);
@@ -1862,6 +1878,7 @@ impl<S: Text> Parser<S> {
             mem::take(&mut self.in_heredoc),
         );
         let single_quotes = self.single_quotes.take();
+        let brace = self.brace.take();
         let pending = mem::take(&mut self.pending);
         let position = (
             mem::replace(&mut self.position, Position::CommandStart),
@@ -1882,6 +1899,7 @@ impl<S: Text> Parser<S> {
         });
         (self.cond, self.regex, self.array, self.in_heredoc) = flags;
         self.single_quotes = single_quotes;
+        self.brace = brace;
         (self.position, self.prefixes, self.redirect_target) = position;
         self.text.resume(replacing);
         self.pending = pending;

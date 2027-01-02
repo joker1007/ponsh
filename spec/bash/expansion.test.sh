@@ -1011,3 +1011,29 @@ echo "${e:-'{}'}"
 '{'} it's
 '{}'
 ## END
+
+#### an expansion that single quotes leave open in a word that is not used
+a= b=B c=C
+echo "user=${a:+'}$a${a:+'}"; echo "${b:-it's} ${c:-don't}"; echo "${b:-'} ${c:-'} ${b:-'}|${b:-'}"
+f() { echo "${1:+'}$1${1:+'}"; }; f; f ""
+cat <<E
+user=${a:+'}$a${a:+'}
+${b:-it's} ${c:-don't}
+E
+## STDOUT:
+user=
+B
+B B
+
+
+user=
+B
+## END
+
+#### an expansion that single quotes leave open fails once its word is used
+a=A
+(echo "user=${a:+'}$a${a:+'}"; echo no) 2>/dev/null
+echo "status $?"
+## STDOUT:
+status 1
+## END
