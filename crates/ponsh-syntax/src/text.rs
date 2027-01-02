@@ -3,8 +3,10 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use crate::lexer::{Result, Token};
+use crate::ast::WordPartKind;
+use crate::lexer::{Mode, Result, Token};
 use crate::parser::Parser;
+use crate::span::Span;
 
 /// What the lexer reads.
 ///
@@ -56,6 +58,10 @@ pub(crate) trait Text: Sized {
 
     /// Notes that a group in braces has ended.
     fn close_brace(&mut self) {}
+
+    /// Notes the part of a word that was read in `mode`.
+    #[inline]
+    fn note(&mut self, _part: Span, _kind: &WordPartKind, _mode: Mode) {}
 
     /// Whether there may be more of the text than what is here.
     #[inline]

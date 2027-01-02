@@ -3,14 +3,13 @@
 
 use std::ffi::CString;
 use std::io;
-use std::iter::Peekable;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::str::Chars;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ponsh_history::{Duplicates, Entry, History, Keeping, Stage};
+use ponsh_syntax::PromptValue;
 use ponsh_sys::Interrupts;
 
 use crate::exec::Extent;
@@ -65,36 +64,36 @@ const DEFAULT_PROMPT: &str = "\\s\\$ ";
 /// The prompt before the further lines of a command in a shell whose `PS2` is not set.
 const DEFAULT_CONTINUATION: &str = "> ";
 
-/// The byte that the octal digit `first` and up to two more that follow it in `rest`
-/// stand for.
-fn octal_byte(first: char, rest: &mut Peekable<Chars<'_>>) -> Option<u8> {
-    let mut value = first.to_digit(8)?;
-    for _ in 0..2 {
-        let Some(digit) = rest.peek().and_then(|next| next.to_digit(8)) else {
-            break;
-        };
-        value = value * 8 + digit;
-        rest.next();
+/// The byte that an octal escape stands for, and how many digits it has. `text` is what is behind
+/// the backslash.
+fn octal_byte(text: &[u8]) -> Option<(u8, usize)> {
+    let digits = text.iter().take(3);
+    let digits = digits
+        .take_while(|byte| matches!(byte, b'0'..=b'7'))
+        .count();
+    if digits == 0 {
+        return None;
     }
     // As in bash, what does not fit a byte loses its high bit.
-    Some(value.to_le_bytes()[0])
+    let value = text[..digits]
+        .iter()
+        .fold(0_u8, |value, digit| (value << 3) | (digit - b'0'));
+    Some((value, digits))
 }
 
-/// The bytes that the octal escape whose first digit is `first`, and the octal escapes
-/// that follow it at once, stand for: together they may be one character. A byte that
-/// is zero is left out, as a text cannot hold it.
-fn octal_bytes(first: char, rest: &mut Peekable<Chars<'_>>) -> Vec<u8> {
-    let mut bytes: Vec<u8> = octal_byte(first, rest).into_iter().collect();
-    loop {
-        let mut ahead = rest.clone();
-        let next = (ahead.next() == Some('\\')).then(|| ahead.next()).flatten();
-        let Some(byte) = next.and_then(|digit| octal_byte(digit, &mut ahead)) else {
-            bytes.retain(|&byte| byte != 0);
-            return bytes;
-        };
-        bytes.push(byte);
-        *rest = ahead;
+/// A value as a prompt shows it: a control character would act on the terminal, or be the end
+/// of a command where the prompt runs one, and is written as a caret and a character. A tab
+/// stays, as in bash.
+fn visible(value: &[u8]) -> Bytes {
+    let mut shown = Bytes::with_capacity(value.len());
+    for &byte in value {
+        if byte.is_ascii_control() && byte != b'\t' {
+            shown.extend([b'^', byte ^ 0x40]);
+        } else {
+            shown.push(byte);
+        }
     }
+    shown
 }
 
 /// Whether the marks around what does not move the cursor are put into a prompt: they
@@ -105,38 +104,55 @@ pub(crate) enum Marks {
     Dropped,
 }
 
-/// What becomes of the values that the escapes of a prompt stand for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PromptValues {
-    /// The prompt is expanded afterwards, and what would mean something then is quoted.
-    Protected,
-    /// The prompt is not expanded: `shopt -u promptvars`.
-    Plain,
+/// A prompt whose escapes have been replaced.
+#[derive(Debug, Default)]
+struct DecodedPrompt {
+    text: Bytes,
+    /// What belongs into the text and is not to be expanded with it.
+    values: Vec<PromptValue>,
+}
+
+impl DecodedPrompt {
+    /// Puts a value at the end.
+    fn push_value(&mut self, text: Bytes) {
+        let at = self.text.len();
+        self.values.push(PromptValue { at, text });
+    }
+
+    /// The text with the values in it as they are.
+    fn filled(&self) -> Bytes {
+        let mut filled = Bytes::with_capacity(self.text.len());
+        let mut from = 0;
+        for value in &self.values {
+            filled.extend_from_slice(&self.text[from..value.at]);
+            filled.extend_from_slice(&value.text);
+            from = value.at;
+        }
+        filled.extend_from_slice(&self.text[from..]);
+        filled
+    }
 }
 
 /// The format, in the notation of `strftime`, of the time that the escape `escape` of a
 /// prompt stands for; `None` if it is not one for a time. The format of `\D{...}` is
 /// taken from `rest`.
-fn time_format(escape: char, rest: &mut Peekable<Chars<'_>>) -> Option<String> {
-    let format = match escape {
-        't' => "%H:%M:%S",
-        'T' => "%I:%M:%S",
-        '@' => "%I:%M %p",
-        'A' => "%H:%M",
-        'd' => "%a %b %d",
-        'D' if rest.peek() == Some(&'{') => {
-            rest.next();
+fn time_format<'p>(escape: u8, rest: &mut &'p [u8]) -> Option<&'p [u8]> {
+    Some(match escape {
+        b't' => b"%H:%M:%S",
+        b'T' => b"%I:%M:%S",
+        b'@' => b"%I:%M %p",
+        b'A' => b"%H:%M",
+        b'd' => b"%a %b %d",
+        b'D' => {
+            let format = rest.strip_prefix(b"{")?;
             // A format that is not closed reaches to the end, as in bash.
-            let format: String = rest.take_while(|next| *next != '}').collect();
-            return Some(if format.is_empty() {
-                "%X".to_owned()
-            } else {
-                format
-            });
+            let length = format.iter().position(|&byte| byte == b'}');
+            let (format, behind) = format.split_at(length.unwrap_or(format.len()));
+            *rest = behind.get(1..).unwrap_or_default();
+            if format.is_empty() { b"%X" } else { format }
         }
         _ => return None,
-    };
-    Some(format.to_owned())
+    })
 }
 
 impl Shell {
@@ -342,34 +358,36 @@ impl Shell {
     /// The text of the prompt in the variable `name`, or of `unset` if it is not set.
     fn prompt_or(&mut self, name: &str, unset: &str) -> String {
         let raw = self.variable(name);
-        let raw = raw.map_or_else(|| unset.to_owned(), |raw| lossy(&raw).into_owned());
-        self.expand_prompt(&raw, Marks::Kept)
+        let raw = raw.unwrap_or_else(|| unset.as_bytes().to_vec());
+        lossy(&self.expand_prompt(&raw, Marks::Kept)).into_owned()
     }
 
     /// The prompt that `raw` describes, which is what `${name@P}` gives too.
-    pub(crate) fn expand_prompt(&mut self, raw: &str, marks: Marks) -> String {
-        lossy(&self.expand_prompt_bytes(raw.as_bytes(), marks)).into_owned()
-    }
-
-    /// Does what [`Shell::expand_prompt`] does, and keeps the bytes that are no text.
-    pub(crate) fn expand_prompt_bytes(&mut self, raw: &[u8], marks: Marks) -> Bytes {
-        let values = if self.shopt("promptvars") {
-            PromptValues::Protected
-        } else {
-            PromptValues::Plain
-        };
-        let mut decoded = Bytes::new();
-        for chunk in raw.utf8_chunks() {
-            decoded.extend_from_slice(self.decode_prompt(chunk.valid(), marks, values).as_bytes());
-            decoded.extend_from_slice(chunk.invalid());
-        }
-        if values == PromptValues::Plain || !decoded.iter().any(|byte| b"$`\\".contains(byte)) {
-            return decoded;
+    pub(crate) fn expand_prompt(&mut self, raw: &[u8], marks: Marks) -> Bytes {
+        let expands = self.shopt("promptvars");
+        // A dollar sign that the escape made is not the start of an expansion.
+        let dollar: &[u8] = if expands { b"\\$" } else { b"$" };
+        let decoded = self.decode_prompt(raw, marks, dollar);
+        if !expands || !decoded.text.iter().any(|byte| b"$`\\".contains(byte)) {
+            return decoded.filled();
         }
         let outcome = self.outcome();
-        let expanded = self.interruptible(|shell| shell.expand_decoded_prompt(&decoded));
+        let options = self.parse_options();
+        // A value that means nothing wherever it stands needs no look at where that is.
+        let text = if decoded.values.iter().all(PromptValue::is_plain) {
+            Ok(decoded.filled())
+        } else {
+            ponsh_syntax::fill_prompt(&decoded.text, &decoded.values, options)
+        };
+        let expanded = match text {
+            Ok(text) => self.interruptible(|shell| shell.expand_decoded_prompt(&text)),
+            Err(error) => {
+                self.report(format_args!("syntax error: {error}"));
+                None
+            }
+        };
         self.restore_outcome(outcome);
-        expanded.unwrap_or(decoded)
+        expanded.unwrap_or_else(|| decoded.filled())
     }
 
     /// The expansion of `text`, a prompt whose escapes have been replaced. A syntax error in
@@ -393,109 +411,102 @@ impl Shell {
     }
 
     /// The working directory, with the home directory written as a tilde.
-    fn short_directory(&self) -> String {
-        let text = |name: &str| self.variable(name).map(|value| lossy(&value).into_owned());
-        let pwd = text("PWD").unwrap_or_default();
-        match text("HOME").filter(|home| !home.is_empty() && home != "/") {
-            Some(home) if pwd == home => "~".to_owned(),
-            Some(home) => match pwd.strip_prefix(&home).filter(|rest| rest.starts_with('/')) {
-                Some(rest) => format!("~{rest}"),
-                None => pwd,
-            },
-            None => pwd,
+    fn short_directory(&self) -> Bytes {
+        let pwd = self.variable("PWD").unwrap_or_default();
+        let home = self.variable("HOME").unwrap_or_default();
+        if home.is_empty() || home == b"/" {
+            return pwd;
+        }
+        match pwd.strip_prefix(home.as_slice()) {
+            Some(rest) if rest.is_empty() || rest.starts_with(b"/") => [b"~", rest].concat(),
+            _ => pwd,
         }
     }
 
-    fn decode_prompt(&self, raw: &str, marks: Marks, values: PromptValues) -> String {
-        let text = |name: &str| self.variable(name).map(|value| lossy(&value).into_owned());
-        let directory = || self.short_directory();
-        // What a variable or a directory name holds is text, not something to expand.
-        let protect = |value: &str| {
-            if values == PromptValues::Plain {
-                return value.to_owned();
-            }
-            let mut protected = String::with_capacity(value.len());
-            for character in value.chars() {
-                if matches!(character, '\\' | '$' | '`' | '"') {
-                    protected.push('\\');
-                }
-                protected.push(character);
-            }
-            protected
-        };
-        let time = |format: &str| {
+    /// Replaces the escapes in `raw`, and `\$` by `dollar` for a user who is not root.
+    fn decode_prompt(&self, raw: &[u8], marks: Marks, dollar: &[u8]) -> DecodedPrompt {
+        let time = |format: &[u8]| {
             let format = CString::new(format).ok()?;
             let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
             let now = i64::try_from(now.as_secs()).ok()?;
-            let written = ponsh_sys::format_time(&format, now)?;
-            Some(protect(&lossy(&written)))
+            ponsh_sys::format_time(&format, now)
         };
-        let mut out = String::with_capacity(raw.len());
-        let mut characters = raw.chars().peekable();
-        while let Some(character) = characters.next() {
-            if character != '\\' {
-                out.push(character);
+        let mut out = DecodedPrompt::default();
+        let mut rest = raw;
+        while let Some((&byte, behind)) = rest.split_first() {
+            rest = behind;
+            if byte != b'\\' {
+                out.text.push(byte);
                 continue;
             }
-            let Some(escape) = characters.next() else {
-                out.push('\\');
+            if let Some((byte, digits)) = octal_byte(rest) {
+                rest = &rest[digits..];
+                // A text cannot hold a byte that is zero.
+                out.text.extend(Some(byte).filter(|&byte| byte != 0));
+                continue;
+            }
+            let Some((&escape, behind)) = rest.split_first() else {
+                out.text.push(b'\\');
                 break;
             };
-            if let Some(format) = time_format(escape, &mut characters) {
-                out.push_str(&time(&format).unwrap_or_default());
+            rest = behind;
+            if let Some(format) = time_format(escape, &mut rest) {
+                // What the prompt itself says is shown as it is.
+                out.push_value(time(format).unwrap_or_default());
                 continue;
             }
             match escape {
-                'a' => out.push('\u{7}'),
-                'e' => out.push('\u{1b}'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                '[' | ']' if marks == Marks::Dropped => {}
-                '[' => out.push('\u{1}'),
-                ']' => out.push('\u{2}'),
-                's' => {
-                    let name = lossy(&self.name).into_owned();
-                    let name = name.rsplit('/').next().unwrap_or("ponsh");
-                    out.push_str(&protect(name.trim_start_matches('-')));
+                b'a' => out.text.push(0x07),
+                b'e' => out.text.push(0x1b),
+                b'n' => out.text.push(b'\n'),
+                b'r' => out.text.push(b'\r'),
+                b'[' | b']' if marks == Marks::Dropped => {}
+                b'[' => out.text.push(0x01),
+                b']' => out.text.push(0x02),
+                b's' => {
+                    let name = self.name.rsplit(|&byte| byte == b'/').next();
+                    let name = name.unwrap_or(b"ponsh");
+                    let dashes = name.iter().take_while(|&&byte| byte == b'-').count();
+                    out.push_value(visible(&name[dashes..]));
                 }
-                'u' => out.push_str(&protect(&text("USER").unwrap_or_else(|| "?".to_owned()))),
-                'h' | 'H' => {
-                    let host = std::fs::read_to_string("/proc/sys/kernel/hostname");
-                    let host = host.unwrap_or_else(|_| "localhost".to_owned());
-                    let host = host.trim();
-                    let short = host.split('.').next().unwrap_or(host);
-                    out.push_str(&protect(if escape == 'h' { short } else { host }));
+                b'u' => {
+                    let user = self.variable("USER");
+                    out.push_value(user.map_or_else(|| b"?".to_vec(), |user| visible(&user)));
                 }
-                'w' => out.push_str(&protect(&directory())),
-                'W' => {
-                    let directory = directory();
-                    let last = directory.rsplit('/').next().filter(|last| !last.is_empty());
-                    out.push_str(&protect(last.unwrap_or(&directory)));
+                b'h' | b'H' => {
+                    let host = std::fs::read("/proc/sys/kernel/hostname");
+                    let host = host.unwrap_or_else(|_| b"localhost".to_vec());
+                    let host = host.trim_ascii();
+                    let short = host.split(|&byte| byte == b'.').next().unwrap_or(host);
+                    out.push_value(visible(if escape == b'h' { short } else { host }));
                 }
-                // A dollar sign that the escape made is not the start of an expansion.
-                '$' if ponsh_sys::user_ids().1 == 0 => out.push('#'),
-                '$' => out.push_str(&protect("$")),
+                b'w' => out.push_value(visible(&self.short_directory())),
+                b'W' => {
+                    let directory = self.short_directory();
+                    let last = directory.rsplit(|&byte| byte == b'/').next();
+                    let last = last.filter(|last| !last.is_empty());
+                    out.push_value(visible(last.unwrap_or(&directory)));
+                }
+                b'$' if ponsh_sys::user_ids().1 == 0 => out.text.push(b'#'),
+                b'$' => out.text.extend_from_slice(dollar),
                 // The version of bash that the shell says it is: 5.2, and 5.2.0.
-                'v' | 'V' => {
+                b'v' | b'V' => {
                     let patched = BASH_VERSION.split('(').next().unwrap_or(BASH_VERSION);
                     let short = patched.rsplit_once('.').map_or(patched, |(short, _)| short);
-                    out.push_str(if escape == 'v' { short } else { patched });
+                    let version = if escape == b'v' { short } else { patched };
+                    out.text.extend_from_slice(version.as_bytes());
                 }
-                'j' => out.push_str(&self.jobs.iter().count().to_string()),
-                '!' | '#' => {
+                b'j' => {
+                    let jobs = self.jobs.iter().count();
+                    out.text.extend_from_slice(jobs.to_string().as_bytes());
+                }
+                b'!' | b'#' => {
                     let number = self.history.as_ref().map_or(0, History::len) + 1;
-                    out.push_str(&number.to_string());
-                }
-                '0'..='7' => {
-                    let bytes = octal_bytes(escape, &mut characters);
-                    out.push_str(&String::from_utf8_lossy(&bytes));
+                    out.text.extend_from_slice(number.to_string().as_bytes());
                 }
                 // One backslash, which the expansion that follows takes for a quote.
-                '\\' => out.push('\\'),
-                other => {
-                    out.push('\\');
-                    out.push(other);
-                }
+                b'\\' => out.text.push(b'\\'),
+                other => out.text.extend([b'\\', other]),
             }
         }
         out

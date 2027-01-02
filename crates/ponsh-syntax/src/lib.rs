@@ -16,6 +16,7 @@ mod alias;
 pub mod ast;
 mod dump;
 mod error;
+mod fill;
 mod lexer;
 pub mod lint;
 mod parser;
@@ -27,6 +28,7 @@ pub use alias::{AliasTable, Aliases, Expanded, Lines, Replacements, ReservedWord
 pub use ast::Script;
 pub use dump::dump;
 pub use error::{ParseError, ParseErrorKind};
+pub use fill::{PromptValue, fill_prompt};
 pub use parser::{
     ParseOptions, RESERVED_WORDS, parse, parse_expanding, parse_line, parse_prompt, parse_with,
     plain_text,

@@ -680,10 +680,6 @@ impl<S: Text> Parser<S> {
         if name_end == start && !(self.array && self.cur() == Some(b'[')) {
             return Ok(None);
         }
-        let literal = |from, to| WordPart {
-            span: Span::new(from, to),
-            kind: WordPartKind::Literal,
-        };
         let mut index = name_end;
         let mut brackets = None;
         if self.byte(index) == Some(b'[') {
@@ -933,14 +929,6 @@ impl<S: Text> Parser<S> {
         let mut literal = self.pos;
         // Nesting of parentheses or brackets that belong to the word itself.
         let mut depth = 0_u32;
-        let flush = |parts: &mut Vec<WordPart>, from: usize, to: usize| {
-            if from < to {
-                parts.push(WordPart {
-                    span: Span::new(from, to),
-                    kind: WordPartKind::Literal,
-                });
-            }
-        };
 
         // Whether an odd number of single quotes that stand for themselves came before.
         let mut single = false;
@@ -966,7 +954,7 @@ impl<S: Text> Parser<S> {
                 },
                 Mode::Normal => {
                     if matches!(byte, b'<' | b'>') && self.at(1) == Some(b'(') {
-                        flush(parts, literal, start);
+                        self.flush(mode, parts, literal, start);
                         let direction = if byte == b'<' {
                             ProcessDirection::In
                         } else {
@@ -1086,7 +1074,7 @@ impl<S: Text> Parser<S> {
                 }
                 b'\\' => match self.backslash(mode) {
                     Backslash::Continuation => {
-                        flush(parts, literal, start);
+                        self.flush(mode, parts, literal, start);
                         self.skip_continuation();
                         literal = self.pos;
                         continue;
@@ -1170,11 +1158,10 @@ impl<S: Text> Parser<S> {
             };
             match kind {
                 Some(kind) => {
-                    flush(parts, literal, start);
-                    parts.push(WordPart {
-                        span: Span::new(start, self.pos),
-                        kind,
-                    });
+                    self.flush(mode, parts, literal, start);
+                    let span = Span::new(start, self.pos);
+                    self.text.note(span, &kind, mode);
+                    parts.push(WordPart { span, kind });
                     literal = self.pos;
                 }
                 None => self.pos = start + 1,
@@ -1184,8 +1171,17 @@ impl<S: Text> Parser<S> {
         if depth > 0 && mode == Mode::Normal {
             return self.unterminated(word_start, "pattern group");
         }
-        flush(parts, literal, self.pos);
+        self.flush(mode, parts, literal, self.pos);
         Ok(())
+    }
+
+    /// Ends the plain text from `from` up to `to`, if there is any.
+    fn flush(&mut self, mode: Mode, parts: &mut Vec<WordPart>, from: usize, to: usize) {
+        if from < to {
+            let part = literal(from, to);
+            self.text.note(part.span, &part.kind, mode);
+            parts.push(part);
+        }
     }
 
     /// Whether a blank is before `index`, in text that starts at `start`. Line breaks that join
@@ -1814,6 +1810,14 @@ impl<S: Text> Parser<S> {
             delimiter: text,
         });
         index
+    }
+}
+
+/// A part of a word that is plain text.
+fn literal(from: usize, to: usize) -> WordPart {
+    WordPart {
+        span: Span::new(from, to),
+        kind: WordPartKind::Literal,
     }
 }
 

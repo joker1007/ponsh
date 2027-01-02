@@ -277,6 +277,23 @@ line break, a carriage return, a bell and Escape.
 .IP \(bu 2
 \f[B]\(rs[\f[R], \f[B]\(rs]\f[R]: Go around what does not move the
 cursor, such as colors.
+.PP
+The user, the host, the directory and the name of the shell are text,
+also in the commands of a prompt: the shell runs and expands nothing in
+them.
+A control character in them stands as a caret and a character, such as
+\f[B]\(haJ\f[R] for a line break.
+.PP
+A command that reads its arguments or its input as a program, such as
+\f[B]eval\f[R], \f[B]sh \-c\f[R] or \f[B]awk\f[R], can still run a part
+of such a name.
+Do not write these escapes into a program.
+Take the directory from \f[B]$PWD\f[R] there, as in
+\f[B]sh \-c \(aqbasename \(dq$PWD\(dq\(aq\f[R].
+In single quotes and in a here\-document with a quoted delimiter, a
+backslash stands before \f[B]$\f[R], a backquote, a double quote and a
+backslash of the name, and in single quotes an underscore in the place
+of a single quote.
 .SH COLORS
 \f[B]PONSH_COLORS\f[R] changes the colors.
 It has names with the numbers of a style of the terminal, separated by

@@ -1411,10 +1411,7 @@ impl Shell {
                     "u" => change(value, CaseChange::Upper, CaseScope::First),
                     "L" => change(value, CaseChange::Lower, CaseScope::All),
                     "E" => value.map(|text| escape::unescape(text, Dialect::AnsiC, charset).0),
-                    "P" => value.map(|text| {
-                        self.expand_prompt(&lossy(text), Marks::Dropped)
-                            .into_bytes()
-                    }),
+                    "P" => value.map(|text| self.expand_prompt(text, Marks::Dropped)),
                     // An element has no attributes of its own.
                     "a" | "A"
                         if !param.indirect
