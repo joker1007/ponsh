@@ -172,6 +172,20 @@ fn the_interrupt_key_ends_a_script_unless_its_program_makes_something_else_of_it
     assert_eq!(shown, "[130]\nover\n");
 }
 
+/// The key may come after `read` has looked for it and before it waits. That is a matter of
+/// chance, and likely only on a busy machine.
+#[test]
+fn the_interrupt_key_ends_a_read_that_has_changed_the_terminal() {
+    let home = tempfile::tempdir().expect("a scratch directory");
+    for (options, echo) in [("-s", ""), ("-n 5", "^C"), ("-d x", "^C"), ("-s -t 30", "")] {
+        for _ in 0..10 {
+            let text = format!("read {options} -p ready x; echo no");
+            let shown = typed(home.path(), &text, "\x03", "");
+            assert_eq!(shown, format!("{echo}[130]\nover\n"), "{options}");
+        }
+    }
+}
+
 #[test]
 fn the_quit_key_ends_the_program_and_not_the_script() {
     let home = tempfile::tempdir().expect("a scratch directory");
