@@ -30,15 +30,26 @@ fn output(script: &str) -> String {
 
 #[test]
 fn a_wait_loses_no_child() {
-    // They end at any moment: while the trap runs, several at once, before the wait.
-    for round in 0..20 {
+    let count = |round: u32, sleep: &str| {
         let script = format!(
             "RANDOM={round}
             trap 't; x=$(/bin/echo); /bin/sleep 0.00$((RANDOM % 9))' CHLD
-            for i in 1 2 3 4 5 6 7 8; do /bin/sleep 0.0$((RANDOM % 5)) & done
+            for i in 1 2 3 4 5 6 7 8; do /bin/sleep {sleep}$((RANDOM % 5)) & done
             wait; echo $n"
         );
-        assert_eq!(output(&script), "8\n", "round {round}");
+        let count = output(&script);
+        count.trim_end().parse::<u32>().expect("a number")
+    };
+    // They end at any moment: while the trap runs, several at once, before the wait. Where one
+    // ends before the wait, the trap runs for its own children too, as in bash, so how often it
+    // runs depends on how fast the machine is.
+    for round in 0..20 {
+        let count = count(round, "0.0");
+        assert!(count >= 8, "round {round}: {count}");
+    }
+    // Here all end during the wait, which leaves out those of the trap.
+    for round in 0..5 {
+        assert_eq!(count(round, "0.3"), 8, "round {round}");
     }
 }
 
