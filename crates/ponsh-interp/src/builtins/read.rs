@@ -601,7 +601,9 @@ impl Typing {
             .filter_map(|signal| {
                 let before = ponsh_sys::disposition(signal)?;
                 let deadly = matches!(before, Disposition::Default | Disposition::Held);
-                (deadly && ponsh_sys::catch_signal(signal).is_ok()).then_some((signal, before))
+                // This way they end a wait also if they come just before it. QUIT does not, which
+                // is held only in a subshell of a shell with a trap for it.
+                (deadly && ponsh_sys::catch_ending(signal).is_ok()).then_some((signal, before))
             })
             .collect();
     }
@@ -610,7 +612,7 @@ impl Typing {
     fn release(&mut self) {
         for (signal, before) in std::mem::take(&mut self.held) {
             let _ = ponsh_sys::set_disposition(signal, before);
-            if ponsh_sys::is_pending(signal) {
+            if ponsh_sys::release_ending(signal) {
                 let _ = ponsh_sys::set_terminal_modes(self.fd, &self.modes);
                 let _ = ponsh_sys::kill(ponsh_sys::pid(), signal);
             }
