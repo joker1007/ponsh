@@ -304,3 +304,48 @@ SECONDS=3+4 "$BASH" -c '/usr/bin/env | grep ^SECONDS='
 0
 SECONDS=3+4
 ## END
+
+#### with set -a only declare with a value exports SECONDS and RANDOM
+show() { declare -p $1 | sed 's/=.*//'; }
+set -a; SECONDS=5; read SECONDS <<< 4; printf -v SECONDS 3; for SECONDS in 1; do :; done; ((SECONDS=3)); declare SECONDS; show SECONDS
+(readonly SECONDS=5; show SECONDS); (declare SECONDS=5; show SECONDS; /usr/bin/env | grep ^SECONDS=); (typeset RANDOM=5; show RANDOM)
+f() { declare -g SECONDS=6; }; (f; /usr/bin/env | grep ^SECONDS=); (declare SECONDS+=5; show SECONDS)
+f() { local SECONDS=5; }; f; show SECONDS
+## STDOUT:
+declare -i SECONDS
+declare -ir SECONDS
+declare -ix SECONDS
+SECONDS=5
+declare -ix RANDOM
+SECONDS=6
+declare -ix SECONDS
+declare -i SECONDS
+## END
+
+#### programs get SECONDS from the environment as it is until something is assigned
+# With this variable, bash makes the environment for programs anew at the start.
+unset LC_ALL
+for command in 'f() { local SECONDS=3; }; f' 'f() { local SECONDS; }; f' 'SECONDS=3 true' 'SECONDS+=2 true' 'export SECONDS' 'declare SECONDS' 'readonly SECONDS' ': $SECONDS' 'SECONDS=6' 'SECONDS+=2'; do
+  SECONDS=5x "$BASH" -c "$command; /usr/bin/env | grep ^SECONDS="
+done
+SECONDS=33 "$BASH" -c 'sleep 1.1; f() { local SECONDS; }; f; /usr/bin/env | grep ^SECONDS='
+## STDOUT:
+SECONDS=5x
+SECONDS=5x
+SECONDS=5x
+SECONDS=5x
+SECONDS=5x
+SECONDS=5x
+SECONDS=5x
+SECONDS=5x
+SECONDS=6
+SECONDS=0
+SECONDS=33
+## END
+
+#### declare -A keeps SECONDS as an element
+SECONDS=7; declare -A SECONDS; declare -p SECONDS; declare -A RANDOM; echo ${#RANDOM[@]}
+## STDOUT:
+declare -Ai SECONDS=([0]="7" )
+1
+## END

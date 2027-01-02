@@ -3259,7 +3259,7 @@ impl Shell {
         if let Some(computed) = self.computed(&name).filter(|found| found.is_array()) {
             return self.assign_computed_elements(computed, items);
         }
-        self.read_live(&name);
+        self.store_live(&name);
         let associative = matches!(
             self.vars.get(&name).and_then(|var| var.value.as_ref()),
             Some(Value::Assoc(_))

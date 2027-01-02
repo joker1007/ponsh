@@ -3041,12 +3041,29 @@ fn declare_operand(
     }
     // As in bash, this reads the variable, but `export` and `readonly` assign the value first.
     let assigns_first = operand.value.is_some() && matches!(command, b"export" | b"readonly");
-    if !assigns_first {
+    let is_exported = shell.vars.get(name).is_some_and(|var| var.exported);
+    if set.indexed
+        || set.associative
+        || clear.integer
+        || operand.subscript.is_some()
+        || matches!(operand.value, Some(Rhs::Array(_)))
+        || (set.exported && !is_exported && !assigns_first)
+    {
+        shell.store_live(name);
+    } else if !assigns_first {
         shell.read_live(name);
     }
+    let gives_value = operand.value.is_some();
     let declared = declare_variable(shell, command, &mut operand, set, clear);
     if assigns_first {
         shell.read_live(name);
+    } else if gives_value
+        && shell.options.allexport
+        && declared == Ok(true)
+        && shell.vars.is_live(name)
+    {
+        // As in bash, this is for `declare`, and not for a plain assignment.
+        shell.vars.set_exported(name, true);
     }
     if swapped {
         shell.vars.swap_global(name);

@@ -5,9 +5,10 @@
 //! other variable, and one without the mark is a variable like any other: that of a function, the
 //! one in front of a command, and one that is assigned after `unset`.
 //!
-//! The table has the value that was assigned last. What a script has read since matters only for
-//! the next assignment, as in bash: `SECONDS` takes expressions, and `+=` adds to the number that
-//! was read. [`Shell::settle_live`] brings that into the table.
+//! The table has the value that was assigned last, or the text from the environment, and programs
+//! get that. What a script has read since matters only for the next assignment, as in bash:
+//! `SECONDS` takes expressions, and `+=` adds to the number that was read. [`Shell::settle_live`]
+//! brings that into the table.
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -147,8 +148,7 @@ impl Shell {
         }
     }
 
-    /// Takes the number that was last read from the live variable `name`, if none was assigned
-    /// since.
+    /// The number that was last read from the live variable `name`, if none was assigned since.
     fn last_read(&self, name: &str) -> Option<i64> {
         let reads = self.live.reads();
         if name == RANDOM {
@@ -175,10 +175,19 @@ impl Shell {
         var.value = Some(Value::Scalar(int_bytes(number)));
     }
 
-    /// Reads the variable `name` if it is live, and has the table know the value. It is for what
-    /// bash does with a variable only after it has read it.
+    /// Reads the variable `name` if it is live. It is for what bash does with a variable only after
+    /// it has read it. What programs get stays as it is.
     #[inline]
-    pub(crate) fn read_live(&mut self, name: &str) {
+    pub(crate) fn read_live(&self, name: &str) {
+        if self.vars.is_live(name) {
+            self.live_number(name);
+        }
+    }
+
+    /// Reads the variable `name` if it is live, and puts the number into the table, for what goes on
+    /// from there: an array, the sum of `+=`, or the first value for programs.
+    #[inline]
+    pub(crate) fn store_live(&mut self, name: &str) {
         if self.vars.is_live(name) {
             self.live_number(name);
             self.settle_live(name);
@@ -212,7 +221,7 @@ impl Shell {
         if subscript.is_some() || route == Route::Reference {
             // With a subscript, it becomes an array, which is none of this any more. Through a
             // reference, bash reads it first.
-            self.read_live(name);
+            self.store_live(name);
         } else {
             self.settle_live(name);
         }
@@ -267,6 +276,10 @@ impl Shell {
             return;
         }
         if append {
+            // What was read still counts for the variable that comes back.
+            let reads = self.live.reads();
+            self.settle_live(name);
+            self.live.restore(reads);
             self.vars.entry(name).live = false;
         } else {
             self.vars.remove(name);
