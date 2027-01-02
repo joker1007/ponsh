@@ -1,6 +1,7 @@
 //! Jobs: the commands the shell started and has not forgotten, and how it starts them,
 //! waits for them and hands them the terminal.
 
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::io;
 
@@ -12,7 +13,7 @@ use ponsh_sys::{
 use crate::exec::read_to_end;
 use crate::redirect::FIRST_PRIVATE_FD;
 use crate::shell::{Exec, Flow, Shell};
-use crate::util::describe;
+use crate::util::{Bytes, describe};
 
 /// How many statuses of ended background commands are kept for `wait` to ask for.
 const MAX_FINISHED: usize = 1024;
@@ -35,6 +36,16 @@ const SHELL_SIGNALS: [i32; 6] = [
 
 /// How a process ends that dies of the interrupt key.
 const INTERRUPTED: WaitStatus = WaitStatus::Signaled(ponsh_sys::SIGINT);
+
+/// How deep `eval`, `.` and the like may be within each other before the shell takes them for
+/// something that repeats itself.
+const MOST_NESTED: u32 = 4;
+
+/// Whether one of `names` is there more than once.
+fn has_repeats<'a>(mut names: impl Iterator<Item = &'a Bytes>) -> bool {
+    let mut seen = HashSet::new();
+    !names.all(|name| seen.insert(name))
+}
 
 /// What the processes of a command in the foreground made of the interrupt key. It is known in
 /// which order they ended only as far as the shell had to wait for them.
@@ -1033,8 +1044,12 @@ impl Shell {
                     };
                     let _ = ponsh_sys::write_all(ponsh_sys::STDERR, text.as_bytes());
                 }
-                // The interrupt key ends the whole command line, not the one program.
-                if self.interactive && signal == ponsh_sys::SIGINT {
+                // The interrupt key ends the whole command line, not the one program. As in bash,
+                // with a trap for it the line goes on, unless that might never end.
+                if self.interactive
+                    && signal == ponsh_sys::SIGINT
+                    && (!self.traps.contains_key("INT") || self.may_repeat())
+                {
                     // The shell may have got the signal as well, which must not end the
                     // next line too.
                     if self.is_interrupted() {
@@ -1059,6 +1074,19 @@ impl Shell {
             return Err(self.end_as_interrupted(statuses.len()));
         }
         Ok(statuses)
+    }
+
+    /// Whether what runs may be run again and again, so that ending one program would not end it.
+    /// Unlike in bash, that is not only so right in a loop, but also in what it calls, and where
+    /// commands repeat themselves without one.
+    fn may_repeat(&self) -> bool {
+        self.loops_running > 0
+            || self.calls_back
+            || has_repeats(self.call_stack.iter().map(|function| &function.name))
+            || has_repeats(self.sources.iter().map(|source| &source.path))
+            // Whatever else repeats itself gets deep sooner or later, as `eval` of a text that
+            // has itself evaluated.
+            || self.trace_depth > MOST_NESTED
     }
 
     /// Ends a script as the interrupt key does without job control, when it has ended a job of

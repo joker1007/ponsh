@@ -289,8 +289,10 @@ fn startup_files(shell: &Shell) -> Vec<PathBuf> {
 /// The file of the system that login shells of every kind read.
 const SYSTEM_PROFILE: &str = "/etc/profile";
 
-/// Whether the shell was started by the server of ssh to run a command. The programs of a
-/// session have the variable too, but not a shell that is the first one.
+/// Whether the shell seems to be started by the server of ssh to run a command: it is the first
+/// one of a session. The programs of a session have `SSH_CLIENT` too, but mostly a higher `SHLVL`.
+/// A shell that counts as in the place of the first one cannot be told from it, as in
+/// `exec ponsh -c ...` or `$(ponsh -c ...)`, and reads the files once more.
 pub(crate) fn is_run_by_ssh(shell: &Shell) -> bool {
     shell.variable("SSH_CLIENT").is_some() && shell.variable("SHLVL").as_deref() == Some(b"1")
 }

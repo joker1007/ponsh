@@ -243,6 +243,142 @@ fn the_interrupt_key_ends_the_line_if_it_ends_any_part_of_a_pipeline() {
     assert!(!terminal.unseen().contains("not:1"));
 }
 
+/// A program that says so once it runs, and then waits.
+const WAITING: &str = "sh -c 'printf \"<%s>\" up > /dev/tty; exec sleep 30'";
+
+#[test]
+fn a_line_goes_on_after_the_interrupt_key_where_there_is_a_trap_for_it() {
+    let home = home();
+    let sourced = format!("{WAITING}\necho in:$?\n");
+    std::fs::write(home.path().join("sourced"), sourced).expect("the file is written");
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("trap 'echo trapped' INT\r");
+    terminal.expect(PROMPT);
+    for (line, shown) in [
+        ("{}; echo \"<$?|${PIPESTATUS[*]}>\"", "<130|130>"),
+        // The status is that of the last one, whatever the others have died of.
+        ("{} | :; echo \"<$?|${PIPESTATUS[*]}>\"", "<0|130 0>"),
+        (": | {}; echo \"<$?|${PIPESTATUS[*]}>\"", "<130|0 130>"),
+        ("! {}; echo \"<$?>\"", "<0>"),
+        ("{} || echo or:$?", "or:130"),
+        ("if {}; then :; else echo else:$?; fi", "else:130"),
+        ("({}; echo not reached); echo \"<$?>\"", "<130>"),
+        ("{ {}; echo in:$?; }", "in:130"),
+        ("f() { {}; echo in:$?; }; f", "in:130"),
+        ("eval \"{}; echo in:\\$?\"", "in:130"),
+        (". ./sourced", "in:130"),
+        ("trap : INT; {}; echo \"<$?>\"", "<130>"),
+    ] {
+        let program = if line.starts_with("eval") {
+            WAITING.replace('"', "\\\"")
+        } else {
+            WAITING.to_owned()
+        };
+        terminal.send(&format!("{}\r", line.replace("{}", &program)));
+        terminal.expect("<up>");
+        terminal.send(CTRL_C);
+        // The line starts below what the terminal shows for the key.
+        terminal.expect(&format!("^C\r\n{shown}\r\n"));
+        terminal.expect(PROMPT);
+    }
+    // A job that was stopped is no different.
+    terminal.send(&format!(
+        "sh -c 'kill -STOP $$; {}'\r",
+        &WAITING[7..WAITING.len() - 1]
+    ));
+    terminal.expect("Stopped");
+    terminal.expect(PROMPT);
+    terminal.send("fg; echo \"<$?>\"\r");
+    terminal.expect("<up>");
+    terminal.send(CTRL_C);
+    terminal.expect("^C\r\n<130>\r\n");
+    terminal.expect(PROMPT);
+    let output = String::from_utf8_lossy(terminal.session.output()).into_owned();
+    // The key reached the program alone.
+    assert!(!output.contains("\ntrapped"), "{output:?}");
+    assert!(!output.contains("\nnot reached"), "{output:?}");
+}
+
+#[test]
+fn the_interrupt_key_ends_a_loop_where_there_is_a_trap_for_it() {
+    let home = home();
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("trap 'echo trapped' INT\r");
+    terminal.expect(PROMPT);
+    for line in [
+        "while :; do {}; done",
+        "while :; do {} | :; done",
+        "until {}; do :; done",
+        "for i in 1 2; do {} || :; done",
+        "for ((;;)); do ({}); done",
+        "select x in a; do {}; done <<< 1",
+        "f() { while :; do {}; done; }; f",
+        "f() { {}; }; while :; do f; done",
+    ] {
+        terminal.send(&format!(
+            "{}; echo not reached\r",
+            line.replace("{}", WAITING)
+        ));
+        terminal.expect("<up>");
+        terminal.send(CTRL_C);
+        terminal.expect(PROMPT);
+        terminal.run("echo \"<$?|${PIPESTATUS[*]}>\"", "<130|130>");
+    }
+    assert!(!String::from_utf8_lossy(terminal.session.output()).contains("\nnot reached"));
+}
+
+#[test]
+fn the_interrupt_key_ends_a_repetition_without_a_loop_where_there_is_a_trap_for_it() {
+    let home = home();
+    std::fs::write(home.path().join("again"), format!("{WAITING}\n. ./again\n"))
+        .expect("the file is written");
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("trap 'echo trapped' INT\r");
+    terminal.expect(PROMPT);
+    std::fs::write(home.path().join("waits"), WAITING).expect("the file is written");
+    terminal.send("waits='sh ./waits'\r");
+    terminal.expect(PROMPT);
+    // How often the key may be needed: a first call may yet be the only one.
+    for (line, keys) in [
+        ("f() { {}; f; }; f", 2),
+        ("f() { {} && :; f; }; f", 2),
+        ("f() { false || { {}; f; }; }; f", 2),
+        ("f() { {}; g; }; g() { {}; f; }; f", 3),
+        ("f() { {}; eval f; }; f", 2),
+        (". ./again", 2),
+        ("mapfile -C \"$waits #\" -c 1 a < <(yes)", 1),
+        // Nothing tells that this one is the same each time, but it gets deep.
+        (
+            "again='eval \"$waits\"; eval \"$again\"'; eval \"$again\"",
+            4,
+        ),
+    ] {
+        terminal.send(&format!(
+            "{}; echo not reached\r",
+            line.replace("{}", WAITING)
+        ));
+        for _ in 0..keys {
+            terminal.expect("<up>");
+            terminal.send(CTRL_C);
+        }
+        terminal.expect(PROMPT);
+        terminal.run("echo \"<$?>\"", "<130>");
+    }
+    // A completion function is no command line, but waits for its programs too.
+    terminal.send(&format!("c() {{ {WAITING}; c; }}; complete -F c cmd\r"));
+    terminal.expect(PROMPT);
+    terminal.send("cmd none\t");
+    for _ in 0..2 {
+        terminal.expect("<up>");
+        terminal.send(CTRL_C);
+    }
+    // The line that is edited is shown again.
+    terminal.expect("cmd");
+    terminal.send("\x15echo \"<$((40 + 2))>\"\r");
+    terminal.expect("\n<42>");
+    assert!(!String::from_utf8_lossy(terminal.session.output()).contains("\nnot reached"));
+}
+
 #[test]
 fn a_program_is_stopped_and_continued() {
     let home = home();

@@ -594,6 +594,8 @@ pub struct Shell {
     pub(crate) loop_depth: u32,
     /// How many loops run, also those around the function that does.
     pub(crate) loops_running: u32,
+    /// Whether `mapfile` runs its callback, which it does once for so many lines.
+    pub(crate) calls_back: bool,
     /// How many `.` files are being read.
     pub(crate) source_depth: u32,
     /// The directories of `pushd`, most recent last. The current directory is not in it.
@@ -629,9 +631,10 @@ pub struct Shell {
     pub(crate) original_group: Option<Pid>,
     /// The modes the terminal was in when the shell became interactive.
     pub(crate) modes: Option<ponsh_sys::TerminalModes>,
-    /// Whether the next simple command, if it is a program, takes the place of this
-    /// process, which is a subshell made to run nothing else.
-    pub(crate) replace_next: bool,
+    /// How the next simple command is started, if it is a program.
+    pub(crate) next_spawn: crate::exec::Spawn,
+    /// What this process was made for.
+    pub(crate) enclosure: crate::exec::Enclosure,
     /// What the builtin of a command substitution that runs without a subshell has
     /// written; `None` while builtins write to standard output.
     pub(crate) captured: RefCell<Option<Bytes>>,
@@ -768,6 +771,7 @@ impl Shell {
             getopts_state: crate::builtins::GetoptsState::default(),
             loop_depth: 0,
             loops_running: 0,
+            calls_back: false,
             source_depth: 0,
             dir_stack: Vec::new(),
             history: None,
@@ -785,7 +789,8 @@ impl Shell {
             other_options: crate::builtins::OTHER_SET_OPTIONS.iter().copied().collect(),
             other_shopts: crate::builtins::OTHER_SHOPTS.iter().copied().collect(),
             modes: None,
-            replace_next: false,
+            next_spawn: crate::exec::Spawn::default(),
+            enclosure: crate::exec::Enclosure::default(),
             captured: RefCell::new(None),
             capturing: None,
             environment: RefCell::new(None),

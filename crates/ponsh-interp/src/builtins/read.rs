@@ -1147,7 +1147,10 @@ fn read_lines(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
                 b" ",
                 &quoted,
             ];
-            shell.run_text(&command.concat())?;
+            let outer = std::mem::replace(&mut shell.calls_back, true);
+            let ran = shell.run_text(&command.concat());
+            shell.calls_back = outer;
+            ran?;
         }
         if let Err(end) = shell.assign(&name, Some(subscript.as_bytes()), line, false) {
             input.give_back(shell);

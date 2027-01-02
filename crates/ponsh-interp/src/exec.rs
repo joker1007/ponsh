@@ -32,7 +32,7 @@ use crate::shell::{
     Chunk, Commands, Exec, Flow, Function, Interrupted, Position, Shell, TrapStatus,
 };
 use crate::targets::{Assigned, Referent, is_seen_as_element, is_seen_to_unset};
-use crate::util::{Bytes, c_string, describe, lossy, parse_int};
+use crate::util::{Bytes, c_string, describe, int_bytes, lossy, parse_int};
 use crate::vars::{Hidden, Temporary, Value};
 
 /// How deep function calls may nest. The interpreter recurses for each call, so this bounds
@@ -127,7 +127,23 @@ enum ErrTrap {
 enum Place {
     /// At the end of the argument of `-c`, where nothing comes after it.
     End,
+    /// At the end of a subshell, which a program there stands for as far as `SHLVL` goes.
+    EndOfSubshell,
+    /// The same, but only for a program without redirections.
+    PlainEndOfSubshell,
     Amid,
+}
+
+impl Place {
+    /// What is left of it for a command with `before` in front of it: as in bash, nothing stands
+    /// for the shell right after a `&`.
+    fn after(self, before: Option<&ListItem>) -> Self {
+        if before.is_some_and(|item| item.background) {
+            Self::Amid
+        } else {
+            self
+        }
+    }
 }
 
 /// Where a process that is made for one command gets its standard input from.
@@ -340,11 +356,14 @@ impl Shell {
                     if let Some(position) = &mut self.position {
                         position.enter(&chunk);
                     }
-                    let last = extent == Extent::TopLevel && reader.is_at_end();
-                    let ran = if last && self.command_string {
-                        self.run_last_line(&chunk, &script.items)
-                    } else {
-                        self.run_list(&chunk, &script.items)
+                    let ran = match extent {
+                        Extent::TopLevel if self.command_string && reader.is_at_end() => {
+                            self.run_last_line(&chunk, &script.items)
+                        }
+                        Extent::Substitution if reader.is_at_end() => {
+                            self.run_list_to(&chunk, &script.items, Place::PlainEndOfSubshell)
+                        }
+                        _ => self.run_list(&chunk, &script.items),
                     };
                     match ran {
                         Ok(()) => {}
@@ -392,20 +411,70 @@ impl Shell {
             return Ok(());
         };
         self.run_list(chunk, before)?;
-        // As in bash, it does not do so right after a `&`, nor at the end of an `&&` or `||` with
-        // something before it on the line.
-        let given_up = match before.last() {
-            Some(before) => !before.background && last.list.rest.is_empty(),
-            None => true,
+        // As in bash, it does not do so at the end of an `&&` or `||` with something before it on
+        // the line.
+        let place = if before.is_empty() || last.list.rest.is_empty() {
+            Place::End
+        } else {
+            Place::Amid
         };
-        if last.background || !given_up {
-            return self.run_list(chunk, std::slice::from_ref(last));
+        self.run_item_at(chunk, last, place.after(before.last()))
+    }
+
+    /// Runs `items`, with the last of which the shell is at `place`.
+    fn run_list_to(&mut self, chunk: &Chunk, items: &[ListItem], place: Place) -> Exec {
+        let Some((last, before)) = items.split_last() else {
+            return Ok(());
+        };
+        self.run_list(chunk, before)?;
+        self.run_item_at(chunk, last, place.after(before.last()))
+    }
+
+    fn run_item_at(&mut self, chunk: &Chunk, item: &ListItem, place: Place) -> Exec {
+        if item.background {
+            return self.run_list(chunk, std::slice::from_ref(item));
         }
-        self.run_and_or_at(chunk, &last.list, Place::End)?;
+        self.run_and_or_at(chunk, &item.list, place)?;
         if self.traps_armed {
             self.run_pending_traps()?;
         }
         Ok(())
+    }
+
+    /// Says how `pipeline`, the last that runs at `place`, is started if it is a program.
+    fn prepare_last(&mut self, pipeline: &Pipeline, place: Place) {
+        let level = if place == Place::EndOfSubshell && self.enclosure != Enclosure::Pipeline {
+            ProgramLevel::OfShell
+        } else {
+            self.level_at_plain_end(&pipeline.first)
+        };
+        match place {
+            Place::Amid => {}
+            Place::End => {
+                if self.gives_way_to(pipeline) {
+                    self.next_spawn = Spawn::Replace(level);
+                }
+            }
+            // The shell may wait for the program here, which bash puts in its place.
+            Place::EndOfSubshell | Place::PlainEndOfSubshell => {
+                if is_plain(pipeline) && self.traps.values().all(Vec::is_empty) {
+                    self.next_spawn = match self.next_spawn {
+                        Spawn::Fork(_) => Spawn::Fork(level),
+                        Spawn::Replace(_) => Spawn::Replace(level),
+                    };
+                }
+            }
+        }
+    }
+
+    /// The level of `command`, a program at the end of a command substitution or the like. As in
+    /// bash, it is below the shell if it has redirections, and in a process of a pipeline.
+    pub(crate) fn level_at_plain_end(&self, command: &Command) -> ProgramLevel {
+        if command.redirects.is_empty() && self.enclosure != Enclosure::Pipeline {
+            ProgramLevel::OfShell
+        } else {
+            ProgramLevel::Below
+        }
     }
 
     /// Whether `pipeline`, with which the argument of `-c` ends, is a program for which the shell
@@ -881,7 +950,10 @@ impl Shell {
                     ponsh_sys::close(null);
                 }
                 let lone = list.rest.is_empty() && is_plain(&list.first);
-                self.replace_next = lone;
+                self.enclosure = Enclosure::None;
+                if lone {
+                    self.next_spawn = Spawn::Replace(ProgramLevel::OfShell);
+                }
                 // The status of a subshell was judged where it ran.
                 let subshell = list.rest.is_empty()
                     && !list.first.negated
@@ -918,9 +990,7 @@ impl Shell {
     fn run_and_or_at(&mut self, chunk: &Chunk, list: &AndOrList, place: Place) -> Exec {
         self.reap();
         let Some(final_index) = list.rest.len().checked_sub(1) else {
-            if place == Place::End && self.gives_way_to(&list.first) {
-                self.replace_next = true;
-            }
+            self.prepare_last(&list.first, place);
             return self.run_pipeline(chunk, &list.first);
         };
         self.tested(|shell| shell.run_pipeline(chunk, &list.first))?;
@@ -938,9 +1008,7 @@ impl Shell {
             if index < final_index {
                 self.tested(|shell| shell.run_pipeline(chunk, pipeline))?;
             } else {
-                if place == Place::End && self.gives_way_to(pipeline) {
-                    self.replace_next = true;
-                }
+                self.prepare_last(pipeline, place);
                 self.run_pipeline(chunk, pipeline)?;
             }
         }
@@ -1129,7 +1197,10 @@ impl Shell {
                     self.peeking.share_open(ponsh_sys::STDERR);
                     let simple = matches!(command.kind, CommandKind::Simple(_));
                     self.debug_ran = self.debug_armed && simple;
-                    self.replace_next = simple;
+                    self.enclosure = Enclosure::Pipeline;
+                    if simple {
+                        self.next_spawn = Spawn::Replace(ProgramLevel::Below);
+                    }
                     let result = self.run_as_process(chunk, command, source);
                     self.leave_subshell(result)
                 }
@@ -1304,6 +1375,11 @@ impl Shell {
                     // As in bash, it counts twice, though it is one process.
                     self.subshell_depth += 1;
                 }
+                // As in bash, `exec` is there as in parentheses, and a program is not.
+                self.enclosure = Enclosure::Parentheses;
+                if matches!(coprocess.body.kind, CommandKind::Simple(_)) {
+                    self.next_spawn = Spawn::Fork(ProgramLevel::OfShell);
+                }
                 let result = self.run_as_process(chunk, &coprocess.body, Input::Pipe);
                 self.leave_subshell(result)
             }
@@ -1379,7 +1455,12 @@ impl Shell {
 
     /// Runs `list`, what is in the parentheses of a subshell, in the process made for it.
     fn run_in_subshell(&mut self, chunk: &Chunk, list: &[ListItem]) -> Exec {
-        let result = self.run_list(chunk, list);
+        self.enclosure = Enclosure::Parentheses;
+        let place = match list {
+            [only] if only.list.rest.is_empty() => Place::EndOfSubshell,
+            _ => Place::PlainEndOfSubshell,
+        };
+        let result = self.run_list_to(chunk, list, place);
         // As in bash, the `!` of a subshell that is nothing else also turns around an error
         // that gives up the line.
         if result == Err(Flow::Abort)
@@ -2117,11 +2198,7 @@ impl Shell {
     fn run_simple(&mut self, chunk: &Chunk, command: &Command, simple: &SimpleCommand) -> Exec {
         self.locate(command);
         // Only this command may take the place of the process, not one that it runs.
-        let spawn = if std::mem::take(&mut self.replace_next) {
-            Spawn::Replace
-        } else {
-            Spawn::Fork
-        };
+        let spawn = std::mem::take(&mut self.next_spawn);
         let after = if self.debug_armed && !std::mem::take(&mut self.debug_ran) {
             self.run_debug_trap(self.interrupted(Some(chunk)))?
         } else {
@@ -2426,7 +2503,8 @@ impl Shell {
         // The assignments are there while the program is looked for, and in the environment it
         // gets.
         let path = self.find_command(&args[0]);
-        let environment = self.environment();
+        let (Spawn::Fork(level) | Spawn::Replace(level)) = spawn;
+        let environment = self.environment_at(level);
         self.pop_temporary(hidden);
         let Some(path) = path else {
             let mut saved = Vec::new();
@@ -2440,7 +2518,7 @@ impl Shell {
         };
         let mut launch = self.launch(Ground::Fore);
         let text = || command_text(chunk, command);
-        if spawn == Spawn::Fork && self.can_spawn(chunk, command) {
+        if matches!(spawn, Spawn::Fork(_)) && self.can_spawn(chunk, command) {
             let mut saved = Vec::new();
             let redirected = self
                 .as_subshell(|shell| shell.redirect(chunk, &command.redirects, Some(&mut saved)));
@@ -2457,8 +2535,8 @@ impl Shell {
             return Ok(());
         }
         let fork = match spawn {
-            Spawn::Replace => Fork::Child,
-            Spawn::Fork => self.fork_in(&mut launch)?,
+            Spawn::Replace(_) => Fork::Child,
+            Spawn::Fork(_) => self.fork_in(&mut launch)?,
         };
         match fork {
             Fork::Child => {
@@ -2574,6 +2652,29 @@ impl Shell {
         environment
     }
 
+    /// The environment that a program started now gets if it counts as being at `level`.
+    pub(crate) fn environment_at(&self, level: ProgramLevel) -> Rc<Strings> {
+        let environment = self.environment();
+        if level == ProgramLevel::Below || self.vars.is_readonly("SHLVL") {
+            return environment;
+        }
+        let value = match self.vars.get("SHLVL").and_then(|var| var.value.as_ref()) {
+            // There is no form for it in the environment.
+            Some(Value::Indexed(_) | Value::Assoc(_)) => return environment,
+            Some(Value::Scalar(value)) => parse_int(value).unwrap_or(0),
+            None => 0,
+        };
+        // The variable stays as it is: the shell goes on with it if the program does not start. As
+        // in bash, the program gets it even if it is not exported.
+        let others = environment
+            .slices()
+            .filter(|entry| !entry.starts_with(b"SHLVL="));
+        let mut lowered = Strings::new();
+        others.for_each(|entry| lowered.push(&[entry]));
+        lowered.push(&[b"SHLVL=", &int_bytes(value.saturating_sub(1).max(0))]);
+        Rc::new(lowered)
+    }
+
     fn build_environment(&self) -> Strings {
         let mut environment = Strings::new();
         for (name, value) in self.vars.for_programs() {
@@ -2636,7 +2737,11 @@ impl Shell {
     /// Replaces the process with the program at `path`. Returns the exit status to use when
     /// that fails, after reporting why.
     pub(crate) fn exec_program(&mut self, path: &[u8], args: &[Bytes]) -> i32 {
-        let environment = self.environment();
+        let level = match self.enclosure {
+            Enclosure::Parentheses => ProgramLevel::Below,
+            Enclosure::None | Enclosure::Pipeline => ProgramLevel::OfShell,
+        };
+        let environment = self.environment_at(level);
         self.exec_with(path, args, &environment)
     }
 
@@ -2833,10 +2938,11 @@ impl Shell {
         }
     }
 
-    /// Runs the commands of a substitution, in the subshell that was made for them.
-    fn run_commands(&mut self, chunk: &Chunk, commands: Commands) -> Exec {
+    /// Runs the commands of a substitution, in the subshell that was made for them, which ends at
+    /// `place`.
+    fn run_commands(&mut self, chunk: &Chunk, commands: Commands, place: Place) -> Exec {
         let (list, text) = match commands {
-            Commands::Read(list) => return self.run_list(chunk, list),
+            Commands::Read(list) => return self.run_list_to(chunk, list, place),
             Commands::Text(text) => return self.run_rest(chunk, text),
             Commands::Written { list, text } => (list, text),
         };
@@ -2861,7 +2967,13 @@ impl Shell {
                     return self.run_rest(chunk, line..text.end);
                 }
             }
-            self.run_list(chunk, std::slice::from_ref(item))?;
+            let is_last = index + 1 == list.len();
+            let place = if is_last {
+                place.after(list[..index].last())
+            } else {
+                Place::Amid
+            };
+            self.run_item_at(chunk, item, place)?;
         }
         Ok(())
     }
@@ -2912,11 +3024,14 @@ impl Shell {
                     self.options.errexit = false;
                 }
                 // A lone program takes the place of the subshell, unless a trap waits for it.
-                self.replace_next = !self.traps.contains_key("ERR")
+                let replaced = !self.traps.contains_key("ERR")
                     && matches!(list, [item] if !item.background
                     && item.list.rest.is_empty()
                     && is_plain(&item.list.first));
-                let result = self.run_commands(chunk, commands);
+                if replaced {
+                    self.next_spawn = Spawn::Replace(ProgramLevel::Below);
+                }
+                let result = self.run_commands(chunk, commands, Place::PlainEndOfSubshell);
                 self.leave_subshell(result)
             }
             Fork::Parent(pid) => {
@@ -3031,7 +3146,7 @@ impl Shell {
                 ponsh_sys::close(theirs);
                 self.enter_subshell();
                 self.trace_depth += 1;
-                let result = self.run_commands(chunk, commands);
+                let result = self.run_commands(chunk, commands, Place::EndOfSubshell);
                 self.leave_subshell(result)
             }
             Fork::Parent(pid) => {
@@ -3203,9 +3318,40 @@ struct Seen<'a> {
 /// Reads `fd` to its end.
 /// Whether a program is started in a new process or takes the place of this one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Spawn {
-    Fork,
-    Replace,
+pub(crate) enum Spawn {
+    Fork(ProgramLevel),
+    Replace(ProgramLevel),
+}
+
+impl Default for Spawn {
+    fn default() -> Self {
+        Self::Fork(ProgramLevel::Below)
+    }
+}
+
+/// What a process was made for, as far as that decides about `SHLVL`. A process that is made for a
+/// substitution is in what the shell was in that made it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Enclosure {
+    /// It is the shell itself, or runs something in the background.
+    #[default]
+    None,
+    /// What is in parentheses, or a coprocess. A program that `exec` starts counts as below the
+    /// shell there.
+    Parentheses,
+    /// A part of a pipeline. A program at the end of a substitution counts as below the shell
+    /// there.
+    Pipeline,
+}
+
+/// What a program that is started gets as `SHLVL`. Each shell adds one to that, so a program
+/// that takes the place of a shell gets one less than the shell has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProgramLevel {
+    /// The value of the shell, which is there while the program runs.
+    Below,
+    /// The value that the shell was started with.
+    OfShell,
 }
 
 /// The arguments `args` as a program takes them.
