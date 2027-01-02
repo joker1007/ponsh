@@ -41,7 +41,7 @@ impl Shell {
             // The commands in it are not shown, and leave no trace in what comes after.
             let substitution = self.substitution_status;
             self.options.xtrace = false;
-            let expanded = self.expand_prompt_bytes(&raw, Marks::Dropped);
+            let expanded = self.expand_prompt(&raw, Marks::Dropped);
             self.options.xtrace = true;
             self.substitution_status = substitution;
             expanded

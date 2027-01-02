@@ -109,6 +109,29 @@ a\ ->  a \
  a 001 b c
 ## END
 
+#### an octal escape of a prompt has three digits, or ends it
+LC_ALL=C.UTF-8
+for p in '\1-\12-\101' '\18' '\08x' '\19' '\400x' '\777' '\401' '\0123' '\1\101' '\12\' '\1' '\00' '\3\251' '\303\251'; do
+  printf '%s -> ' "$p"; printf '%s' "${p@P}" | od -An -tx1
+done
+p='$(echo ab | sed -e "s/\(.\)\(.\)/[\2\1]/")'; echo "${p@P}"
+## STDOUT:
+\1-\12-\101 ->  5c 31 2d 5c 31 32 2d 41
+\18 ->  5c 31 38
+\08x ->  5c 30 38 78
+\19 ->  5c 31 39
+\400x ->  78
+\777 ->  ff
+\401 ->  01
+\0123 ->  0a 33
+\1\101 ->  5c 31 41
+\12\ ->  5c 31 32 5c
+\1 ->  01
+\00 -> \3\251 ->  5c 33 a9
+\303\251 ->  c3 a9
+[ba]
+## END
+
 #### the name of a variable goes on into what braces make of the word
 x1=a; x2=b; x=q
 echo $x{1,2} $x{1..2} $x{1,2}$x
@@ -669,6 +692,79 @@ for d in 'a"b' 'c$v`d' 'e\f'; do (cd "$d"; echo "${PS1@P}"); done
 a"b a"b a"b a"b
 c$v`d c$v`d c$v`d c$v`d
 e\f e\f e\f e\f
+## END
+
+#### control characters of a value show as a caret and a character in a prompt
+d=$'a\nR\eb\x7f\x01\tc'; mkdir "$d"; cd "$d"
+R() { echo ran; }
+for p in '\W' '$(printf %s "\W")' "\$(printf %s '\\W')" '`printf %s "\W"`' '$(echo $(echo "\W"))' '${u-\W}' '$(cat <<E
+\W
+E
+)'; do printf '[%s]\n' "${p@P}"; done
+PS4='+\W '; (set -x; :) 2>&1
+shopt -u promptvars; p='\W $(echo \W)'; echo "${p@P}"
+## STDOUT:
+[a^JR^[b^?^A	c]
+[a^JR^[b^?^A	c]
+[a^JR^[b^?^A	c]
+[a^JR^[b^?^A	c]
+[a^JR^[b^?^A c]
+[a^JR^[b^?^A	c]
+[a^JR^[b^?^A	c]
++a^JR^[b^?^A	c :
+a^JR^[b^?^A	c $(echo a^JR^[b^?^A	c)
+## END
+
+#### a value that is no text keeps its bytes in a prompt
+LC_ALL=C.UTF-8; mkdir $'a\xffb' é; HOME=/nowhere
+for d in $'a\xffb' é; do (cd "$d"; p='\W$(printf %s "\W")'; printf %s "${p@P}" | od -An -tx1); done
+## STDOUT:
+ 61 ff 62 61 ff 62
+ c3 a9 c3 a9
+## END
+
+#### the directory in the commands of a prompt is no command
+touch() { echo ran >&2; }
+p='<\W> $(echo "\W") ${u-"\W"} $(echo "$(echo "\W")")'
+for d in ';touch x;' '$(touch x)' '`touch x`' '"; touch x; "' "'; touch x; '" ')$(touch x)' '\$(touch x)'; do
+  mkdir "$d"; (cd "$d"; echo "${p@P}")
+done 2>&1
+## STDOUT:
+<;touch x;> ;touch x; ;touch x; ;touch x;
+<$(touch x)> $(touch x) $(touch x) $(touch x)
+<`touch x`> `touch x` `touch x` `touch x`
+<"; touch x; "> "; touch x; " "; touch x; " "; touch x; "
+<'; touch x; '> '; touch x; ' '; touch x; ' '; touch x; '
+<)$(touch x)> )$(touch x) )$(touch x) )$(touch x)
+<\$(touch x)> \$(touch x) \$(touch x) \$(touch x)
+## END
+
+#### a program in quotes gets the directory of a prompt with its backslashes
+R() { echo ran; }; export -f R
+for d in 'a$5' 'c"d' 'e\f' '$(R)'; do
+  mkdir "$d"; cd "$d"
+  for p in "\$(echo '\\W')" $'$(cat <<\'v\'\n\\W\nv\n)' $'$(cat <<v\n\\W\nv\n)' "\$(eval 'echo \"\\W\"')"; do
+    printf '%s ' "${p@P}"
+  done
+  echo; cd ..
+done
+## STDOUT:
+a\$5 a\$5 a$5 a$5 
+c\"d c\"d c\"d c"d 
+e\\f e\\f e\f e\f 
+\$(R) \$(R) $(R) $(R) 
+## END
+
+#### the directory of a prompt is the key of an array
+declare -A icon=(["My Docs"]=D ["a;b"]=S ['x"y']=Q ['c$d']=V)
+for d in "My Docs" "a;b" 'x"y' 'c$d'; do
+  mkdir "$d"; cd "$d"; p='${icon[\W]-none} ${icon["\W"]-none} $(echo "${icon[\W]-none}")'; echo "${p@P}"; cd ..
+done
+## STDOUT:
+D D D
+S S S
+Q Q Q
+V V V
 ## END
 
 #### without promptvars a prompt is not expanded

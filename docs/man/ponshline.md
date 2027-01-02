@@ -181,8 +181,19 @@ is `PS1`, and `PS2` for further lines. Variables and commands in them are expand
 - `\s`: The name of the shell.
 - `\v`, `\V`: The version of bash that the shell says it is.
 - `\n`, `\r`, `\a`, `\e`: A line break, a carriage return, a bell and Escape.
-- `\NNN`: The character with this octal number.
+- `\NNN`: The character with this octal number, which has three digits.
 - `\[`, `\]`: Go around what does not move the cursor, such as colors.
+
+The user, the host, the directory and the name of the shell are text, also in the commands
+of a prompt: the shell runs and expands nothing in them. A control character in them stands
+as a caret and a character, such as `^J` for a line break.
+
+A command that reads its arguments or its input as a program, such as `eval`, `sh -c` or
+`awk`, can still run a part of such a name. Do not write these escapes into a program.
+Take the directory from `$PWD` there, as in `sh -c 'basename "$PWD"'`. In single quotes and
+in a here-document with a quoted delimiter, a backslash stands before `$`, a backquote, a
+double quote and a backslash of the name, and in single quotes an underscore in the place of
+a single quote.
 
 # COLORS
 

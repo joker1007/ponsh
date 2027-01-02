@@ -1141,6 +1141,23 @@ fn quotes_in_the_commands_of_a_prompt_are_quotes() {
     terminal.expect("$(ll \"a\") $ ");
 }
 
+#[test]
+fn the_name_of_a_directory_in_a_prompt_does_not_run() {
+    let home = home();
+    std::fs::write(
+        home.path().join(".ponshrc"),
+        "ran() { echo > ~/it-ran; }; u=\"'; ran; '\"\n\
+         PS1='\\W|$(echo \\W)|$(echo '\\''\\W'\\'')|`echo \\W` ready> '\n",
+    )
+    .expect("the scratch directory is writable");
+    let mut terminal = Terminal::start(home.path());
+    terminal.send("mkdir $'a\\nran' \"$u\"; cd $'a\\nran'\r");
+    terminal.expect("a^Jran|a^Jran|a^Jran|a^Jran ready> ");
+    terminal.send("cd \"../$u\"\r");
+    terminal.expect("'; ran; '|'; ran; '|_; ran; _|'; ran; ' ready> ");
+    terminal.run("ls ~/it-ran 2>/dev/null || echo nothing ran", "nothing ran");
+}
+
 const RIGHT: &str = "\x1b[C";
 const CTRL_R: &str = "\x12";
 const CTRL_X: &str = "\x18";
