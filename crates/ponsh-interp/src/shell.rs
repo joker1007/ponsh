@@ -594,6 +594,8 @@ pub struct Shell {
     pub(crate) loop_depth: u32,
     /// How many loops run, also those around the function that does.
     pub(crate) loops_running: u32,
+    /// Whether `mapfile` runs its callback, which it does once for so many lines.
+    pub(crate) calls_back: bool,
     /// How many `.` files are being read.
     pub(crate) source_depth: u32,
     /// The directories of `pushd`, most recent last. The current directory is not in it.
@@ -767,6 +769,7 @@ impl Shell {
             line_runs: false,
             getopts_state: crate::builtins::GetoptsState::default(),
             loop_depth: 0,
+            calls_back: false,
             loops_running: 0,
             source_depth: 0,
             dir_stack: Vec::new(),
