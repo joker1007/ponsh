@@ -292,3 +292,32 @@ $(echo ran >&2; echo 0): 0 gone
 ran
 $(echo ran >&2; echo 0): 0 gone
 ## END
+
+#### mapfile -d '' keeps no NUL in the elements, with and without -t
+mapfile -d '' a < <(printf 'x\0y z\0\0w'); declare -p a
+mapfile -t -d '' a < <(printf 'x\0y z\0\0w'); declare -p a
+mapfile -d '' -s 1 -n 2 a < <(printf '1\0002\0003\0004\0'); declare -p a
+a=(a b c d); mapfile -d '' -O 1 a < <(printf 'x\0y\0'); declare -p a
+mapfile -d '' -u 3 a 3< <(printf 'x\0y\0'); declare -p a
+mapfile -d '' -c 1 -C 'printf "<%s>"' a < <(printf 'x\0y'); echo; declare -p a
+## STDOUT:
+declare -a a=([0]="x" [1]="y z" [2]="" [3]="w")
+declare -a a=([0]="x" [1]="y z" [2]="" [3]="w")
+declare -a a=([0]="2" [1]="3")
+declare -a a=([0]="a" [1]="x" [2]="y" [3]="d")
+declare -a a=([0]="x" [1]="y")
+<0><x><1><y>
+declare -a a=([0]="x" [1]="y")
+## END
+
+#### mapfile -d keeps another delimiter without -t, and a line ends at a NUL in it
+mapfile -d : a <<< a:b:c; declare -p a
+mapfile -t -d :x a <<< a:b:c; declare -p a
+mapfile a < <(printf 'x\0y\nz\0'); declare -p a
+mapfile -t -n 1 a < <(printf 'x\0y\nz\0'); declare -p a
+## STDOUT:
+declare -a a=([0]="a:" [1]="b:" [2]=$'c\n')
+declare -a a=([0]="a" [1]="b" [2]=$'c\n')
+declare -a a=([0]="x" [1]="z")
+declare -a a=([0]="x")
+## END
