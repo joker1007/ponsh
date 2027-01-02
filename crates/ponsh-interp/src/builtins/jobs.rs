@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+use ponsh_expand::arith::ArithError;
+
 use super::read::refuse_name;
 use super::{operands, print, usage};
 use crate::jobs::{Listing, State};
@@ -275,6 +277,13 @@ pub(super) fn wait(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         }
         operands = rest;
     }
+    // As in bash, this comes before anything is waited for.
+    if let Some(target) = variable
+        && let Err(error) = empty_result(shell, target)
+    {
+        shell.report(format_args!("wait: {error}"));
+        return Ok(1);
+    }
     if next {
         let mut among = Vec::new();
         for operand in operands {
@@ -303,14 +312,36 @@ pub(super) fn wait(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
         shell.finished.clear();
         return Ok(0);
     }
-    let mut status = 0;
+    let (mut status, mut last) = (0, None);
     for operand in operands {
-        status = match wait_operand(shell, operand)? {
-            Waited::Status(status) => status,
+        (status, last) = match wait_operand(shell, operand)? {
+            Waited::Ended { pid, status } => (status, Some(pid)),
+            Waited::Unknown => (127, None),
             Waited::Interrupted(status) => return Ok(status),
         };
     }
+    if let (Some(target), Some(pid)) = (variable, last) {
+        // As in bash, the status is that of the job in any case.
+        let _ = shell.assign_target(target, pid.to_string().into_bytes())?;
+    }
     Ok(status)
+}
+
+/// Unsets the variable `target` of `wait -p`, which has a value afterwards only if there was
+/// something to wait for. An error is that it is read-only.
+fn empty_result(shell: &mut Shell, target: Target) -> Result<(), ArithError> {
+    // An element keeps its value until there is another: its subscript is evaluated only once.
+    if target.subscript.is_some() {
+        return Ok(());
+    }
+    let name = target.name;
+    let emptied = match shell.follow(name) {
+        Referent::Variable(target) if shell.vars.get(&target).is_some() => target,
+        // As in bash, a reference to no variable is itself the one that gets the value.
+        Referent::Variable(_) | Referent::Unbound(_) | Referent::Circle => name.into(),
+        Referent::Element { .. } => return Ok(()),
+    };
+    shell.unset(&emptied, None)
 }
 
 /// `wait -n`: waits for the next job to end, of those in `among` if it names any, and
@@ -318,25 +349,6 @@ pub(super) fn wait(shell: &mut Shell, args: &[Bytes]) -> Exec<i32> {
 fn wait_next(shell: &mut Shell, variable: Option<Target>, among: &[usize]) -> Exec<i32> {
     let wanted = |job: &&crate::jobs::Job| among.is_empty() || among.contains(&job.id);
     let had_jobs = shell.jobs.iter().any(|job| wanted(&job));
-    // An element keeps its value until there is another: its subscript is evaluated only once.
-    if let Some(Target {
-        name,
-        subscript: None,
-    }) = variable
-    {
-        let emptied = match shell.follow(name) {
-            Referent::Variable(target) if shell.vars.get(&target).is_some() => Some(target),
-            // As in bash, a reference to no variable is itself the one that gets the value.
-            Referent::Variable(_) | Referent::Unbound(_) | Referent::Circle => Some(name.into()),
-            Referent::Element { .. } => None,
-        };
-        if let Some(name) = emptied
-            && let Err(error) = shell.unset(&name, None)
-        {
-            shell.report(format_args!("wait: {error}"));
-            return Ok(1);
-        }
-    }
     loop {
         let done = shell
             .jobs
@@ -368,8 +380,10 @@ fn wait_next(shell: &mut Shell, variable: Option<Target>, among: &[usize]) -> Ex
 
 /// How waiting for one operand of `wait` ended.
 enum Waited {
-    /// With the status of the job or process.
-    Status(i32),
+    /// The process `pid`, or the job whose last one it is, has ended.
+    Ended { pid: ponsh_sys::Pid, status: i32 },
+    /// It is no child of the shell, which was reported.
+    Unknown,
     /// With a signal that has a trap; the status is the one `wait` ends with.
     Interrupted(i32),
 }
@@ -385,7 +399,8 @@ fn wait_operand(shell: &mut Shell, operand: &[u8]) -> Exec<Waited> {
             .iter()
             .position(|&(ended, _)| Some(ended) == pid);
         if let Some(at) = ended {
-            return Ok(Waited::Status(shell.finished.remove(at).1));
+            let (pid, status) = shell.finished.remove(at);
+            return Ok(Waited::Ended { pid, status });
         }
         let what = lossy(operand);
         if by_job {
@@ -395,7 +410,7 @@ fn wait_operand(shell: &mut Shell, operand: &[u8]) -> Exec<Waited> {
                 "wait: pid {what} is not a child of this shell"
             ));
         }
-        return Ok(Waited::Status(127));
+        return Ok(Waited::Unknown);
     };
     // A process ID waits for that process, a job for all of its processes.
     let own = |shell: &Shell| {
@@ -407,7 +422,7 @@ fn wait_operand(shell: &mut Shell, operand: &[u8]) -> Exec<Waited> {
     };
     loop {
         let Some(job) = shell.jobs.get(id) else {
-            return Ok(Waited::Status(127));
+            return Ok(Waited::Unknown);
         };
         let running = match own(shell) {
             Some(process) => process.status.is_none() || shell.awaits(job),
@@ -421,14 +436,16 @@ fn wait_operand(shell: &mut Shell, operand: &[u8]) -> Exec<Waited> {
         }
     }
     let Some(job) = shell.jobs.get(id) else {
-        return Ok(Waited::Status(127));
+        return Ok(Waited::Unknown);
     };
-    let status = match own(shell).and_then(|process| process.status) {
+    let process = own(shell);
+    let status = match process.and_then(|process| process.status) {
         Some(status) => status.code(),
         None => job.status(),
     };
+    let pid = process.map_or_else(|| job.last_pid(), |process| process.pid);
     if matches!(job.state(), State::Done(_)) {
         shell.jobs.take(id);
     }
-    Ok(Waited::Status(status))
+    Ok(Waited::Ended { pid, status })
 }

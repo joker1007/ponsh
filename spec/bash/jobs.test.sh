@@ -391,3 +391,50 @@ child
 child
 0
 ## END
+
+#### wait -p leaves the process that it waited for last in a variable
+same() { [[ $v == "$1" ]]; echo "$2 $?"; }
+true & p=$!; wait -p v $p; same $p $?
+(exit 3) & p=$!; wait -p v %1; same $p $?
+true | (exit 3) & p=$!; wait -p v %%; same $p $?
+(exit 3) & p=$!; (exit 4) & q=$!; wait -p v $q $p; same $p $?
+(exit 3) & p=$!; (exit 4) & q=$!; wait -p v $p $q; same $q $?
+(exit 3) & p=$!; sleep 0.2; wait -p v $p; same $p $?
+true & p=$!; wait -p v 1 $p 2> /dev/null; same $p $?
+(exit 3) & p=$!; wait -n -p v $p; same $p $?
+i=1; a=(1 2 3); true & p=$!; wait -p 'a[$i]' $p; v=${a[1]}; same $p $?; echo "${a[0]} ${a[2]}"
+f() { local v; true & p=$!; wait -p v $p; same $p $?; }; v=old; f; echo $v
+## STDOUT:
+0 0
+3 0
+3 0
+3 0
+4 0
+3 0
+0 0
+3 0
+0 0
+1 3
+0 0
+old
+## END
+
+#### wait -p unsets the variable if there is nothing to wait for
+v=5; wait -p v; echo "$? ${v-unset}"
+v=5; true & wait -p v; echo "$? ${v-unset}"
+v=5; wait -p v 1 2> /dev/null; echo "$? ${v-unset}"
+v=5; true & wait -p v $! %7 2> /dev/null; echo "$? ${v-unset}"
+v=5; wait -n -p v; echo "$? ${v-unset}"
+v=5; wait -n -p v %7 2> /dev/null; echo "$? ${v-unset}"
+a=(1 2); wait -p 'a[1]' 1 2> /dev/null; echo "$? ${a[*]}"
+readonly r=1; (exit 3) & wait -p r $! 2> /dev/null; echo "$? $r"
+## STDOUT:
+0 unset
+0 unset
+127 unset
+127 unset
+127 unset
+127 unset
+127 1 2
+1 1
+## END
